@@ -2216,7 +2216,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
         if (take_b > 0.005f) {
             atomic_add_f32(&wb.chem_b[idx], -take_b);
             float b_sens_m = (abl.challenge_tier >= 1u) ? ((act_sens_n == 0u) ? 0.18f : (0.56f + 0.56f * sens_acuity)) : 1.0f;
-            float b_e = (abl.challenge_tier >= 2u) ? 2.12f : 6.0f; // Trisolaris-18 midpoint: thriving 10-15L minds WITHOUT 1,024 pop-cap saturation!
+            float b_e = (abl.challenge_tier >= 2u) ? 2.18f : 6.0f; // Trisolaris-18 1024x1024 sweet spot: thriving 10-15L minds + 7/7 honest controls!
             float gain = take_b * b_e * digest_mul * b_sens_m * chem_forage_m;
             cr.atp += gain; cr.energy_gained += gain;
             if (ctr) atomic_add_u64(&ctr->total_energy_x100, u64(gain * 100.0f));
@@ -2232,7 +2232,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                                   cr.last_heard_tick > 0u && tick <= cr.last_heard_tick + 36u && cr.last_heard_band == 0u);
             bool v_scare_bloom = (abl.challenge_tier >= 2u && cr.last_vocal_tick > 0u && tick <= cr.last_vocal_tick + 12u && cr.last_vocal_band != 0u);
             float v_bloom_m = v0_bloom_coop ? 2.15f : (v0_bloom_self ? 1.65f : (v_scare_bloom ? 0.80f : 1.0f));
-            float c_e = (abl.challenge_tier >= 2u) ? 8.4f : 14.5f;
+            float c_e = (abl.challenge_tier >= 2u) ? 8.6f : 14.5f;
             float gain = take_c * c_e * digest_mul * sens_forage_mul * v_bloom_m * chem_forage_m;
             cr.atp += gain; cr.energy_gained += gain;
             if (ctr) atomic_add_u64(&ctr->total_energy_x100, u64(gain * 100.0f));
@@ -2257,7 +2257,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                                  cr.carry_a < cr.carry_b ? cr.carry_a : cr.carry_b);
         cr.carry_a -= react_amt; cr.carry_b -= react_amt;
         cr.carry_c = clampf(cr.carry_c + react_amt * 1.25f, 0.0f, 2.0f);
-        float synth_atp = react_amt * ((abl.challenge_tier >= 2u) ? 3.2f : 10.5f);
+        float synth_atp = react_amt * ((abl.challenge_tier >= 2u) ? 3.7f : 10.5f);
         cr.atp += synth_atp; cr.energy_gained += synth_atp;
         if (ctr) {
             atomic_add_u64(&ctr->total_energy_x100, u64(synth_atp * 100.0f));
@@ -2324,7 +2324,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                         // Referential v0 food-recruitment bonus: peers arriving within 40t of a v0 call share +125% harvest efficiency!
                         bool v0_coop = (wb.cell_occ[idx] >= 2u && cr.last_heard_tick > 0u &&
                                         tick <= cr.last_heard_tick + 40u && cr.last_heard_band == 0u);
-                        float fuel_m = (abl.challenge_tier >= 2u) ? 1.60f : 1.0f;
+                        float fuel_m = (abl.challenge_tier >= 2u) ? 1.65f : 1.0f;
                         float gain = ((old_e < bite_e) ? old_e : bite_e) * digest_mul * fuel_m * (v0_coop ? 2.25f : 1.0f);
                         cr.atp += gain; cr.energy_gained += gain;
                         if (ctr) {
