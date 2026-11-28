@@ -610,8 +610,12 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                     else if (e3 == 1u) v = av1 * 5.2f + avp * 1.4f + (flow + vest) * 0.20f - av0 * 1.6f;
                     else v = av2 * 5.6f + avp * 1.8f - (av0 + av1) * 1.1f;
                 } else if (n_ears == 2u) {
-                    if (ear_rank == 0u) v = av0 * 5.0f + av2 * 2.4f + avp * 1.8f + (flow + vest) * 0.20f - av1 * 2.2f;
-                    else v = av1 * 5.0f + av2 * 2.4f + avp * 0.45f + (flow + vest) * 0.20f - av0 * 2.2f;
+                    // Authentic Rose (1967) cochlear phase-locked opponent coding on compact 2-ear bodies:
+                    // v0 -> ear 0 tonic, v1 -> ear 1 tonic, v2 -> alternating phase-locked ear0/ear1 (exact 1-ear/tick rate parity!)
+                    float v2_e0 = av2 * ((tick & 1u) ? 3.2f : 0.0f);
+                    float v2_e1 = av2 * (((tick & 1u) == 0u) ? 3.2f : 0.0f);
+                    if (ear_rank == 0u) v = av0 * 4.8f + v2_e0 + avp * 1.6f + (flow + vest) * 0.20f - av1 * 2.2f;
+                    else v = av1 * 4.8f + v2_e1 + avp * 0.45f + (flow + vest) * 0.20f - av0 * 2.2f;
                 } else {
                     // Authentic single-receptor vertebrate cochlear phase-locking (Rose 1967):
                     // Prevents +1900 saturation clipping so even compact 1-ear organisms distinguish v0 / v1 / v2 pitch!
@@ -805,12 +809,10 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                                         bool is_ap = (s & 0x04000000u) != 0u;
                                         if (layer_idx == 1u && src_l == 0u && sw_i > 0)
                                             curr = curr + (curr >> 2); // Crisp 1.25x Class-1A thalamocortical sensory driver onto L1!
-                                        else if (layer_idx >= 2u && layer_idx <= 4u && src_l < layer_idx && sw_i > 0)
-                                            curr = pfc_shield ? (curr >> 2) : ((curr * 3) >> 1); // 6x PBWM Encode (1.5x) vs Shield (0.25x) on L2..L4!
-                                        else if (layer_idx == 5u && src_l < layer_idx && sw_i > 0)
-                                            curr = pfc_shield ? (curr >> 2) : (curr + (curr >> 2)); // 5x PBWM Encode (1.25x) vs Shield (0.25x) on Frontopolar BA10 L5!
+                                        else if (layer_idx >= 2u && layer_idx <= 5u && src_l < layer_idx && sw_i > 0)
+                                            curr = pfc_shield ? (curr >> 2) : ((curr * 3) >> 1); // 6x PBWM Encode (1.5x) vs Shield (0.25x) across L2..L5!
                                         else if (!is_eff && src_l > layer_idx && sw_i > 0)
-                                            is_ap = true; // Authentic Sherman & Guillery (1998) Class-1B feedback: strictly apical modulatory on ALL layers (kills L0..L8 ping-pong loop!)
+                                            is_ap = true; // Authentic Sherman & Guillery (1998) Class-1B feedback: strictly apical modulatory!
                                         i32 ac = is_ap ? curr : 0;
                                         i32 bc = is_ap ? 0 : curr;
                                         if (!is_ap && sw_i > 0) ++br_hits;
@@ -862,10 +864,8 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                                 bool is_ap = (s & 0x04000000u) != 0u;
                                 if (layer_idx == 1u && src_l0 == 0u && sw_i > 0)
                                     curr = curr + (curr >> 2);
-                                else if (layer_idx >= 2u && layer_idx <= 4u && src_l0 < layer_idx && sw_i > 0)
+                                else if (layer_idx >= 2u && layer_idx <= 5u && src_l0 < layer_idx && sw_i > 0)
                                     curr = pfc_shield ? (curr >> 2) : ((curr * 3) >> 1);
-                                else if (layer_idx == 5u && src_l0 < layer_idx && sw_i > 0)
-                                    curr = pfc_shield ? (curr >> 2) : (curr + (curr >> 2));
                                 else if (!is_eff && src_l0 > layer_idx && sw_i > 0)
                                     is_ap = true;
                                 i32 ac = is_ap ? curr : 0;
@@ -1072,10 +1072,10 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                         // Authentic Brunel (2000) 1/sqrt(K_exc) Balanced-Network Scaling across ALL cortical layers (L0..L31)!
                         // Calibrated for ~10% PING sparse coding on L1..L4 and ultra-selective ~6% executive coding on L5+!
                         float p_inv = 1.0f / fast_sqrt(float(max_u32(10u, my_exc_cnt)));
-                        float b_g = (layer_idx >= 6u) ? 2.95f : ((layer_idx == 5u) ? 4.00f : ((layer_idx >= 2u) ? 4.65f : ((layer_idx == 1u) ? 3.95f : 3.10f)));
-                        // Calibrated Larkum (2013) Layer-1 Apical Tuft Gain for Sparse 6-10% Prefrontal Feedback:
-                        // Strictly modulatory (0 autonomous spikes in darkness!); paired with 6-branch is_desc_mix canopy,
-                        // tuned right at the selective BAC threshold so matched L4/L5 context ignites L3 without tonic saturation!
+                        float b_g = (layer_idx >= 6u) ? 2.95f : ((layer_idx == 5u) ? 4.35f : ((layer_idx >= 2u) ? 4.65f : ((layer_idx == 1u) ? 3.95f : 3.10f)));
+                        // Calibrated Larkum (2013) Layer-1 Apical Tuft Gain for Covert L4/L5 -> Premotor L3 BAC:
+                        // Strictly modulatory (0 autonomous spikes in darkness!); covert L4/L5 context cocks L3 apical tufts
+                        // silently so incoming L2 basal cues ignite nonlinear (Context x Query) BAC assemblies on first arrival!
                         float a_g = (layer_idx == 3u) ? 6.5f : ((layer_idx == 2u || layer_idx == 4u) ? 5.5f : 4.5f);
                         i_basal = i32(float(raw_b) * (b_g * p_inv));
                         i_apical = abl.silence_apical ? 0 : i32(float(raw_a) * (a_g * p_inv));
@@ -1134,9 +1134,9 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                                 }
                             }
                         }
-                        // Authentic VIP/SST/PV Three-Interneuron Disinhibitory Dendritic Gating (Pi et al. 2013 Nature / Fu 2014 Cell):
-                        // Phasic ACh novelty & NE arousal activate cortical VIP+ interneurons which suppress SST+ Martinotti cells,
-                        // opening apical tufts to encode novel context while keeping SST gates CLOSED against routine distractors!
+                        // Authentic VIP/SST/PV Three-Interneuron Disinhibitory Dendritic Gating (Pi et al. 2013 Nature / Zhang 2014 Science):
+                        // Phasic ACh novelty, NE arousal, AND active top-down prefrontal feedback (L4/L5 -> L3 VIP+ recruitment)
+                        // suppress SST+ Martinotti cells so covert L4/L5 working memory reliably gates L3 apical BAC readout!
                         bool vip_disinh = (!abl.silence_neuromod && (ext_ach_q > 12 || eff_ne > 14));
                         u32 sst_eff = vip_disinh ? (sst_cnt >> 2) : sst_cnt;
                         if (sst_eff > 0u && i_apical > 0) {
@@ -1223,14 +1223,17 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                     u32 ican_ema_min = (layer_idx >= 4u) ? 2u : 4u;
                     bool ican_self_ca = ((ring & 0xffu) != 0u) || (ema >= ican_ema_min);
                     i32 ican_curr = ((layer_idx >= 3u && layer_idx <= 5u) && is_pyr && st0_stf_hold && !ican_flushed && ican_self_ca)
-                                        ? ((layer_idx == 5u) ? 130 : 125)
+                                        ? ((layer_idx == 5u) ? 135 : 125)
                                         : 0;
-                    // Authentic Songbird Uva -> HVC / Broca Modulatory Vocal Efference Copy (Fee 2014 / Hickok 2012):
-                    // Strictly subthreshold alone (0 pA in silent darkness or non-vocal turns!) and bridges 1..5t phrase transitions
-                    // cleanly without bleeding across 5t inter-trial pauses, mapped onto Sperry-orthogonal L3 sub-assemblies!
+                    // Authentic Songbird 4-Band Uva -> HVC / Broca Modulatory Vocal Efference Copy (Fee 2014 / Hickok 2012):
+                    // - Band 3: onset / non-vocal band (ZERO negative shunt when !uva_on; +110 pA additive bias on active basal input!)
+                    // - Bands 0, 1, 2: post-v0, post-v1, post-v2 continuation bands (+230 / -150 pA across 1..3t phrase transitions!)
+                    // Cleanly isolates Window-1 v1 reinforcement (Bands 0/2) from Window-0 onset (Band 3) & Window-2 coda (Band 1)!
                     bool uva_on = (layer_idx == 3u && is_pyr && ((st0_stf_hold && ican_self_ca) || i_basal >= 80) &&
-                                   cr.last_vocal_tick > 0u && tick > cr.last_vocal_tick && tick <= cr.last_vocal_tick + 5u);
-                    i32 uva_curr = uva_on ? (((((tid >> 1) + (tid >> 5)) % 3u) == u32(cr.last_vocal_band)) ? 210 : -125) : 0;
+                                   cr.last_vocal_tick > 0u && tick > cr.last_vocal_tick && tick <= cr.last_vocal_tick + 3u);
+                    u32 uva_b = (((tid >> 1) + (tid >> 5)) & 3u);
+                    i32 uva_curr = uva_on ? ((uva_b == u32(cr.last_vocal_band)) ? 230 : -150)
+                                          : ((layer_idx == 3u && is_pyr && i_basal >= 80 && uva_b == 3u) ? 110 : 0);
                     i32 inp = is_sens ? eff_sens : (i_basal + bac_curr + ican_curr + uva_curr + sleep_drive + lman_curr + sens_curr - pv_shunt - col_shunt);
                     if (is_eff) inp += (i_apical >> 2);
                     if (d2_err_veto) {
@@ -1464,12 +1467,13 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                     i32 w_hi = (tk == TK_GLAND && src_l == 0u)
                                    ? 10
                                    : ((tk == TK_GLAND) ? 60
-                                                       : (is_eff ? 42
-                                                                 : ((layer_idx == 1u && src_l == 0u)
-                                                                        ? 44
-                                                                        : ((layer_idx >= 1u && src_l < layer_idx)
-                                                                               ? 34
-                                                                               : ((layer_idx >= 2u) ? (is_ext ? l2_ext_cap : l2_loc_cap) : ((layer_idx == 1u) ? (is_ext ? 28 : 22) : 22))))));
+                                                       : ((tk == TK_GRASP) ? 34
+                                                                           : (is_eff ? 42
+                                                                                     : ((layer_idx == 1u && src_l == 0u)
+                                                                                            ? 44
+                                                                                            : ((layer_idx >= 1u && src_l < layer_idx)
+                                                                                                   ? 34
+                                                                                                   : ((layer_idx >= 2u) ? (is_ext ? l2_ext_cap : l2_loc_cap) : ((layer_idx == 1u) ? (is_ext ? 28 : 22) : 22)))))));
                     if (tk == TK_GLAND) {
                         // Authentic Margin-Convergent Rescorla-Wagner / Shen (2008) Competitive D1/D2 Area-X:
                         // - Correct trials (+DA) consolidate gently without catastrophically overwriting the alternate class!
@@ -1641,28 +1645,29 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                         // Prevents dark persistent activity in L3/L4 from recruiting un-cued bystander cells during pitch-black delays!
                         bool sens_on = (layer_idx == 3u) ? (s_l_spk[1] != 0u)
                                                          : ((layer_idx == 4u) ? (s_l_spk[2] != 0u)
-                                                                              : ((layer_idx == 5u) ? (s_l_spk[3] != 0u && asc_sum > 140) : true));
-                        bool got_asc = (!pfc_shield) && sens_on && (asc_sum > 140);
+                                                                              : ((layer_idx == 5u) ? (s_l_spk[3] != 0u && asc_sum > 80) : true));
+                        bool got_asc = (!pfc_shield) && sens_on && (asc_sum > ((layer_idx >= 4u) ? 90 : 140));
                         if (cs_u <= 2u && pre_rec && post_recent && (got_asc || (!pfc_shield && sens_on && ext_ach_q > 12))) {
                             s_stp = (s & 0x1fffffffu) | 0xe0000000u; // One-shot crisp encode to stp=7!
                         } else if (is_wm_hub && pfc_gate_flush) {
                             // Authentic Ca2+-Buffered 3-Tier PBWM Gating (O'Reilly & Frank 2006 / Murray 2014):
-                            // - L3 (Slot 2) and -DA errors flush immediately to resting (stp=1).
-                            // - L4 (Slot 1 DLPFC): steps -2 on fresh +DA (7->5 -> survives single-band Win 2, retires on new episode!), flushes <=5!
-                            // - L5 (Slot 0 BA10): steps -1 across 3-syl phrases (7->6->5->4), flushes <=4!
+                            // - L3 (Premotor) and -DA errors flush immediately to resting (stp=1).
+                            // - L4 (DLPFC medium slot): steps -2 on +DA (7->5 -> retires cleanly on next Q&A trial!), flushes <=5!
+                            // - L5 (BA10 deep goal slot): steps -1 across 3-syl phrases (7->6->5->4 -> survives Win 2!), flushes <=4!
                             if (layer_idx == 4u && eff_da > 18 && cs_u >= 6u)
-                                s_stp = s - 0x40000000u;
+                                s_stp = s - 0x20000000u;
                             else if (layer_idx == 5u && eff_da > 18 && cs_u >= 5u)
                                 s_stp = s - 0x20000000u;
                             else
                                 s_stp = (s & 0x1fffffffu) | 0x20000000u;
-                        } else if ((layer_idx == 3u && ext_ach_q > 18 && !post_recent && cs_u <= 5u && cs_u >= 4u) ||
-                                   (layer_idx == 4u && ((ext_ach_q > 20 && cs_u == 4u) || (ext_ach_q > 32 && cs_u == 5u))) ||
-                                   (layer_idx == 5u && ((ext_ach_q > 20 && cs_u == 4u) || (ext_ach_q > 32 && cs_u <= 5u && cs_u >= 4u)))) {
-                            // Hasselmo (2006) Cholinergic New-Episode Retirement:
+                        } else if ((layer_idx == 3u && ((ext_ach_q > 18 && !post_recent && cs_u <= 5u && cs_u >= 4u) || (ext_ach_q > 42 && cs_u >= 4u))) ||
+                                   (layer_idx == 4u && ((ext_ach_q > 20 && cs_u == 4u) || (ext_ach_q > 42 && cs_u >= 4u))) ||
+                                   (layer_idx == 5u && ((ext_ach_q > 20 && cs_u == 4u) || (ext_ach_q > 42 && cs_u >= 4u)))) {
+                            // Hasselmo (2006) Weber-Fechner Cholinergic New-Episode Retirement:
                             // - L3 protects fresh 6..7 against distractors while retiring 4..5 on any sensory onset.
-                            // - L4 & L5 survive single-band mid-phrase cues (ext_ach_q~23) while cleanly retiring completed
-                            //   phrases (cs_u==4) or full multimodal new episodes (ext_ach_q>32) with ZERO inter-trial bleed!
+                            // - L4 & L5 survive single-band dark queries (ext_ach_q ~ 19-25) and continuous mid-trial transitions
+                            //   (Weber-Fechner rel_d -> ext_ach_q ~ 0), while a brand-new multimodal episode from silence
+                            //   (ext_ach_q > 42) cleanly retires prior-episode shields so new trials encode fresh on tick 1!
                             s_stp = (s & 0x1fffffffu) | 0x20000000u;
                         } else {
                             // Authentic Murray et al. (2014 Nature Neurosci) Intrinsic Cortical Timescale Hierarchy:
@@ -1951,15 +1956,20 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                 cr.mot_vocal2 = air_sac(rv2);
                 cr.mot_secrete = clampf(float(eu[8]) / (85.0f * nl), 0.0f, 1.0f);
 
-                // Authentic Pure-Sensory Nucleus Basalis Positive-Onset Cholinergic Novelty (Hasselmo 2006 / Yu & Dayan 2005):
+                // Authentic Pure-Sensory Weber-Fechner Nucleus Basalis Onset Cholinergic Novelty (Hasselmo 2006 / Yu & Dayan 2005):
                 // Measures strictly sensory-receptor spikes (`TK_EYE + TK_EAR + TK_CHEM`, 0 motor contamination!), normalized
-                // for sparse orthogonal channel activation (`clamp(n_sens, 4, 6)` -> +1 ocean jitter = 0 ACh, while ANY
-                // single crisp audio/visual band onset (+2 spk) fires equitable phasic ACh in both daylight and darkness!).
-                // Double-buffered via upper 6 bits of `peer_tpl_band` and published between ticks in body_ecology_step.
-                u32 n_sens = u32(bp.counts[TK_EYE]) + u32(bp.counts[TK_EAR]) + u32(bp.counts[TK_CHEM]);
-                float snorm = float(tot_sens_spk) / float(max_u32(4u, min_u32(6u, n_sens)));
+                // by relative contrast over baseline (`d_sn / (prev_sens + 0.25f)`):
+                // - Single-channel dark query (snorm~0.33 from 0): rel~1.33 -> ext_ach_q ~ 22 (VIP+ disinhibition, NO L4/L5 wipe!)
+                // - Full multimodal episode from silence (snorm>=0.67 from 0): rel>=2.67 -> ext_ach_q = 63 (clean episode reset!)
+                // - Continuous mid-trial / distractor / C->A transition (prev_sens>=0.33): rel<0.70 -> ext_ach_q = 0 (ZERO wipe!)
+                // Scale-invariant absolute sensory-channel firing rate (denom = 6.0f):
+                // Guarantees 1 active sensory channel (2 spk -> snorm=0.33, rel=1.33 -> ext_ach_q=22 > 12 VIP+ open, < 42 NO wipe!)
+                // and >=2 multimodal channels from silence (4+ spk -> snorm>=0.67, rel>=2.67 -> ext_ach_q=63 > 42 episode reset!)
+                // work identically on 4-sensor compact morphs AND 10-sensor 16L minds!
+                float snorm = float(tot_sens_spk) * (1.0f / 6.0f);
                 float d_sn = snorm - cr.prev_sens;
-                float new_ach = (d_sn > 0.20f) ? clampf((d_sn - 0.16f) * 2.1f, 0.0f, 1.0f) : 0.0f;
+                float rel_d = (d_sn > 0.16f) ? (d_sn / (cr.prev_sens + 0.25f)) : 0.0f;
+                float new_ach = (rel_d > 0.72f) ? clampf((rel_d - 0.60f) * 0.48f, 0.0f, 1.0f) : 0.0f;
                 u32 new_ach_q = u32(clamp_i32(i32(new_ach * 63.0f + 0.5f), 0, 63));
                 cr.peer_tpl_band = u8((cr.peer_tpl_band & 0x03u) | (new_ach_q << 2));
                 cr.prev_sens = snorm;
@@ -2125,7 +2135,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
     u32 n_ear_r = abl.deaf_ears ? 0u : u32(bp.counts[TK_EAR]);
     bool v2_self_shelter = (n_ear_r >= 1u && cr.last_vocal_tick > 0u && tick <= cr.last_vocal_tick + 20u && cr.last_vocal_band == 2u);
     bool v2_heard_shelter = (n_ear_r >= 1u && cr.last_heard_tick > 0u && tick <= cr.last_heard_tick + 32u && cr.last_heard_band == 2u);
-    float cav_atten = (n_ear_r >= 2u) ? 0.35f : ((n_ear_r == 1u) ? 0.60f : 1.00f);
+    float cav_atten = (n_ear_r >= 4u) ? 0.25f : ((n_ear_r == 3u) ? 0.34f : ((n_ear_r == 2u) ? 0.44f : ((n_ear_r == 1u) ? 0.65f : 1.00f)));
     bool shelter_beacon = (abl.challenge_tier >= 1u) && (near_wall || in_refuge) && (env_temp > 0.60f || env_temp < 0.38f) &&
                           (v2_self_shelter || v2_heard_shelter);
     bool acid_disperse = (abl.challenge_tier >= 1u) && (v2_self_shelter || v2_heard_shelter);
@@ -2186,9 +2196,9 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
         u32 n_ear_eff = abl.deaf_ears ? 0u : u32(bp.counts[TK_EAR]);
         u32 n_chem_eff = u32(bp.counts[TK_CHEM]);
         u32 act_sens_n = day_l ? n_eye_eff : n_ear_eff;
-        float sens_acuity = (act_sens_n >= 4u) ? 1.00f
-                                               : ((act_sens_n == 3u) ? 0.95f
-                                                                     : ((act_sens_n == 2u) ? 0.86f
+        float sens_acuity = (act_sens_n >= 4u) ? 1.04f
+                                               : ((act_sens_n == 3u) ? 0.93f
+                                                                     : ((act_sens_n == 2u) ? 0.84f
                                                                                            : ((act_sens_n == 1u) ? 0.30f : 0.00f)));
         // Authentic Contact Gustation & Olfactory Toxin Rejection (TK_CHEM):
         // Chemosensory organisms detect dissolved nutrient plumes and taste-reject corrosive chem_d BEFORE ingestion!
@@ -2265,10 +2275,10 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                     u32 p_ear = abl.deaf_ears ? 0u : u32(bp.counts[TK_EAR]);
                     bool day_evade = (wb.light[idx] >= 0.25f) &&
                                      ((p_eye == 0u && ((p_h & 7u) != 0u)) || (p_eye == 1u && ((p_h & 1u) != 0u)) ||
-                                      (p_eye == 2u && ((p_h & 7u) == 0u)));
+                                      (p_eye == 2u && ((p_h & ((abl.challenge_tier >= 2u) ? 3u : 7u)) == 0u)) || (p_eye == 3u && ((p_h & 7u) == 0u)));
                     bool night_evade = (wb.light[idx] < 0.25f) &&
                                        ((p_ear == 0u && ((p_h & 7u) != 0u)) || (p_ear == 1u && ((p_h & 1u) != 0u)) ||
-                                        (p_ear == 2u && ((p_h & 7u) == 0u)));
+                                        (p_ear == 2u && ((p_h & ((abl.challenge_tier >= 2u) ? 3u : 7u)) == 0u)) || (p_ear == 3u && ((p_h & 7u) == 0u)));
                     u32 expect = u32(OBJ_PREY) | (u32(INVALID_OBJ) << 16);
                     u32 want_n = u32(OBJ_NONE) | (u32(INVALID_OBJ) << 16);
                     if (!day_evade && !night_evade && atomic_cas_u32(reinterpret_cast<u32 *>(&ob.kind), expect, want_n) == expect) {

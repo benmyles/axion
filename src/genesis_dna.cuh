@@ -1116,6 +1116,7 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
                     bool is_corticobulb = (tz == 0u && sz >= 1u);
                     bool is_local_pyr = (sz == tz && tz >= 1u && !is_inh);
                     bool is_asc_pyr = (((sz == 0u && s_tk == TK_NEU_EXC && tz == 1u) || (sz >= 1u && tz == sz + 1u)) && !is_inh);
+                    bool is_asc_skip = (sz >= 1u && sz <= 3u && tz == sz + 2u && !is_inh);
                     bool is_desc_pyr = (sz > tz && tz >= 1u && !is_inh);
                     u32 dz_c = (sz > tz) ? (sz - tz) : (tz - sz);
                     // Collision-free anatomical rank-ordered cochlear/retinal/olfactory Sperry labeled-line columns!
@@ -1129,12 +1130,13 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
                     // Authentic Braitenberg & Schuz (1998) Scale-Invariant Cortical Convergence
                     // + 3-Tier Rigotti (2013 Nature) 4-Column Prefrontal Mixed-Selectivity Executive Feedback (L5->L4, L5->L3, L4->L3)
                     // + Perin-Markram (2011 PNAS) Clustered Prefrontal Recurrent Micro-Assemblies (L2..L5 local basal STF!)
-                    // + Supramodal BA10 L5 Corticobulbar Speech Readout (L5->GLAND without 60-tick tonic motor jamming on MUSCLE/GRASP!)
+                    // + Direct Feedforward Cortical Skip Stream (L1->L3, L2->L4, L3->L5) cutting sensory-to-HVC latency by 1 full tick!
                     bool is_desc_mix = (is_desc_pyr && ((tz == 3u && sz == 4u) || (tz == 4u && sz == 5u) || (tz == 3u && sz == 5u)));
-                    // Authentic Songbird/Human Corticobulbar Funnel (Jarvis 2019 / Miller & Cohen 2001):
-                    // Vocal syrinx TK_GLAND reads strictly from associative/premotor L2 & L3 (nonlinear L4/L5_apical x L2_basal
-                    // BAC assemblies) — NEVER bypassing association cortex via raw sensory L1 (final_L>=3) or linear L4/L5!
-                    bool no_direct_voc = (is_corticobulb && ((sz == 1u && final_L >= 3u) || sz >= 4u));
+                    // Authentic Songbird/Human Corticobulbar Funnel (Jarvis 2019 / Hickok 2012 / Miller & Cohen 2001):
+                    // Vocal syrinx TK_GLAND reads strictly from Premotor HVC/Broca (L3 on >=4L cortices, L2 on 3L),
+                    // where L4/L5 persistent apical context x L2 basal cue x Uva vocal efference copy form nonlinear
+                    // XOR sequence assemblies — eliminating linear L2 sensory-bigram bypass overwriting Window-0 speech!
+                    bool no_direct_voc = (is_corticobulb && ((sz == 1u && final_L >= 3u) || (sz == 2u && final_L >= 4u) || sz >= 4u));
                     bool is_pfc_loc = (is_local_pyr && tz >= 2u && tz <= 5u);
                     u32 n_br = is_hvc_extra ? 6u
                                             : (is_thalamo ? (is_maturation ? 2u : 12u)
@@ -1143,17 +1145,19 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
                                                                                                          : (is_corticobulb ? 8u
                                                                                                                            : ((sz == tz && tz >= 1u && is_inh) ? 4u
                                                                                                                                                                : (is_asc_pyr ? 6u
-                                                                                                                                                                             : (is_local_pyr ? 4u
-                                                                                                                                                                                             : ((sz == tz) ? 4u
-                                                                                                                                                                                                           : (is_desc_mix ? 6u
-                                                                                                                                                                                                                          : ((dz_c >= 2u && tz > 0u) ? 1u : 3u))))))))));
+                                                                                                                                                                             : (is_asc_skip ? 3u
+                                                                                                                                                                                            : (is_local_pyr ? 4u
+                                                                                                                                                                                                            : ((sz == tz) ? 4u
+                                                                                                                                                                                                                          : (is_desc_mix ? 6u
+                                                                                                                                                                                                                                         : ((dz_c >= 2u && tz > 0u) ? 1u : 3u)))))))))));
                     u32 max_land = is_thalamo ? 8u
                                               : ((is_corticobulb && is_inh) ? 1u
                                                                             : (is_corticobulb ? 5u
                                                                                               : ((sz == tz && tz >= 1u && is_inh) ? 6u
                                                                                                                                   : (is_asc_pyr ? 6u
-                                                                                                                                                : (is_desc_mix ? 6u
-                                                                                                                                                               : (is_local_pyr ? 4u : 5u))))));
+                                                                                                                                                : (is_asc_skip ? 3u
+                                                                                                                                                               : (is_desc_mix ? 6u
+                                                                                                                                                                              : (is_local_pyr ? 4u : 5u)))))));
                     for (u32 br = 0; br < n_br; ++br) {
                         u32 want_col = (is_asc_pyr && br >= 4u) ? ((s_col + 1u) & 3u)
                                        : (is_desc_mix ? ((s_col + br) & 3u)
@@ -1193,7 +1197,7 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
                             u32 cur_col = (u32(cx & 1) | (u32(cy & 1) << 1));
                             // Stride-2 Sperry column gliding strictly on cortico-cortical tracts (is_asc_pyr / is_local_pyr / is_desc_pyr);
                             // primary sensory projections (is_sens_col) keep crisp 1-cell bilateral retinotopic/tonotopic topography!
-                            i32 h_step = (cz == i32(tz) && !is_sens_col && (is_asc_pyr || is_local_pyr || is_desc_pyr) && cur_col == want_col) ? 2 : 1;
+                            i32 h_step = (cz == i32(tz) && !is_sens_col && (is_asc_pyr || is_asc_skip || is_local_pyr || is_desc_pyr) && cur_col == want_col) ? 2 : 1;
                             u32 step_r = mix(rng + stp * 17u + br * 97u);
                             rng = step_r;
                             for (u32 dir = 0; dir < n_dirs; ++dir) {
@@ -1241,7 +1245,7 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
                                     i32 adx = nx - i32(ux); if (adx < 0) adx = -adx;
                                     i32 ady = ny - i32(uy); if (ady < 0) ady = -ady;
                                     g += (20 - (adx + ady) * 2) + ((n_col == want_col) ? 38 : -16);
-                                } else if (is_asc_pyr) {
+                                } else if (is_asc_pyr || is_asc_skip) {
                                     g += (n_col == want_col) ? 32 : -14;
                                 } else if (is_local_pyr) {
                                     // Perin-Markram (2011 PNAS) spatially clustered prefrontal micro-assemblies (tight intra-column
@@ -1298,7 +1302,7 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
                                 //  only fall back to another column if 0 matching-column cells exist after step 14!)
                                 u32 p_col = (u32(cx & 1) | (u32(cy & 1) << 1));
                                 if (target_ok && t_tk == TK_NEU_EXC && p_col != want_col) {
-                                    if ((is_sens_col || is_local_pyr || is_asc_pyr || is_desc_pyr) && (landed_here > 0u || stp < 14u))
+                                    if ((is_sens_col || is_local_pyr || is_asc_pyr || is_asc_skip || is_desc_pyr) && (landed_here > 0u || stp < 14u))
                                         target_ok = false;
                                 }
 
