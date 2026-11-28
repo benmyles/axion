@@ -800,7 +800,7 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                                     u32 s = sq[j];
                                     if (s == 0u) break;
                                     u32 pre = s & 0xffu;
-                                    u32 delay = abl.zero_delays ? 2u : min_u32((s >> 23) & 7u, 4u);
+                                    u32 delay = abl.zero_delays ? 3u : min_u32((s >> 23) & 7u, 4u);
                                     u32 pre_r_b = u32(s_all_rings[src_l][pre]);
                                     u32 win = (pre_r_b >> delay) & 0x0fu;
                                     u32 elig_nz = (((s >> 16) & 0x7fu) ^ 64u);
@@ -855,7 +855,7 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                             u32 s = syn_reg[g * 4u + j];
                             if (s == 0u) break;
                             u32 pre = s & 0xffu;
-                            u32 delay = abl.zero_delays ? 2u : min_u32((s >> 23) & 7u, 4u);
+                            u32 delay = abl.zero_delays ? 3u : min_u32((s >> 23) & 7u, 4u);
                             u32 pre_r_b = u32(s_all_rings[src_l0][pre]);
                             u32 win = (pre_r_b >> delay) & 0x0fu;
                             u32 elig_nz = (((s >> 16) & 0x7fu) ^ 64u);
@@ -1438,7 +1438,7 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                     u32 pre = s & 0xffu;
                     bool is_ext = (src_l != layer_idx);
                     bool is_ap_syn = (s & 0x04000000u) != 0u;
-                    u32 delay = abl.zero_delays ? (is_ext ? 2u : 3u) : (is_ext ? min_u32(bfe_u32(s, 23u, 3u), 4u) : bfe_u32(s, 23u, 3u));
+                    u32 delay = abl.zero_delays ? 3u : (is_ext ? min_u32(bfe_u32(s, 23u, 3u), 4u) : bfe_u32(s, 23u, 3u));
                     u32 pre_r = u32(is_ext ? (s_l_spk[src_l] ? s_all_rings[src_l][pre] : 0u) : s_ring[pre]);
                     u32 shifted = pre_r >> delay;
                     u32 post4 = ring & 0x0fu;
@@ -1609,7 +1609,7 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                     if (!pre_inh && tk != TK_GLAND && dw == 0 && post_recent && !pre_rec && ema > comp_ema_thr && abs_w > comp_floor && ((tick + idx_k) & 3u) == 0u)
                         dw = -1;
                     i32 signed_dw = pre_inh ? -dw : dw;
-                    i32 homeo_floor = (layer_idx >= 1u && !is_eff) ? 12 : 26;
+                    i32 homeo_floor = (layer_idx == 1u && src_l == 0u) ? 24 : ((layer_idx >= 2u && src_l < layer_idx) ? 16 : ((layer_idx >= 1u && !is_eff) ? 12 : 26));
                     i32 homeo_ceil = (layer_idx >= 2u && !is_eff) ? 14 : 18;
                     u32 homeo_mask = (ema > u32(seizure_ema)) ? 3u : 15u;
                     if (!is_eff || (tk != TK_GLAND && ema > 192u)) {
