@@ -1,0 +1,39 @@
+{
+  "command": "genesis",
+  "kind": "genesis",
+  "archive": "",
+  "source": "/var/tmp/axion_v55_e1.gen",
+  "device": "NVIDIA RTX PRO 2000 Blackwell Generation Laptop GPU",
+  "title": "Axion Genesis v55 · Neocortex Spiking Mind",
+  "subtitle": "1024×1024 Trisolaris-17 · 1024 slots · 32,000 ticks · Gen 209 · 348 morphs · up to 16 layers",
+  "family": "Natural births",
+  "measure": 122424.0,
+  "unit": " births",
+  "stats": [
+    [
+      "Survivors / Births",
+      "1015 / 122,424"
+    ],
+    [
+      "Morphs / Gen",
+      "348 / G209"
+    ],
+    [
+      "Layers / Fan-In",
+      "9.83 (16L) · 192"
+    ]
+  ],
+  "narrative": [
+    "1024 unified CA-DNA organisms evolved 32,000 ticks (36 ticks/s): 122,424 births, Gen 209, up to 16 layers & 192-syn hubs.",
+    "Avg 1173.7 neurons (E 911.46/PV 127.60/SST 127.99): 1,434 prey, 621 pods, 660 shelters, 2,695,468 vocal replies.",
+    "Zero hardcoding: 1 zygote → multi-thousand-neuron neocortex + NMDA subunits + PV k-WTA + Burstprop/dPC (4 B/syn)."
+  ],
+  "bullets": [
+    "Spikes: 3,103,929,021, live STDP edits: 11,506,975,752."
+  ],
+  "id": 14850,
+  "path": "runs/00014850-genesis",
+  "date": "2026-11-28T20:46:39Z",
+  "version": 1,
+  "genesis_mode": "evolve"
+}

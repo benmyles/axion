@@ -2,37 +2,37 @@
   "command": "genesis",
   "kind": "genesis",
   "archive": "",
-  "source": "examples/genesis-v54.gen",
+  "source": "examples/genesis-v55.gen",
   "device": "NVIDIA RTX PRO 2000 Blackwell Generation Laptop GPU",
-  "title": "Axion Genesis v54 · Multi-Agent Spiking Mind",
-  "subtitle": "4 Agents · Gen 170 · 10L · 1438 neu · 16 turns · 115 peer replies",
+  "title": "Axion Genesis v55 · Multi-Agent Spiking Mind",
+  "subtitle": "4 Agents · Gen 199 · 10L · 1182 neu · 12 turns · 88 peer replies",
   "family": "Sensory turns",
-  "measure": 16.0,
+  "measure": 12.0,
   "unit": " turns",
   "stats": [
     [
       "Layers / Neurons",
-      "10L / 1438"
+      "10L / 1182"
     ],
     [
       "E/I Cells",
-      "1070E/182PV/179SST"
+      "944E/122PV/109SST"
     ],
     [
       "Organs",
-      "2E/2A/6G"
+      "4E/2A/3G"
     ]
   ],
   "narrative": [
     "Live non-LLM sensory-acoustic dialogue with 4 evolved Blackwell spiking organisms.",
-    "Lead organs: eye=2, ear=2, gland=6; live peer vocal replies=115."
+    "Lead organs: eye=4, ear=2, gland=3; live peer vocal replies=88."
   ],
   "bullets": [
     "Zero LLMs · Zero text lookup tables · Direct GPU spiking assembly, DA RPE & multi-syllable vocal readout."
   ],
-  "id": 14848,
-  "path": "runs/00014848-genesis",
-  "date": "2026-11-28T11:12:19Z",
+  "id": 14853,
+  "path": "runs/00014853-genesis",
+  "date": "2026-11-28T20:48:00Z",
   "version": 1,
   "genesis_mode": "converse"
 }
