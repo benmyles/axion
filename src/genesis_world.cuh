@@ -256,8 +256,8 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
     float cond_k = is_wall ? 0.03f : (0.14f * (1.0f - 0.55f * shelter_f));
     // Deep water buffers scorching Syzygy heat; polymer shelters insulate against BOTH Syzygy heat & Cryo-Eclipse chill!
     float heat_depth_buf = clampf(w * 0.10f, 0.0f, 0.16f);
-    float night_amb = chaot_heat ? clampf(0.70f - heat_depth_buf - shelter_f * 0.20f, 0.45f, 0.72f)
-                                 : (polar_winter ? (0.22f + shelter_f * 0.14f)
+    float night_amb = chaot_heat ? clampf(0.66f - heat_depth_buf - shelter_f * 0.18f, 0.45f, 0.68f)
+                                 : (polar_winter ? (0.26f + shelter_f * 0.12f)
                                                  : ((challenge_tier >= 1u) ? (0.24f + 0.24f * clampf(sun_phase, 0.0f, 1.1f)) : 0.38f));
     float cool_k = (chaot_heat ? 0.013f : 0.009f) * (1.0f - 0.65f * shelter_f);
     float t_new = tc + cond_k * lap_t + 0.005f * (light_val - 0.40f) - cool_k * (tc - night_amb);
