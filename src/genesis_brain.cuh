@@ -1941,7 +1941,9 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                 cr.mot_dig = clampf(float(eu[2]) / (85.0f * ng_d), 0.0f, 1.0f);
                 cr.mot_build = clampf(float(eu[3]) / (85.0f * ng_b), 0.0f, 1.0f);
                 cr.mot_eat = clampf(float(eu[4]) / (75.0f * ng_e), 0.0f, 1.0f);
-                cr.mot_catalyze = clampf(float(eu[5]) / (80.0f * nl), 0.0f, 1.0f);
+                // Normalize digestive catalysis per active glottic fold so Area-X vocal specialization never penalizes catalysis!
+                float n_cat_f = float(max_u32(1u, (u32(bp.counts[TK_GLAND]) + 2u) / 3u));
+                cr.mot_catalyze = clampf(float(eu[5]) / (80.0f * n_cat_f), 0.0f, 1.0f);
                 // Exact per-fold normalization + winner-preserving respiratory air-sac Bernoulli shunting!
                 // Peak open fold keeps 100% lung pressure (exact ties stay exact ties); weaker simultaneous folds attenuate by (rv/rmax)^2!
                 float nf0 = float(max_u32(1u, eu[10]));
@@ -2193,8 +2195,9 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
         float take_d = clampf(wb.chem_d[idx], 0.0f, eat_rate * 0.40f);
         bool got_food = false;
         // Balanced 50/50 ocean diurnal/nocturnal sensory crossover (open-ocean median ~0.31 + MAT_CATALYST glow 0.332 at night ->
-        // 0.36 gives true 50/50 diurnal optical & nocturnal acoustic selection so deaf mutants cannot cheat midnight on catalyst tiles!)
-        bool day_l = (wb.light[idx] >= 0.36f);
+        // 0.36 on Trisolaris challenge>=2 gives true 50/50 diurnal optical & nocturnal acoustic selection; 0.25 on challenge 1!)
+        float day_thr = (abl.challenge_tier >= 2u) ? 0.36f : 0.25f;
+        bool day_l = (wb.light[idx] >= day_thr);
         // Authentic Vertebrate 4-Channel Split-Optics Retina & 4-Band Basilar-Papilla Spectral Acuity:
         // Normalized to 1.00x at full 4-channel filter bank (0 -> 0.30 -> 0.86 -> 0.95 -> 1.00):
         // Preserves thriving agile 12-16L predator ecology while closing the blind/deaf (`act_sens_n == 0`) freeloader loophole!
@@ -2254,7 +2257,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                                  cr.carry_a < cr.carry_b ? cr.carry_a : cr.carry_b);
         cr.carry_a -= react_amt; cr.carry_b -= react_amt;
         cr.carry_c = clampf(cr.carry_c + react_amt * 1.25f, 0.0f, 2.0f);
-        float synth_atp = react_amt * ((abl.challenge_tier >= 2u) ? 5.0f : 10.5f);
+        float synth_atp = react_amt * ((abl.challenge_tier >= 2u) ? 4.6f : 10.5f);
         cr.atp += synth_atp; cr.energy_gained += synth_atp;
         if (ctr) {
             atomic_add_u64(&ctr->total_energy_x100, u64(synth_atp * 100.0f));
@@ -2279,10 +2282,11 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                     u32 p_h = tick + cid + oi;
                     u32 p_eye = abl.blind_eyes ? 0u : u32(bp.counts[TK_EYE]);
                     u32 p_ear = abl.deaf_ears ? 0u : u32(bp.counts[TK_EAR]);
-                    bool day_evade = (wb.light[idx] >= 0.36f) &&
+                    float p_day_thr = (abl.challenge_tier >= 2u) ? 0.36f : 0.25f;
+                    bool day_evade = (wb.light[idx] >= p_day_thr) &&
                                      ((p_eye == 0u && ((p_h & 7u) != 0u)) || (p_eye == 1u && ((p_h & 1u) != 0u)) ||
                                       (p_eye == 2u && ((p_h & ((abl.challenge_tier >= 2u) ? 3u : 7u)) == 0u)) || (p_eye == 3u && ((p_h & 7u) == 0u)));
-                    bool night_evade = (wb.light[idx] < 0.36f) &&
+                    bool night_evade = (wb.light[idx] < p_day_thr) &&
                                        ((p_ear == 0u && ((p_h & 7u) != 0u)) || (p_ear == 1u && ((p_h & 1u) != 0u)) ||
                                         (p_ear == 2u && ((p_h & ((abl.challenge_tier >= 2u) ? 3u : 7u)) == 0u)) || (p_ear == 3u && ((p_h & 7u) == 0u)));
                     u32 expect = u32(OBJ_PREY) | (u32(INVALID_OBJ) << 16);
@@ -2305,12 +2309,12 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                                 atomic_add_u32(&ctr->total_prey_caught, 1u);
                             }
                         } else {
-                            // True Aposematic Batesian Venom Lethality (coral-snake neurotoxin — STRICTLY net-lethal to blind-guess!):
-                            // Edible prey (+52*1.18=+61 ATP) vs Venomous mimic (-66 ATP, -68 HP) -> blind 50/50 guessing loses ATP & dies in 2 bites,
-                            // forcing BOTH TK_EYE/TK_EAR morph discrimination AND live STDP seasonal reversal!
-                            float dmg = 68.0f * (1.0f - 0.25f * bp.armor_factor);
+                            // True Emetic Aposematic Batesian Neurotoxin (Brower 1958 — painful sub-lethal on Bite #1, lethal on Bite #2-3!):
+                            // Bite #1 (-11 ATP, -44 HP) keeps a healthy hunter alive to receive the -1.00 VTA RPE and reverse its
+                            // sensory-motor weights via live 3-factor STDP, whereas frozen/non-plastic hunters repeat-bite and die!
+                            float dmg = 44.0f * (1.0f - 0.25f * bp.armor_factor);
                             cr.hp -= dmg;
-                            cr.atp -= 66.0f;
+                            cr.atp -= 11.0f;
                         }
                     }
                 } else if (ob.kind == OBJ_FUEL && cr.mot_eat > 0.15f && ob.energy > 0.5f) {
@@ -2389,7 +2393,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                         bool alarm_brace = (cr.last_heard_tick > 0u && tick <= cr.last_heard_tick + 20u && cr.last_heard_band == 1u);
                         bool v1_startle = (abl.challenge_tier >= 1u && cr.last_vocal_tick > 0u && tick <= cr.last_vocal_tick + 16u && cr.last_vocal_band == 1u);
                         bool v_lure = (abl.challenge_tier >= 2u && cr.last_vocal_tick > 0u && tick <= cr.last_vocal_tick + 16u && cr.last_vocal_band != 1u);
-                        u32 a_sens = (wb.light[idx] >= 0.36f)
+                        u32 a_sens = (wb.light[idx] >= ((abl.challenge_tier >= 2u) ? 0.36f : 0.25f))
                                          ? (abl.blind_eyes ? 0u : u32(bp.counts[TK_EYE]))
                                          : (abl.deaf_ears ? 0u : u32(bp.counts[TK_EAR]));
                         float sens_vuln_m = (a_sens >= 4u) ? 0.84f : ((a_sens == 3u) ? 0.94f : ((a_sens == 2u) ? 1.00f : ((a_sens == 1u) ? 1.40f : 1.80f)));
@@ -2644,7 +2648,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                 if (vctx == 0u) {
                     if (dom_b == 0u) {
                         if (wb.chem_c[idx] > 0.14f) {
-                            u32 v0_sn = (wb.light[idx] >= 0.36f)
+                            u32 v0_sn = (wb.light[idx] >= ((abl.challenge_tier >= 2u) ? 0.36f : 0.25f))
                                             ? (abl.blind_eyes ? 0u : u32(bp.counts[TK_EYE]))
                                             : (abl.deaf_ears ? 0u : u32(bp.counts[TK_EAR]));
                             float v0_sens_m = (v0_sn >= 2u) ? 1.00f : ((v0_sn == 1u) ? 0.65f : 0.30f);
