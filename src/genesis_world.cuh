@@ -327,9 +327,9 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
     // Strictly barren open ocean (85% of planet) vs rich 16 archipelago reefs:
     // Blind 1-layer CHEM torpedoes starve crossing barren ocean, while sighted (EYE) + eared (EAR) + sonar (GLAND)
     // multi-layer hunters spot distant sunlit reefs, silent daylight prey, and active-sonar nocturnal prey!
-    float win_mul = polar_winter ? 0.35f : 1.0f;
+    float win_mul = polar_winter ? 0.55f : 1.0f;
     float reef_pk = (reef_ripe ? 0.120f : 0.036f) * win_mul;
-    float photo_k = (in_reef ? reef_pk : 0.0f) * (polar_winter ? 0.45f : light_val) * clampf(w, 0.0f, 1.5f);
+    float photo_k = (in_reef ? reef_pk : 0.0f) * (polar_winter ? 0.65f : light_val) * clampf(w, 0.0f, 1.5f);
     float d_ab = in_reef ? (photo_k * ca * (1.0f - clampf(cb, 0.0f, 1.0f))) : 0.0f;
     ca -= d_ab * 0.50f;
     cb += d_ab + (in_reef ? (reef_ripe ? 0.044f : 0.014f) * win_mul * (0.45f + light_val) : 0.0f);

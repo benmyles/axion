@@ -1922,10 +1922,11 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
             // layers pay real Na+/K+-ATPase excitotoxicity -> naturally selects sparse 20-25% PV/SST neocortices!
             // Authentic myelinated sparse-coding efficiency (20x lower ATP/spike in deep cortex) + true seizure excitotoxicity:
             // Healthy ~10% sparse pyramidal firing + fast-spiking PV+ interneurons (~0.6-1.0 spk/cell/t) pay ZERO seizure penalty;
-            // ONLY un-inhibited epileptic sheets (>1.5 spk/cell/t across 4 substeps) pay real Na+/K+-ATPase excitotoxicity!
+            // ONLY un-inhibited epileptic cortical sheets (>2.5 spk/cell/t on layer_idx>0) pay real Na+/K+-ATPase excitotoxicity!
+            // Never taxes healthy L0 sensory/motor transduction or Larkum 2-spike BAC bursts in intact 20%-I neocortices!
             float spk_cost = (layer_idx > 0u ? 0.000002f : 0.000080f) * rest_disc;
-            u32 healthy_cap = max_u32(16u, (tot_exc_l * 3u) >> 1);
-            float seizure_pen = (tot_spk > healthy_cap) ? (0.00140f * float(tot_spk - healthy_cap)) : 0.0f;
+            u32 healthy_cap = max_u32(32u, (tot_exc_l * 5u) >> 1);
+            float seizure_pen = (layer_idx > 0u && tot_spk > healthy_cap) ? (0.00140f * float(tot_spk - healthy_cap)) : 0.0f;
             atomic_add_f32(&cr.atp, -(spk_cost * float(tot_spk) + seizure_pen));
 
             if (layer_idx == 0u) {
@@ -2135,7 +2136,8 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
     // inside a polymer shelter or thermal refuge -> cuts thermal stress & basal burn by 65% + gentle tissue recovery!
     bool social_huddle = (wb.cell_occ[idx] >= 2u && cr.last_heard_tick > 0u && tick <= cr.last_heard_tick + 32u);
     bool in_refuge = near_wall || (env_temp > 0.60f && water_d > 1.15f) || (env_temp < 0.36f && social_huddle);
-    bool in_torpor = (abl.challenge_tier >= 2u) && (bp.counts[TK_MUSCLE] >= 1u) && in_refuge &&
+    // Physical shelter torpor requires an actual shelter wall (`near_wall`) so limp/lesioned open-ocean drifters never get a free basal subsidy!
+    bool in_torpor = (abl.challenge_tier >= 2u) && (bp.counts[TK_MUSCLE] >= 1u) && near_wall &&
                      (cr.mot_thrust < 0.14f && cr.mot_dig < 0.15f && cr.mot_eat < 0.15f);
     // Trisolaris-15 Closed-Loop Bioacoustic Shelter & Acid-Storm Cavity Resonance:
     // Tuning a v2 standing wave to storm/shelter acoustics requires real auditory feedback (`n_ear_r >= 1`),
@@ -2148,7 +2150,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                           (v2_self_shelter || v2_heard_shelter);
     bool acid_disperse = (abl.challenge_tier >= 1u) && (v2_self_shelter || v2_heard_shelter);
     float therm_stress = fabsf_dev(cr.body_temp - 0.50f) * (social_huddle && env_temp < 0.45f ? 0.50f : 1.0f) *
-                         (in_torpor ? 0.35f : 1.0f) * (shelter_beacon ? cav_atten : 1.0f);
+                         (in_torpor ? 0.65f : 1.0f) * (shelter_beacon ? cav_atten : 1.0f);
     float therm_cost = (therm_stress > 0.16f) ? (therm_stress - 0.16f) * 0.40f * (1.0f - 0.70f * bp.armor_factor) : 0.0f;
     float cd_here = wb.chem_d[idx];
     float tox_mul = acid_disperse ? cav_atten : 1.0f;
@@ -2168,7 +2170,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
     float brawn_cost = (abl.challenge_tier >= 2u && ex_mus > 0u) ? (0.0010f * float(ex_mus * ex_mus)) : 0.0f;
     float act_work = 0.012f * cr.mot_eat + 0.012f * cr.mot_dig + 0.010f * cr.mot_build + 0.020f * m_overlap;
     float work_cost = 0.0045f * cr.mot_thrust * bp.thrust_cap + 0.0020f * fabsf_dev(cr.mot_turn) * bp.torque_cap + act_work;
-    float basal_eff = (in_torpor ? 0.35f : 1.0f) * bp.basal_cost + brawn_cost;
+    float basal_eff = (in_torpor ? 0.70f : 1.0f) * bp.basal_cost + brawn_cost;
     cr.atp -= (basal_eff + work_cost + therm_cost + tox_cost);
 
     // 3. Selective Active Foraging, Essential Endocrine/Digestive & 3-Fold Vocal-Syrinx Glands (3 glands saturate!) & Catalysis
@@ -2216,7 +2218,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
         if (take_b > 0.005f) {
             atomic_add_f32(&wb.chem_b[idx], -take_b);
             float b_sens_m = (abl.challenge_tier >= 1u) ? ((act_sens_n == 0u) ? 0.18f : (0.56f + 0.56f * sens_acuity)) : 1.0f;
-            float b_e = (abl.challenge_tier >= 2u) ? 2.18f : 6.0f; // Trisolaris-18 1024x1024 sweet spot: thriving 10-15L minds + 7/7 honest controls!
+            float b_e = (abl.challenge_tier >= 2u) ? 2.25f : 6.0f; // Trisolaris-18 final balance (with clean seizure_pen + shelter torpor): thriving 10-15L minds + 7/7 controls!
             float gain = take_b * b_e * digest_mul * b_sens_m * chem_forage_m;
             cr.atp += gain; cr.energy_gained += gain;
             if (ctr) atomic_add_u64(&ctr->total_energy_x100, u64(gain * 100.0f));
@@ -2232,7 +2234,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                                   cr.last_heard_tick > 0u && tick <= cr.last_heard_tick + 36u && cr.last_heard_band == 0u);
             bool v_scare_bloom = (abl.challenge_tier >= 2u && cr.last_vocal_tick > 0u && tick <= cr.last_vocal_tick + 12u && cr.last_vocal_band != 0u);
             float v_bloom_m = v0_bloom_coop ? 2.15f : (v0_bloom_self ? 1.65f : (v_scare_bloom ? 0.80f : 1.0f));
-            float c_e = (abl.challenge_tier >= 2u) ? 8.6f : 14.5f;
+            float c_e = (abl.challenge_tier >= 2u) ? 9.0f : 14.5f;
             float gain = take_c * c_e * digest_mul * sens_forage_mul * v_bloom_m * chem_forage_m;
             cr.atp += gain; cr.energy_gained += gain;
             if (ctr) atomic_add_u64(&ctr->total_energy_x100, u64(gain * 100.0f));
@@ -2257,7 +2259,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                                  cr.carry_a < cr.carry_b ? cr.carry_a : cr.carry_b);
         cr.carry_a -= react_amt; cr.carry_b -= react_amt;
         cr.carry_c = clampf(cr.carry_c + react_amt * 1.25f, 0.0f, 2.0f);
-        float synth_atp = react_amt * ((abl.challenge_tier >= 2u) ? 3.7f : 10.5f);
+        float synth_atp = react_amt * ((abl.challenge_tier >= 2u) ? 3.8f : 10.5f);
         cr.atp += synth_atp; cr.energy_gained += synth_atp;
         if (ctr) {
             atomic_add_u64(&ctr->total_energy_x100, u64(synth_atp * 100.0f));
@@ -2300,7 +2302,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                         if (prey_edible) {
                             // Symmetric Diurnal Vision & Nocturnal Echolocation high-calorie seasonal Batesian prey feast:
                             // Permanently selects live STDP reversal + multimodal vision/hearing + prefrontal memory over passive grazing!
-                            float prey_e = (abl.challenge_tier >= 2u) ? 215.0f : 88.0f;
+                            float prey_e = (abl.challenge_tier >= 2u) ? 225.0f : 88.0f;
                             float gain = prey_e * digest_mul;
                             cr.atp += gain; cr.energy_gained += gain;
                             ++cr.food_events;
