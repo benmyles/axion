@@ -628,8 +628,11 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                 u32 ch = (ux + uy) & 3u;
                 if (ch == 0u) v = ld_nc_f32(wb.chem_c + cidx_r) * 1.85f;
                 else if (ch == 1u) v = ld_nc_f32(wb.chem_d + cidx_r) * 3.8f;
-                else if (ch == 2u) v = ld_nc_f32(wb.chem_b + cidx_r) * 0.85f;
-                else {
+                else if (ch == 2u) {
+                    // Authentic baseline seawater subtraction: respond strictly to nutrient blooms above ambient ocean floor!
+                    float cb_v = ld_nc_f32(wb.chem_b + cidx_r);
+                    v = (cb_v > 0.32f) ? ((cb_v - 0.32f) * 1.45f) : 0.0f;
+                } else {
                     float t_err = fabsf_dev(cr.body_temp - 0.50f);
                     v = clampf((t_err > 0.16f ? (t_err - 0.16f) * 3.2f : 0.0f) +
                                (cr.carried_obj != INVALID_OBJ ? 1.25f : 0.0f), 0.0f, 1.5f);
@@ -1210,11 +1213,13 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                     } else if ((tk == TK_GLAND && eff_ne > 24) || (is_eff && eff_da < -10)) {
                         lman_curr = (i32(mix(((tick >> 1) * 2654435761u) ^ (tid * 31337u)) & 255u) - 128) * 3;
                     }
-                    // Authentic Weber-Fechner / Shapley (1984) Smooth Compressive Retinal Adaptation (ZERO oscillation!):
-                    // Unchanging static daylight wallpaper smoothly adapts below threshold while moving prey/predators/reefs stay crisp!
+                    // Authentic Weber-Fechner / Shapley (1984) Retinal + Kurahashi & Menini (1997 Nature) Olfactory CNG Adaptation:
+                    // Unchanging static daylight wallpaper or constant ambient chemistry smoothly adapts below threshold while
+                    // moving prey/predators/reefs and fresh nutrient/toxin plumes stay crisp (ZERO dark tonic flooding!).
                     i32 eff_sens = sens_curr;
-                    if (is_sens && tk == TK_EYE && ema > 8u && eff_sens > 0) {
-                        eff_sens = (eff_sens * 28) / i32(28u + ema);
+                    if (is_sens && eff_sens > 0) {
+                        if (tk == TK_EYE && ema > 8u) eff_sens = (eff_sens * 28) / i32(28u + ema);
+                        else if (tk == TK_CHEM && ema > 4u) eff_sens = (eff_sens * 18) / i32(18u + ema);
                     }
                     // Authentic Egorov et al. (2002 Nature) Intrinsic Ca2+-Gated Entorhinal/Prefrontal I_CAN Persistence:
                     // Strictly self-Ca2+ gated (ring!=0 || ema>=ican_ema_min -> ZERO un-cued bystander hijack!) and calibrated
@@ -1226,14 +1231,12 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                                         ? ((layer_idx == 5u) ? 135 : 125)
                                         : 0;
                     // Authentic Songbird 4-Band Uva -> HVC / Broca Modulatory Vocal Efference Copy (Fee 2014 / Hickok 2012):
-                    // - Band 3: onset / non-vocal band (ZERO negative shunt when !uva_on; +110 pA additive bias on active basal input!)
                     // - Bands 0, 1, 2: post-v0, post-v1, post-v2 continuation bands (+230 / -150 pA across 1..3t phrase transitions!)
-                    // Cleanly isolates Window-1 v1 reinforcement (Bands 0/2) from Window-0 onset (Band 3) & Window-2 coda (Band 1)!
+                    // - Band 3: dedicated onset/non-vocal pool (ZERO common-mode bias during !uva_on -> sharp orthogonal Q&A/Peer/Ctx!)
                     bool uva_on = (layer_idx == 3u && is_pyr && ((st0_stf_hold && ican_self_ca) || i_basal >= 80) &&
                                    cr.last_vocal_tick > 0u && tick > cr.last_vocal_tick && tick <= cr.last_vocal_tick + 3u);
                     u32 uva_b = (((tid >> 1) + (tid >> 5)) & 3u);
-                    i32 uva_curr = uva_on ? ((uva_b == u32(cr.last_vocal_band)) ? 230 : -150)
-                                          : ((layer_idx == 3u && is_pyr && i_basal >= 80 && uva_b == 3u) ? 110 : 0);
+                    i32 uva_curr = uva_on ? ((uva_b == u32(cr.last_vocal_band)) ? 230 : -150) : 0;
                     i32 inp = is_sens ? eff_sens : (i_basal + bac_curr + ican_curr + uva_curr + sleep_drive + lman_curr + sens_curr - pv_shunt - col_shunt);
                     if (is_eff) inp += (i_apical >> 2);
                     if (d2_err_veto) {
@@ -1467,7 +1470,7 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                     i32 w_hi = (tk == TK_GLAND && src_l == 0u)
                                    ? 10
                                    : ((tk == TK_GLAND) ? 60
-                                                       : ((tk == TK_GRASP) ? 34
+                                                       : ((tk == TK_GRASP) ? 22
                                                                            : (is_eff ? 42
                                                                                      : ((layer_idx == 1u && src_l == 0u)
                                                                                             ? 44
@@ -1655,7 +1658,7 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                             // - L4 (DLPFC medium slot): steps -2 on +DA (7->5 -> retires cleanly on next Q&A trial!), flushes <=5!
                             // - L5 (BA10 deep goal slot): steps -1 across 3-syl phrases (7->6->5->4 -> survives Win 2!), flushes <=4!
                             if (layer_idx == 4u && eff_da > 18 && cs_u >= 6u)
-                                s_stp = s - 0x20000000u;
+                                s_stp = s - 0x40000000u;
                             else if (layer_idx == 5u && eff_da > 18 && cs_u >= 5u)
                                 s_stp = s - 0x20000000u;
                             else
@@ -2196,9 +2199,9 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
         u32 n_ear_eff = abl.deaf_ears ? 0u : u32(bp.counts[TK_EAR]);
         u32 n_chem_eff = u32(bp.counts[TK_CHEM]);
         u32 act_sens_n = day_l ? n_eye_eff : n_ear_eff;
-        float sens_acuity = (act_sens_n >= 4u) ? 1.04f
-                                               : ((act_sens_n == 3u) ? 0.93f
-                                                                     : ((act_sens_n == 2u) ? 0.84f
+        float sens_acuity = (act_sens_n >= 4u) ? 1.02f
+                                               : ((act_sens_n == 3u) ? 0.92f
+                                                                     : ((act_sens_n == 2u) ? 0.82f
                                                                                            : ((act_sens_n == 1u) ? 0.30f : 0.00f)));
         // Authentic Contact Gustation & Olfactory Toxin Rejection (TK_CHEM):
         // Chemosensory organisms detect dissolved nutrient plumes and taste-reject corrosive chem_d BEFORE ingestion!
@@ -2207,7 +2210,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
         if (take_b > 0.005f) {
             atomic_add_f32(&wb.chem_b[idx], -take_b);
             float b_sens_m = (abl.challenge_tier >= 1u) ? ((act_sens_n == 0u) ? 0.28f : (0.56f + 0.56f * sens_acuity)) : 1.0f;
-            float b_e = (abl.challenge_tier >= 2u) ? 2.4f : 6.0f; // Trisolaris-13 golden balance -> thriving pop + cognitive hunting/tools!
+            float b_e = (abl.challenge_tier >= 2u) ? 2.0f : 6.0f; // Trisolaris-18 anti-saturation balance -> active hunting/STDP/BAC over passive grazing!
             float gain = take_b * b_e * digest_mul * b_sens_m * chem_forage_m;
             cr.atp += gain; cr.energy_gained += gain;
             if (ctr) atomic_add_u64(&ctr->total_energy_x100, u64(gain * 100.0f));
@@ -2223,7 +2226,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                                   cr.last_heard_tick > 0u && tick <= cr.last_heard_tick + 36u && cr.last_heard_band == 0u);
             bool v_scare_bloom = (abl.challenge_tier >= 2u && cr.last_vocal_tick > 0u && tick <= cr.last_vocal_tick + 12u && cr.last_vocal_band != 0u);
             float v_bloom_m = v0_bloom_coop ? 2.15f : (v0_bloom_self ? 1.65f : (v_scare_bloom ? 0.80f : 1.0f));
-            float c_e = (abl.challenge_tier >= 2u) ? 9.2f : 14.5f;
+            float c_e = (abl.challenge_tier >= 2u) ? 8.2f : 14.5f;
             float gain = take_c * c_e * digest_mul * sens_forage_mul * v_bloom_m * chem_forage_m;
             cr.atp += gain; cr.energy_gained += gain;
             if (ctr) atomic_add_u64(&ctr->total_energy_x100, u64(gain * 100.0f));
@@ -2248,7 +2251,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                                  cr.carry_a < cr.carry_b ? cr.carry_a : cr.carry_b);
         cr.carry_a -= react_amt; cr.carry_b -= react_amt;
         cr.carry_c = clampf(cr.carry_c + react_amt * 1.25f, 0.0f, 2.0f);
-        float synth_atp = react_amt * ((abl.challenge_tier >= 2u) ? 6.0f : 10.5f);
+        float synth_atp = react_amt * ((abl.challenge_tier >= 2u) ? 5.0f : 10.5f);
         cr.atp += synth_atp; cr.energy_gained += synth_atp;
         if (ctr) {
             atomic_add_u64(&ctr->total_energy_x100, u64(synth_atp * 100.0f));

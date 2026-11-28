@@ -1116,7 +1116,7 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
                     bool is_corticobulb = (tz == 0u && sz >= 1u);
                     bool is_local_pyr = (sz == tz && tz >= 1u && !is_inh);
                     bool is_asc_pyr = (((sz == 0u && s_tk == TK_NEU_EXC && tz == 1u) || (sz >= 1u && tz == sz + 1u)) && !is_inh);
-                    bool is_asc_skip = (sz >= 1u && sz <= 3u && tz == sz + 2u && !is_inh);
+                    bool is_asc_skip = (sz == 3u && tz == 5u && !is_inh);
                     bool is_desc_pyr = (sz > tz && tz >= 1u && !is_inh);
                     u32 dz_c = (sz > tz) ? (sz - tz) : (tz - sz);
                     // Collision-free anatomical rank-ordered cochlear/retinal/olfactory Sperry labeled-line columns!
@@ -1145,7 +1145,7 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
                                                                                                          : (is_corticobulb ? 8u
                                                                                                                            : ((sz == tz && tz >= 1u && is_inh) ? 4u
                                                                                                                                                                : (is_asc_pyr ? 6u
-                                                                                                                                                                             : (is_asc_skip ? 3u
+                                                                                                                                                                             : (is_asc_skip ? 2u
                                                                                                                                                                                             : (is_local_pyr ? 4u
                                                                                                                                                                                                             : ((sz == tz) ? 4u
                                                                                                                                                                                                                           : (is_desc_mix ? 6u
@@ -1155,7 +1155,7 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
                                                                             : (is_corticobulb ? 5u
                                                                                               : ((sz == tz && tz >= 1u && is_inh) ? 6u
                                                                                                                                   : (is_asc_pyr ? 6u
-                                                                                                                                                : (is_asc_skip ? 3u
+                                                                                                                                                : (is_asc_skip ? 2u
                                                                                                                                                                : (is_desc_mix ? 6u
                                                                                                                                                                               : (is_local_pyr ? 4u : 5u)))))));
                     for (u32 br = 0; br < n_br; ++br) {
