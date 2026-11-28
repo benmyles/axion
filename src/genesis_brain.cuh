@@ -1470,13 +1470,12 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                     i32 w_hi = (tk == TK_GLAND && src_l == 0u)
                                    ? 10
                                    : ((tk == TK_GLAND) ? 60
-                                                       : ((tk == TK_GRASP) ? 22
-                                                                           : (is_eff ? 42
+                                                       : (is_eff ? 42
                                                                                      : ((layer_idx == 1u && src_l == 0u)
                                                                                             ? 44
                                                                                             : ((layer_idx >= 1u && src_l < layer_idx)
                                                                                                    ? 34
-                                                                                                   : ((layer_idx >= 2u) ? (is_ext ? l2_ext_cap : l2_loc_cap) : ((layer_idx == 1u) ? (is_ext ? 28 : 22) : 22)))))));
+                                                                                                   : ((layer_idx >= 2u) ? (is_ext ? l2_ext_cap : l2_loc_cap) : ((layer_idx == 1u) ? (is_ext ? 28 : 22) : 22))))));
                     if (tk == TK_GLAND) {
                         // Authentic Margin-Convergent Rescorla-Wagner / Shen (2008) Competitive D1/D2 Area-X:
                         // - Correct trials (+DA) consolidate gently without catastrophically overwriting the alternate class!
@@ -2684,7 +2683,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
     // -> ZERO odd-tick ecological override!), evaluates crisp juvenile vocal motor attempts against the fresh
     // LSO-localized peer auditory template (`peer_tpl_age <= 4`, breaking the 2-tick breath-cadence deadlock with LMAN!)
     if (cr.age < 120u && bp.gland_power > 0.1f && bp.counts[TK_EAR] > 0u && !abl.deaf_ears &&
-        voc_ok == 0.0f && voc_err == 0.0f && cr.peer_tpl_band < 3u && cr.peer_tpl_age <= 4u) {
+        voc_ok == 0.0f && voc_err == 0.0f && (cr.peer_tpl_band & 0x03u) < 3u && cr.peer_tpl_age <= 4u) {
         u32 oid_g = wb.tile_obj_id[idx] ? wb.tile_obj_id[idx] : wb.tile_obj_id[fidx];
         bool calm_soc = (oid_g == 0u && cr.carried_obj == INVALID_OBJ && cr.hp >= 88.0f &&
                          wb.chem_c[idx] <= 0.16f && !near_wall && wb.chem_d[idx] <= 0.12f &&
@@ -2695,7 +2694,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
             else if (cr.mot_vocal1 > 0.20f && cr.mot_vocal1 > cr.mot_vocal0 + 0.02f && cr.mot_vocal1 > cr.mot_vocal2 + 0.02f) try_b = 1u;
             else if (cr.mot_vocal2 > 0.20f && cr.mot_vocal2 > cr.mot_vocal0 + 0.02f && cr.mot_vocal2 > cr.mot_vocal1 + 0.02f) try_b = 2u;
             if (try_b < 3u) {
-                if (u8(try_b) == cr.peer_tpl_band) voc_ok = 0.65f;
+                if (u8(try_b) == (cr.peer_tpl_band & 0x03u)) voc_ok = 0.65f;
                 else voc_err = 0.50f;
             }
         }
