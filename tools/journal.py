@@ -171,7 +171,7 @@ class Codec:
             if sys.byteorder != "little":
                 original = C.string_at(pixels, stride * height)
                 pixels = C.create_string_buffer(b"".join(original[i : i + 4][::-1] for i in range(0, len(original), 4)))
-            n = self.encode(pixels, width, height, stride, 88, C.byref(output))
+            n = self.encode(pixels, width, height, stride, 92, C.byref(output))
             if not n:
                 raise RuntimeError("WebP encoding failed")
             with open(path, "wb") as f:
@@ -263,9 +263,7 @@ def markdown(history):
     lines = [
         "# Axion Genesis Evolution Journal",
         "",
-        "[Latest run](latest.webp) · [Bench](genesis-bench.webp) · [Evolve](genesis-evolve.webp) · [Probe](genesis-probe.webp) · [Converse](genesis-converse.webp)",
-        "",
-        f"{len(history):,} recorded Genesis runs.",
+        f"{len(history):,} recorded Genesis runs. Each run produces one consolidated visual infographic at `runs/<run>/infographic.webp`.",
         "",
     ]
     for b in reversed(history):
@@ -273,7 +271,7 @@ def markdown(history):
             [
                 f"## {b['id']:05d} · {md(b['title'])}",
                 "",
-                f"Completed {b['date']} · [WebP plate]({b['path']}/plate.webp) · [Summary]({b['path']}/summary.json) · [Observations]({b['path']}/observations.json.gz)",
+                f"Completed {b['date']} · [Infographic]({b['path']}/infographic.webp) · [Summary]({b['path']}/summary.json) · [Observations]({b['path']}/observations.json.gz)",
                 "",
             ]
         )
@@ -286,23 +284,22 @@ def markdown(history):
 def refresh(root, history, codec, repair=False):
     if repair:
         for b in history:
-            obs_p = root / b["path"] / "observations.json.gz"
+            rdir = root / b["path"]
+            obs_p = rdir / "observations.json.gz"
             if obs_p.is_file():
                 with gzip.open(obs_p, "rt", encoding="utf-8") as f:
                     raw = json.load(f)
                 nb = brief(raw)
                 b.update(nb)
-                atomic(root / b["path"] / "plate.webp", lambda p: codec.write(genesis_plate_drawing(raw, b), p))
-                atomic(root / b["path"] / "summary.json", lambda p: p.write_text(json.dumps(b, ensure_ascii=False, indent=2) + "\n"))
+                atomic(rdir / "infographic.webp", lambda p: codec.write(genesis_plate_drawing(raw, b), p))
+                atomic(rdir / "summary.json", lambda p: p.write_text(json.dumps(b, ensure_ascii=False, indent=2) + "\n"))
+                old_plate = rdir / "plate.webp"
+                if old_plate.exists():
+                    old_plate.unlink()
+    # Remove any legacy top-level journal/*.webp copies — each run stores ONE consolidated infographic at runs/<run>/infographic.webp!
+    for stale in root.glob("*.webp"):
+        stale.unlink()
     atomic(root / "JOURNAL.md", lambda p: p.write_text(markdown(history)))
-    if history:
-        newest = history[-1]
-        latest = root / newest["path"] / "plate.webp"
-        if latest.is_file():
-            atomic(root / "latest.webp", lambda p: shutil.copyfile(latest, p))
-            gmode = newest.get("genesis_mode")
-            if gmode:
-                atomic(root / f"genesis-{gmode}.webp", lambda p: shutil.copyfile(latest, p))
 
 
 def store(root, data, history, codec):
@@ -323,7 +320,7 @@ def store(root, data, history, codec):
         b["genesis_mode"] = "bench"
     staged = Path(tempfile.mkdtemp(prefix=".pending-", dir=root))
     try:
-        codec.write(genesis_plate_drawing(data, b), staged / "plate.webp")
+        codec.write(genesis_plate_drawing(data, b), staged / "infographic.webp")
         (staged / "summary.json").write_text(json.dumps(b, ensure_ascii=False, indent=2) + "\n")
         with gzip.open(staged / "observations.json.gz", "wt", encoding="utf-8", compresslevel=5) as f:
             json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
@@ -371,7 +368,7 @@ def queued(root, own=None):
         if own is not None:
             published = [r for r in history if r.get("receipt") == own]
         for entry in published:
-            print(f"Run {entry['id']:05d} · {root/entry['path']/'plate.webp'}", file=sys.stderr)
+            print(f"Run {entry['id']:05d} · {root/entry['path']/'infographic.webp'}", file=sys.stderr)
     return len(history)
 
 

@@ -51,11 +51,12 @@ def main() -> None:
         assert float(wld["Mcells/s"]) > 20.0, f"unexpectedly slow world physics: {wld}"
         assert float(cpl["ticks/s"]) > 50.0, f"unexpectedly slow coupled ALife: {cpl}"
 
-        # Verify single-plate journal output (ONLY plate.webp, NO creature-card.webp spam!)
+        # Verify single consolidated infographic output (ONLY runs/<run>/infographic.webp, NO top-level *.webp!)
         runs = sorted((jdir / "runs").glob("*-genesis"))
         assert len(runs) == 1, f"expected 1 genesis journal entry, got {runs}"
-        assert (runs[0] / "plate.webp").stat().st_size > 15000, "bench plate.webp too small"
-        assert not (runs[0] / "creature-card.webp").exists(), "genesis should produce ONLY single plate.webp"
+        assert (runs[0] / "infographic.webp").stat().st_size > 15000, "bench infographic.webp too small"
+        assert not (runs[0] / "plate.webp").exists(), "legacy plate.webp should not be written"
+        assert not list(jdir.glob("*.webp")), f"unexpected top-level journal/*.webp files: {list(jdir.glob('*.webp'))}"
 
         # 2. Embodied Evolution + Paired Drift & Physical Lesion Controls + Checkpoint Save
         out_evo = run_axion(
@@ -109,9 +110,10 @@ def main() -> None:
         runs = sorted((jdir / "runs").glob("*-genesis"))
         assert len(runs) == 6, f"expected 6 genesis journal entries, got {len(runs)}"
         for rdir in runs:
-            assert (rdir / "plate.webp").stat().st_size > 15000, f"plate too small in {rdir}"
+            assert (rdir / "infographic.webp").stat().st_size > 15000, f"infographic too small in {rdir}"
+            assert not (rdir / "plate.webp").exists(), f"unexpected legacy plate.webp in {rdir}"
             assert not (rdir / "creature-card.webp").exists(), f"unexpected creature-card in {rdir}"
-        assert (jdir / "latest.webp").stat().st_size > 15000, "missing latest.webp"
+        assert not list(jdir.glob("*.webp")), f"unexpected top-level journal/*.webp files: {list(jdir.glob('*.webp'))}"
 
         print(
             f"OK genesis: infer={inf['Gsyn_ops/s']} GSynOps/s (spill={inf['local_B']}B), "

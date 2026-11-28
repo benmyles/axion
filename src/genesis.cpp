@@ -573,10 +573,11 @@ void emit_visual_snapshot(GenesisGpu &gpu, const std::vector<GenesisDNA> &dnas,
     gpu.s.d.check(gpu.s.d.download(mat.data(), DevicePtr(gpu.wb.material), wc * sizeof(u8)), "dl mat");
     gpu.s.d.check(gpu.s.d.download(objs.data(), DevicePtr(gpu.wb.objects), mo * sizeof(WorldObject)), "dl obj");
 
-    // 64x64 high-resolution continental map (adaptive stride downsample of 256/512/1024 GPU world!)
-    constexpr u32 M = 64;
-    const u32 stride = ww / M;
+    // 128x128 high-resolution world grid (adaptive downsample of 256/512/1024 GPU world, ~915 B/line < 4 KiB cap!)
+    constexpr u32 M = 128;
+    const u32 stride = std::max<u32>(1u, ww / M);
     const float inv_area = 1.0f / float(stride * stride);
+    std::cout << "genesis_world_meta=1  w=" << ww << "  h=" << gpu.world_h << "  map_n=" << M << '\n';
     for (u32 my = 0; my < M; ++my) {
         std::ostringstream os;
         os << "genesis_map_row=" << my << "  cells=";
@@ -607,29 +608,62 @@ void emit_visual_snapshot(GenesisGpu &gpu, const std::vector<GenesisDNA> &dnas,
         std::cout << os.str() << '\n';
     }
 
-    u32 obj_em = 0;
-    std::ostringstream oos;
-    oos << "genesis_objects=1  list=";
-    for (u32 i = 0; i < mo && obj_em < 240u; ++i) {
-        if (objs[i].kind == OBJ_NONE) continue;
-        if (obj_em) oos << ';';
-        oos << int(objs[i].x * 10.0f) << ',' << int(objs[i].y * 10.0f) << ',' << int(objs[i].kind);
-        ++obj_em;
+    // Emit up to 320 world objects (prioritizing crafted artifacts, prey, apex & megapods) across 2 safe <3 KiB lines!
+    std::vector<u32> obj_idx;
+    obj_idx.reserve(mo);
+    for (u32 i = 0; i < mo; ++i)
+        if (objs[i].kind != OBJ_NONE) obj_idx.push_back(i);
+    std::stable_sort(obj_idx.begin(), obj_idx.end(), [&](u32 a, u32 b) {
+        auto pri = [](u16 k) {
+            if (k >= OBJ_COMPOSITE) return 4;
+            if (k == OBJ_APEX || k == OBJ_MEGAPOD) return 3;
+            if (k == OBJ_PREY || k == OBJ_SHARD) return 2;
+            return 1;
+        };
+        return pri(objs[a].kind) > pri(objs[b].kind);
+    });
+    u32 obj_lim = std::min<u32>(u32(obj_idx.size()), 320u);
+    for (u32 chunk = 0; chunk < 2u; ++chunk) {
+        u32 s0 = chunk * 160u;
+        if (s0 >= obj_lim) break;
+        u32 s1 = std::min(obj_lim, s0 + 160u);
+        std::ostringstream oos;
+        oos << "genesis_objects=" << (chunk + 1u) << "  list=";
+        for (u32 k = s0; k < s1; ++k) {
+            const WorldObject &wo = objs[obj_idx[k]];
+            if (k > s0) oos << ';';
+            oos << int(wo.x * 10.0f) << ',' << int(wo.y * 10.0f) << ',' << int(wo.kind);
+        }
+        std::cout << oos.str() << '\n';
     }
-    std::cout << oos.str() << '\n';
 
-    u32 emitted = 0;
-    std::ostringstream cos;
-    cos << "genesis_agents=1  list=";
-    for (u32 i = 0; i < crs.size() && emitted < 128u; ++i) {
-        if (crs[i].alive != 1u) continue;
-        if (emitted) cos << ';';
-        cos << int(crs[i].x * 10.0f) << ',' << int(crs[i].y * 10.0f) << ','
-            << int(crs[i].theta * 100.0f) << ',' << (crs[i].lineage_id & 7u) << ','
-            << int(bps[i].total_cells) << ',' << (i == best_idx ? 1 : 0);
-        ++emitted;
+    // Emit up to 160 living creatures (including carried tool kind, active vocal pulse, layer count) across 2 safe lines!
+    std::vector<u32> ag_idx;
+    ag_idx.reserve(crs.size());
+    for (u32 i = 0; i < crs.size(); ++i)
+        if (crs[i].alive == 1u) ag_idx.push_back(i);
+    // Ensure champion is always first so it's never truncated
+    auto it_b = std::find(ag_idx.begin(), ag_idx.end(), best_idx);
+    if (it_b != ag_idx.end() && it_b != ag_idx.begin()) std::swap(*ag_idx.begin(), *it_b);
+    u32 ag_lim = std::min<u32>(u32(ag_idx.size()), 160u);
+    for (u32 chunk = 0; chunk < 2u; ++chunk) {
+        u32 s0 = chunk * 80u;
+        if (s0 >= ag_lim) break;
+        u32 s1 = std::min(ag_lim, s0 + 80u);
+        std::ostringstream cos;
+        cos << "genesis_agents=" << (chunk + 1u) << "  list=";
+        for (u32 k = s0; k < s1; ++k) {
+            u32 i = ag_idx[k];
+            u32 ckind = (crs[i].carried_obj != INVALID_OBJ && crs[i].carried_obj < mo) ? u32(objs[crs[i].carried_obj].kind) : 0u;
+            u32 is_voc = (crs[i].mot_vocal0 > 0.14f || crs[i].mot_vocal1 > 0.14f || crs[i].mot_vocal2 > 0.14f) ? 1u : 0u;
+            if (k > s0) cos << ';';
+            cos << int(crs[i].x * 10.0f) << ',' << int(crs[i].y * 10.0f) << ','
+                << int(crs[i].theta * 100.0f) << ',' << (crs[i].lineage_id & 7u) << ','
+                << int(bps[i].total_cells) << ',' << (i == best_idx ? 1 : 0) << ','
+                << ckind << ',' << is_voc << ',' << int(std::max<u16>(1u, crs[i].num_layers));
+        }
+        std::cout << cos.str() << '\n';
     }
-    std::cout << cos.str() << '\n';
 
     // Replay champion's unified 16x16 embryogenesis (Zygote -> Step 3 -> Step 6 -> Adult!)
     BodyPhenotype trace_bp{};
@@ -650,7 +684,9 @@ void emit_visual_snapshot(GenesisGpu &gpu, const std::vector<GenesisDNA> &dnas,
     u32 exc_syn = 0, inh_syn = 0, wm_syn = 0, basal_cnt = 0, apical_cnt = 0;
     double delay_sum = 0.0;
     struct EdgeRec { u32 pre, post, comp, delay, cross; i32 w; };
+    struct Edge3D { u32 sz, pre, tz, post, comp; i32 w; };
     std::vector<EdgeRec> edges;
+    std::vector<Edge3D> edges3d;
     std::array<u32, TK_TYPES> tk_cnt{};
     std::array<u32, 16> exc_whist{}, inh_whist{};
     std::array<u32, 8> del_hist{};
@@ -660,6 +696,7 @@ void emit_visual_snapshot(GenesisGpu &gpu, const std::vector<GenesisDNA> &dnas,
     std::array<std::array<u32, MAX_LAYERS_PER_CREATURE>, MAX_LAYERS_PER_CREATURE> lflow{};
     std::vector<u64> l0_tis(TISSUE_CELLS, 0ull);
     std::vector<u64> l1_tis(TISSUE_CELLS, 0ull);
+    std::vector<std::pair<u32, std::vector<u64>>> all_tis;
     bool has_l1 = false;
 
     for (u32 z = 0; z < best_layers && z < MAX_LAYERS_PER_CREATURE; ++z) {
@@ -673,6 +710,7 @@ void emit_visual_snapshot(GenesisGpu &gpu, const std::vector<GenesisDNA> &dnas,
         gpu.s.d.check(gpu.s.d.download(lss.data(), gpu.d_layer_syn_slabs.ptr + size_t(sl) * MAX_STRIPES_PER_LAYER * sizeof(u32), MAX_STRIPES_PER_LAYER * sizeof(u32)), "dl lss");
         if (z == 0u) l0_tis = tis;
         if (z == 1u) { l1_tis = tis; has_l1 = true; }
+        all_tis.emplace_back(z, tis);
         for (u32 i = 0; i < TISSUE_CELLS; ++i) {
             u8 tk = tis_kind(tis[i]);
             if (tk < TK_TYPES) ++tk_cnt[tk];
@@ -715,9 +753,63 @@ void emit_visual_snapshot(GenesisGpu &gpu, const std::vector<GenesisDNA> &dnas,
                         delay_sum += double(del + 1u);
                         if (z == 0u && std::abs(w) >= 22)
                             edges.push_back({syn_pre(sw), post, comp, del, cross ? 1u : 0u, w});
+                        if ((cross && std::abs(w) >= 20) || (!cross && std::abs(w) >= 26 && ((post + j) & 3u) == 0u))
+                            edges3d.push_back({sz, syn_pre(sw), z, post, comp, w});
                     }
                 }
             }
+        }
+    }
+
+    // Emit up to 12 evenly sampled 3D brain layers (always including L0 & L_top) + 160 strongest 3D cross-layer axons!
+    {
+        std::vector<size_t> pick;
+        if (all_tis.size() <= 12u) {
+            for (size_t k = 0; k < all_tis.size(); ++k) pick.push_back(k);
+        } else {
+            for (size_t s_i = 0; s_i < 12u; ++s_i)
+                pick.push_back((s_i * (all_tis.size() - 1u)) / 11u);
+        }
+        std::set<u32> picked_z;
+        for (size_t k : pick) {
+            u32 lz = all_tis[k].first;
+            picked_z.insert(lz);
+            std::ostringstream l3os;
+            l3os << "genesis_brain_3d_layer=" << lz << "  total=" << best_layers << "  types=";
+            for (u32 i = 0; i < TISSUE_CELLS; ++i) l3os << hex_tk(tis_kind(all_tis[k].second[i]));
+            std::cout << l3os.str() << '\n';
+        }
+        std::vector<Edge3D> vis3d;
+        vis3d.reserve(edges3d.size());
+        for (const auto &e : edges3d)
+            if (picked_z.count(e.sz) && picked_z.count(e.tz)) vis3d.push_back(e);
+        std::sort(vis3d.begin(), vis3d.end(), [](const Edge3D &a, const Edge3D &b) {
+            int sa = std::abs(a.w) + (a.sz != a.tz ? 18 : 0) + (std::abs(int(a.sz) - int(a.tz)) >= 2 ? 8 : 0);
+            int sb = std::abs(b.w) + (b.sz != b.tz ? 18 : 0) + (std::abs(int(b.sz) - int(b.tz)) >= 2 ? 8 : 0);
+            return sa > sb;
+        });
+        // Keep balanced representation across all layer pairs (max 14 edges per (sz, tz) pair)
+        std::vector<Edge3D> bal3d;
+        std::array<u8, 4096> pair_cnt{};
+        for (const auto &e : vis3d) {
+            if (bal3d.size() >= 160u) break;
+            u32 pk = ((e.sz & 63u) << 6) | (e.tz & 63u);
+            if (pair_cnt[pk] >= 12u) continue;
+            ++pair_cnt[pk];
+            bal3d.push_back(e);
+        }
+        for (u32 chunk = 0; chunk < 2u; ++chunk) {
+            u32 s0 = chunk * 80u;
+            if (s0 >= bal3d.size()) break;
+            u32 s1 = std::min<u32>(u32(bal3d.size()), s0 + 80u);
+            std::ostringstream e3os;
+            e3os << "genesis_brain_3d_edges=" << chunk << "  list=";
+            for (u32 k = s0; k < s1; ++k) {
+                if (k > s0) e3os << ';';
+                e3os << bal3d[k].sz << ',' << bal3d[k].pre << ',' << bal3d[k].tz << ','
+                     << bal3d[k].post << ',' << bal3d[k].w << ',' << bal3d[k].comp;
+            }
+            std::cout << e3os.str() << '\n';
         }
     }
 
@@ -1038,6 +1130,16 @@ int run_bench(Session &s, u32 pop_n, u32 substeps, u32 repeats, u32 world_size =
               << "  world_us=" << std::setprecision(1) << prof_w
               << "  brain_us=" << prof_b << "  body_us=" << prof_e << "  dev_us=" << prof_d
               << "  brain_regs=" << regs_brn << "  brain_local_B=" << lmem_brn << "  brain_shared_B=" << smem_brn << '\n';
+    {
+        std::vector<GenesisDNA> bdnas(pop_n);
+        std::vector<CreatureState> bcrs(pop_n);
+        std::vector<BodyPhenotype> bbps(pop_n);
+        s.d.check(s.d.download(bdnas.data(), gpu.d_dnas.ptr, pop_n * sizeof(GenesisDNA)), "b snap dna");
+        s.d.check(s.d.download(bcrs.data(), gpu.d_creatures.ptr, pop_n * sizeof(CreatureState)), "b snap crs");
+        s.d.check(s.d.download(bbps.data(), gpu.d_bodies.ptr, pop_n * sizeof(BodyPhenotype)), "b snap bps");
+        auto bps_s = summarize_pop(bdnas, bcrs, bbps);
+        if (bps_s.alive > 0u) emit_visual_snapshot(gpu, bdnas, bcrs, bbps, bps_s.best_idx, 4242u);
+    }
     return 0;
 }
 
@@ -1446,19 +1548,32 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
     u32 max_layers = pop_n * 16u;
     u32 spawn_n = 256u;
 
-    // Emit lead cohort organism anatomy & 1-zygote->adult embryogenesis for the 9-Assay Cognitive Battery plate!
+    // Emit live world + creatures + 3D brain + seed-to-creature visual snapshot for the consolidated infographic!
     {
-        GenesisGpu g_an(s, 32u, 32u * 32u);
+        u32 sp_n = std::min<u32>(u32(cohort.size()), 64u);
+        GenesisGpu g_an(s, 64u, 64u * 32u);
         g_an.init_world(mix(seed ^ 0x1234u), 0u);
-        g_an.upload_dnas_and_spawn(cohort, 1u, mix(seed ^ 0x1234u));
+        for (u32 t = 0; t < 32u; ++t) g_an.step_world(t, 0u, 1u, mix(seed ^ 0x1234u));
+        g_an.upload_dnas_and_spawn(cohort, sp_n, mix(seed ^ 0x1234u));
         g_an.step_develop(mix(seed ^ 0x1234u));
-        std::vector<BodyPhenotype> abp(32u);
-        std::vector<CreatureState> acs(32u);
-        s.d.check(s.d.download(abp.data(), g_an.d_bodies.ptr, 32u * sizeof(BodyPhenotype)), "pr an bp");
-        s.d.check(s.d.download(acs.data(), g_an.d_creatures.ptr, 32u * sizeof(CreatureState)), "pr an cs");
+        AblationFlags a_vis{}; a_vis.challenge_tier = 1u;
+        for (u32 t = 0; t < 16u; ++t) {
+            g_an.step_world(32u + t, 0u, 1u, mix(seed ^ 0x1234u));
+            g_an.step_brains(t, a_vis);
+            g_an.step_bodies(t, mix(seed ^ 0x1234u), a_vis);
+        }
+        std::vector<GenesisDNA> adna(64u);
+        std::vector<BodyPhenotype> abp(64u);
+        std::vector<CreatureState> acs(64u);
+        s.d.check(s.d.download(adna.data(), g_an.d_dnas.ptr, 64u * sizeof(GenesisDNA)), "pr an dna");
+        s.d.check(s.d.download(abp.data(), g_an.d_bodies.ptr, 64u * sizeof(BodyPhenotype)), "pr an bp");
+        s.d.check(s.d.download(acs.data(), g_an.d_creatures.ptr, 64u * sizeof(CreatureState)), "pr an cs");
+        u32 lead_i = 0u;
+        for (u32 i = 0; i < 64u; ++i) if (acs[i].alive == 1u) { lead_i = i; break; }
+        emit_visual_snapshot(g_an, adna, acs, abp, lead_i, mix(seed ^ 0x1234u));
         BodyPhenotype tbp{};
         DevSnapshots tsn{};
-        g_an.trace_embryogenesis(cohort[0], tbp, tsn, mix(seed ^ 0x1234u));
+        g_an.trace_embryogenesis(adna[lead_i], tbp, tsn, mix(seed ^ 0x1234u));
         auto emit_pg = [&](const char *tag, const u8 *g) {
             std::cout << "genesis_probe_embryo=" << tag << "  grid=";
             for (u32 i = 0; i < TISSUE_CELLS; ++i) std::cout << hex_tk(g[i]);
@@ -1467,17 +1582,17 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
         emit_pg("step0", tsn.step0);
         emit_pg("step3", tsn.step3);
         emit_pg("step6", tsn.step6);
-        emit_pg("step9", abp[0].surface);
-        std::cout << "genesis_probe_body=1  layers=" << std::max<u16>(1u, acs[0].num_layers)
-                  << "  neurons=" << abp[0].active_neurons << "  cells=" << abp[0].total_cells
-                  << "  synapses=" << abp[0].total_synapses
-                  << "  eye=" << abp[0].counts[TK_EYE] << "  ear=" << abp[0].counts[TK_EAR]
-                  << "  chem=" << abp[0].counts[TK_CHEM] << "  gland=" << abp[0].counts[TK_GLAND]
-                  << "  muscle=" << abp[0].counts[TK_MUSCLE] << "  grasp=" << abp[0].counts[TK_GRASP]
-                  << "  pyr=" << abp[0].counts[TK_NEU_EXC] << "  pv=" << abp[0].counts[TK_NEU_PV]
-                  << "  sst=" << abp[0].counts[TK_NEU_SST] << "  mod=" << abp[0].counts[TK_NEU_MOD]
+        emit_pg("step9", abp[lead_i].surface);
+        std::cout << "genesis_probe_body=1  layers=" << std::max<u16>(1u, acs[lead_i].num_layers)
+                  << "  neurons=" << abp[lead_i].active_neurons << "  cells=" << abp[lead_i].total_cells
+                  << "  synapses=" << abp[lead_i].total_synapses
+                  << "  eye=" << abp[lead_i].counts[TK_EYE] << "  ear=" << abp[lead_i].counts[TK_EAR]
+                  << "  chem=" << abp[lead_i].counts[TK_CHEM] << "  gland=" << abp[lead_i].counts[TK_GLAND]
+                  << "  muscle=" << abp[lead_i].counts[TK_MUSCLE] << "  grasp=" << abp[lead_i].counts[TK_GRASP]
+                  << "  pyr=" << abp[lead_i].counts[TK_NEU_EXC] << "  pv=" << abp[lead_i].counts[TK_NEU_PV]
+                  << "  sst=" << abp[lead_i].counts[TK_NEU_SST] << "  mod=" << abp[lead_i].counts[TK_NEU_MOD]
                   << "  grid=";
-        for (u32 i = 0; i < TISSUE_CELLS; ++i) std::cout << hex_tk(abp[0].surface[i]);
+        for (u32 i = 0; i < TISSUE_CELLS; ++i) std::cout << hex_tk(abp[lead_i].surface[i]);
         std::cout << '\n';
     }
 
@@ -4356,6 +4471,28 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
     u32 best_i = picked[0];
     std::vector<GenesisDNA> champ;
     for (u32 idx_c : picked) champ.push_back(dnas[idx_c]);
+
+    // Emit live world + creatures + 3D brain + seed-to-creature visual snapshot of this colony for the consolidated infographic!
+    {
+        AblationFlags a_cv{}; a_cv.challenge_tier = 1u;
+        for (u32 t = 0; t < 16u; ++t) {
+            gpu.step_world(t, 0u, 1u, ck_seed ^ 0x7777u);
+            gpu.step_brains(t, a_cv);
+            gpu.step_bodies(t, ck_seed ^ 0x7777u, a_cv);
+        }
+        std::vector<GenesisDNA> cdnas(256u);
+        std::vector<CreatureState> ccrs(256u);
+        std::vector<BodyPhenotype> cbps(256u);
+        s.d.check(s.d.download(cdnas.data(), gpu.d_dnas.ptr, 256u * sizeof(GenesisDNA)), "conv vis dna");
+        s.d.check(s.d.download(ccrs.data(), gpu.d_creatures.ptr, 256u * sizeof(CreatureState)), "conv vis crs");
+        s.d.check(s.d.download(cbps.data(), gpu.d_bodies.ptr, 256u * sizeof(BodyPhenotype)), "conv vis bps");
+        u32 vis_lead = 0u;
+        for (u32 i = 0; i < n_eval; ++i) if (cand_idx[i] == best_i && ccrs[i].alive == 1u) { vis_lead = i; break; }
+        if (ccrs[vis_lead].alive != 1u) {
+            for (u32 i = 0; i < 256u; ++i) if (ccrs[i].alive == 1u) { vis_lead = i; break; }
+        }
+        if (ccrs[vis_lead].alive == 1u) emit_visual_snapshot(gpu, cdnas, ccrs, cbps, vis_lead, ck_seed ^ 0x7777u);
+    }
 
     gpu.init_world(ck_seed ^ 0x7777u, 0u);
     // Prepare clean temperate calm aquatic dialogue chamber (ZERO frostbite DA=-1.00 or mountain wall interference!)
