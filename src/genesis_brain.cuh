@@ -2192,9 +2192,9 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
         float take_a = clampf(wb.chem_a[idx], 0.0f, eat_rate * 0.30f);
         float take_d = clampf(wb.chem_d[idx], 0.0f, eat_rate * 0.40f);
         bool got_food = false;
-        // Balanced ~50/50 ocean diurnal/nocturnal sensory crossover (median water-attenuated light on Trisolaris is ~0.27 ->
-        // 0.25 gives equal diurnal optical & nocturnal acoustic selection while sustaining thriving 500-850 population!)
-        bool day_l = (wb.light[idx] >= 0.25f);
+        // Balanced 50/50 ocean diurnal/nocturnal sensory crossover (open-ocean median ~0.31 + MAT_CATALYST glow 0.332 at night ->
+        // 0.36 gives true 50/50 diurnal optical & nocturnal acoustic selection so deaf mutants cannot cheat midnight on catalyst tiles!)
+        bool day_l = (wb.light[idx] >= 0.36f);
         // Authentic Vertebrate 4-Channel Split-Optics Retina & 4-Band Basilar-Papilla Spectral Acuity:
         // Normalized to 1.00x at full 4-channel filter bank (0 -> 0.30 -> 0.86 -> 0.95 -> 1.00):
         // Preserves thriving agile 12-16L predator ecology while closing the blind/deaf (`act_sens_n == 0`) freeloader loophole!
@@ -2279,10 +2279,10 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                     u32 p_h = tick + cid + oi;
                     u32 p_eye = abl.blind_eyes ? 0u : u32(bp.counts[TK_EYE]);
                     u32 p_ear = abl.deaf_ears ? 0u : u32(bp.counts[TK_EAR]);
-                    bool day_evade = (wb.light[idx] >= 0.25f) &&
+                    bool day_evade = (wb.light[idx] >= 0.36f) &&
                                      ((p_eye == 0u && ((p_h & 7u) != 0u)) || (p_eye == 1u && ((p_h & 1u) != 0u)) ||
                                       (p_eye == 2u && ((p_h & ((abl.challenge_tier >= 2u) ? 3u : 7u)) == 0u)) || (p_eye == 3u && ((p_h & 7u) == 0u)));
-                    bool night_evade = (wb.light[idx] < 0.25f) &&
+                    bool night_evade = (wb.light[idx] < 0.36f) &&
                                        ((p_ear == 0u && ((p_h & 7u) != 0u)) || (p_ear == 1u && ((p_h & 1u) != 0u)) ||
                                         (p_ear == 2u && ((p_h & ((abl.challenge_tier >= 2u) ? 3u : 7u)) == 0u)) || (p_ear == 3u && ((p_h & 7u) == 0u)));
                     u32 expect = u32(OBJ_PREY) | (u32(INVALID_OBJ) << 16);
@@ -2389,7 +2389,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                         bool alarm_brace = (cr.last_heard_tick > 0u && tick <= cr.last_heard_tick + 20u && cr.last_heard_band == 1u);
                         bool v1_startle = (abl.challenge_tier >= 1u && cr.last_vocal_tick > 0u && tick <= cr.last_vocal_tick + 16u && cr.last_vocal_band == 1u);
                         bool v_lure = (abl.challenge_tier >= 2u && cr.last_vocal_tick > 0u && tick <= cr.last_vocal_tick + 16u && cr.last_vocal_band != 1u);
-                        u32 a_sens = (wb.light[idx] >= 0.25f)
+                        u32 a_sens = (wb.light[idx] >= 0.36f)
                                          ? (abl.blind_eyes ? 0u : u32(bp.counts[TK_EYE]))
                                          : (abl.deaf_ears ? 0u : u32(bp.counts[TK_EAR]));
                         float sens_vuln_m = (a_sens >= 4u) ? 0.84f : ((a_sens == 3u) ? 0.94f : ((a_sens == 2u) ? 1.00f : ((a_sens == 1u) ? 1.40f : 1.80f)));
@@ -2644,7 +2644,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                 if (vctx == 0u) {
                     if (dom_b == 0u) {
                         if (wb.chem_c[idx] > 0.14f) {
-                            u32 v0_sn = (wb.light[idx] >= 0.25f)
+                            u32 v0_sn = (wb.light[idx] >= 0.36f)
                                             ? (abl.blind_eyes ? 0u : u32(bp.counts[TK_EYE]))
                                             : (abl.deaf_ears ? 0u : u32(bp.counts[TK_EAR]));
                             float v0_sens_m = (v0_sn >= 2u) ? 1.00f : ((v0_sn == 1u) ? 0.65f : 0.30f);
