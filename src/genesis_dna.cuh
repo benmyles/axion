@@ -478,7 +478,7 @@ AX_FN GenesisDNA mutate_dna(const GenesisDNA &pa, const GenesisDNA &pb, u32 seed
     else if (lroll >= 244u && ml > 1u) --ml;
     out.max_layers_gene = u8(ml);
 
-    if ((lroll & 63u) == 1u) out.birth_steps = u8(clamp_i32(i32(out.birth_steps) + ((lroll & 128u) ? 1 : -1), 8, 26));
+    if ((lroll & 63u) == 1u) out.birth_steps = u8(clamp_i32(i32(out.birth_steps) + ((lroll & 128u) ? 1 : -1), 8, 34));
     if ((lroll & 63u) == 2u) out.adult_steps = u8(clamp_i32(i32(out.adult_steps) + ((lroll & 128u) ? 1 : -1), 1, 6));
     return out;
 }
@@ -603,7 +603,7 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
     sync_block();
 
     // 2. RUN DISCRETE CA-GRN CELLULAR GROWTH (Asymmetric Mitosis, oSVZ Cortical Sheet Expansion, Morphogens, Diff!)
-    u32 n_steps = is_maturation ? clamp_i32(i32(dna.adult_steps), 1, 6) : clamp_i32(i32(dna.birth_steps), 8, 26);
+    u32 n_steps = is_maturation ? clamp_i32(i32(dna.adult_steps), 1, 6) : clamp_i32(i32(dna.birth_steps), 8, 34);
     u32 diff_start = is_maturation ? 1u : ((n_steps >= 6u) ? (n_steps - 4u) : 2u);
     u32 stage_flag = is_maturation ? 1u : 0u;
 
@@ -1048,7 +1048,13 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
                 if (tz > 1u) continue; // Primary sensory axons terminate in L1 primary sensory cortex (V1/A1)!
             } else if (!is_hvc_extra) {
                 u32 dz = (sz > tz) ? (sz - tz) : (tz - sz);
-                if (dz > 2u) continue; // Authentic laminar cortical hierarchy (no K_N all-to-all soup!)
+                // Pillar 5 Multi-Region Long-Range White-Matter Fasciculi:
+                // - Local & laminar neighborhood (dz <= 2)
+                // - Perforant / Uncinate Hippocampal-Prefrontal loop (L2->L6 association->hippocampus, L6->L4 replay->PFC)
+                // - Stride-4 parallel deep association modules (dz == 4 for tz >= 8, sz >= 4 -> 4 parallel regional streams!)
+                bool long_tract = (sz == 2u && tz == 6u) || (sz == 6u && tz == 4u) ||
+                                  (tz >= 8u && sz >= 4u && dz == 4u);
+                if (dz > 2u && !long_tract) continue;
             }
             u32 s_sl = s_cr_slabs[sz];
             if (s_sl == INVALID_SLAB || !s_has_src[sz]) continue;
@@ -1183,7 +1189,7 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
                         i32 prev_x = -1, prev_y = -1;
                         u32 steer_ch = rl.arg_b & 3u;
                         i32 steer_sign = (rl.arg_b & 4u) ? 1 : -1;
-                        u32 max_steps = (is_vocal_br || is_mus_br) ? 18u : (12u + (u32(rl.param0 & 7) & 7u));
+                        u32 max_steps = (is_vocal_br || is_mus_br) ? 18u : ((dz_c >= 4u ? 18u : 12u) + (u32(rl.param0 & 7) & 7u));
                         u32 landed_here = 0u;
                         u16 last_post = 0xffffu;
 
@@ -1372,9 +1378,9 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
                                         // Authentic Wang (2006) / Mongillo (2008) Activity-Silent Prefrontal STF Specialization:
                                         // Local deep prefrontal recurrent excitatory synapses (sz==tz>=2, basal) initialize at
                                         // subcritical resting STF (stp=1 -> 3x base, facilitates to 5 -> 7x = 2.33x WM gain!);
-                                        // Local recurrent L2..L5 pyramidal synapses start at resting STF (stp=1 -> 3-Tier Executive Hierarchy!);
-                                        // feedforward sensory/ascending, L6+ global workspace & inhibitory synapses initialize at full STD (stp=6)!
-                                        u32 init_stp = (sz == tz && tz >= 2u && tz <= 5u && t_tk == TK_NEU_EXC && !is_inh && comp == 0u) ? 1u : 6u;
+                                        // Local recurrent L2..L7 pyramidal synapses start at resting STF (stp=1 -> 4-Tier Executive + Hippocampus!);
+                                        // feedforward sensory/ascending, L8+ global workspace & inhibitory synapses initialize at full STD (stp=6)!
+                                        u32 init_stp = (sz == tz && tz >= 2u && tz <= 7u && t_tk == TK_NEU_EXC && !is_inh && comp == 0u) ? 1u : 6u;
                                         u32 syn_w = pack_synapse(tid, w, 0, delay, comp, rule_id & 3u, init_stp);
                                         if (is_cb_res) atomic_exch_gen_u32(&s_in_syn[post * SYN_PER_STRIPE + dst_slot], syn_w);
                                         else s_in_syn[post * SYN_PER_STRIPE + dst_slot] = syn_w;
@@ -1460,8 +1466,8 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
                                         s_in_syn[base_syn + g * 4u + 0u], s_in_syn[base_syn + g * 4u + 1u],
                                         s_in_syn[base_syn + g * 4u + 2u], s_in_syn[base_syn + g * 4u + 3u]);
                         }
-                        // 5-bit src_l (0..31) | bit 5 = F_ELIG (0x20) | bit 6 = F_DEP (0x40, stp=6<7)!
-                        pool.stripe_src_layer[u64(ss) * TISSUE_CELLS + tid] = u8((sz & 0x1fu) | 0x40u);
+                        // 5-bit modular src_l code (supports 1..64 layers!) | bit 5 = F_ELIG (0x20) | bit 6 = F_DEP (0x40, stp=6<7)!
+                        pool.stripe_src_layer[u64(ss) * TISSUE_CELLS + tid] = u8((encode_src_layer(tz, sz, final_L) & 0x1fu) | 0x40u);
                         my_exc_syn_tot += exc_landed;
                         u32 exc_q = min_u32(15u, (my_exc_syn_tot + 4u) >> 3);
                         if (my_exc_syn_tot > 0u && exc_q == 0u) exc_q = 1u;

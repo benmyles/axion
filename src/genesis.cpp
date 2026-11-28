@@ -368,15 +368,17 @@ struct GenesisGpu {
 
     void trace_embryogenesis(const GenesisDNA &dna, BodyPhenotype &bp, DevSnapshots &snaps, u32 seed) {
         constexpr u32 TL = MAX_LAYERS_PER_CREATURE;
-        constexpr u32 TS = 256u;
+        constexpr u32 TS = 512u;
+        constexpr u32 TLBM_W = (TL + 31u) / 32u;
         Temporary tdna(s.d, sizeof(GenesisDNA)), tbp(s.d, sizeof(BodyPhenotype)), tcr(s.d, sizeof(CreatureState)),
-            tsnap(s.d, sizeof(DevSnapshots)), tlbm(s.d, sizeof(u32)), tsbm(s.d, (TS / 32u) * sizeof(u32)),
+            tsnap(s.d, sizeof(DevSnapshots)), tlbm(s.d, TLBM_W * sizeof(u32)), tsbm(s.d, (TS / 32u) * sizeof(u32)),
             ttis(s.d, TL * TISSUE_CELLS * sizeof(u64)), tneu(s.d, TL * TISSUE_CELLS * sizeof(u64)),
             tring(s.d, TL * TISSUE_CELLS * sizeof(u8)), tcs(s.d, TL * TISSUE_CELLS * sizeof(u8)),
             tlss(s.d, TL * MAX_STRIPES_PER_LAYER * sizeof(u32)), tsyn(s.d, TS * LAYER_SYN_QUADS * sizeof(SynQuad)),
             tsrc(s.d, TS * TISSUE_CELLS * sizeof(u8));
-        u32 lbm0 = 1u;
-        s.d.check(s.d.upload(tlbm.ptr, &lbm0, sizeof(u32)), "t lbm");
+        std::array<u32, TLBM_W> lbm0{};
+        lbm0[0] = 1u;
+        s.d.check(s.d.upload(tlbm.ptr, lbm0.data(), sizeof(lbm0)), "t lbm");
         s.d.check(s.d.zero(tsbm.ptr, 0, (TS / 32u) * sizeof(u32)), "t sbm");
         s.d.check(s.d.zero(tsnap.ptr, 0, sizeof(DevSnapshots)), "t snap");
         std::vector<u32> inv(TL * MAX_STRIPES_PER_LAYER, INVALID_SLAB);
@@ -496,7 +498,7 @@ void save_checkpoint(const std::string &path, u32 tick, u32 seed, const std::vec
                      const std::vector<CreatureState> &crs) {
     std::ofstream out(path, std::ios::binary);
     if (!out) throw std::runtime_error("cannot write genesis checkpoint " + path);
-    const char magic[8] = {'A', 'X', 'G', 'E', 'N', '0', '1', '4'};
+    const char magic[8] = {'A', 'X', 'G', 'E', 'N', '0', '1', '5'};
     out.write(magic, 8);
     u32 n = u32(dnas.size());
     out.write(reinterpret_cast<const char *>(&n), sizeof(n));
@@ -512,11 +514,12 @@ void load_checkpoint(const std::string &path, u32 &tick, u32 &seed, std::vector<
     if (!in) throw std::runtime_error("cannot read genesis checkpoint " + path);
     char magic[8]{};
     in.read(magic, 8);
+    bool is_v15 = (std::memcmp(magic, "AXGEN015", 8) == 0);
     bool is_v14 = (std::memcmp(magic, "AXGEN014", 8) == 0);
     bool is_v13 = (std::memcmp(magic, "AXGEN013", 8) == 0);
     bool is_v12 = (std::memcmp(magic, "AXGEN012", 8) == 0);
-    if (!is_v14 && !is_v13 && !is_v12)
-        throw std::runtime_error("incompatible checkpoint version (expected AXGEN012/013/014 CA-DNA): " + path);
+    if (!is_v15 && !is_v14 && !is_v13 && !is_v12)
+        throw std::runtime_error("incompatible checkpoint version (expected AXGEN012..015 CA-DNA): " + path);
     u32 n = 0;
     in.read(reinterpret_cast<char *>(&n), sizeof(n));
     in.read(reinterpret_cast<char *>(&tick), sizeof(tick));
@@ -524,18 +527,24 @@ void load_checkpoint(const std::string &path, u32 &tick, u32 &seed, std::vector<
     if (n == 0 || n > MAX_POP * 4u) throw std::runtime_error("corrupt population count in " + path);
     dnas.resize(n);
     in.read(reinterpret_cast<char *>(dnas.data()), std::streamsize(n * sizeof(GenesisDNA)));
-    if (is_v14) {
+    if (is_v15) {
         crs.resize(n);
         in.read(reinterpret_cast<char *>(crs.data()), std::streamsize(n * sizeof(CreatureState)));
         has_states = true;
-    } else if (is_v13) {
+    } else if (is_v14 || is_v13) {
         crs.assign(n, CreatureState{});
-        constexpr size_t v13_bytes = offsetof(CreatureState, v_est);
-        // AXGEN013 had alignas(16) size rounded up to 16-byte multiple (v13_bytes is already 16-byte aligned!)
-        size_t stride13 = (v13_bytes + 15u) & ~size_t(15u);
-        std::vector<char> raw13(n * stride13);
-        in.read(raw13.data(), std::streamsize(raw13.size()));
-        for (u32 i = 0; i < n; ++i) std::memcpy(&crs[i], raw13.data() + size_t(i) * stride13, v13_bytes);
+        constexpr size_t prefix32_bytes = offsetof(CreatureState, layer_slabs) + 32u * sizeof(u32);
+        constexpr size_t tail_bytes = sizeof(CreatureState) - offsetof(CreatureState, v_est);
+        size_t stride_old = is_v14 ? ((prefix32_bytes + tail_bytes + 15u) & ~size_t(15u))
+                                   : ((prefix32_bytes + 15u) & ~size_t(15u));
+        std::vector<char> raw_old(n * stride_old);
+        in.read(raw_old.data(), std::streamsize(raw_old.size()));
+        for (u32 i = 0; i < n; ++i) {
+            const char *src = raw_old.data() + size_t(i) * stride_old;
+            std::memcpy(&crs[i], src, prefix32_bytes);
+            for (u32 l = 32u; l < MAX_LAYERS_PER_CREATURE; ++l) crs[i].layer_slabs[l] = INVALID_SLAB;
+            if (is_v14) std::memcpy(&crs[i].v_est, src + prefix32_bytes, tail_bytes);
+        }
         has_states = true;
     } else {
         crs.clear();
@@ -682,7 +691,7 @@ void emit_visual_snapshot(GenesisGpu &gpu, const std::vector<GenesisDNA> &dnas,
             gpu.s.d.check(gpu.s.d.download(src_l.data(), gpu.d_stripe_src_layer.ptr + size_t(ss) * TISSUE_CELLS * sizeof(u8), TISSUE_CELLS * sizeof(u8)), "dl src");
             for (u32 post = 0; post < TISSUE_CELLS; ++post) {
                 if (st >= u32(cs[post] & 0x0fu)) continue;
-                u32 sz = u32(src_l[post] & 0x1fu) % best_layers;
+                u32 sz = decode_src_layer(z, src_l[post], best_layers);
                 bool cross = (sz != z);
                 for (u32 g = 0; g < QUADS_PER_STRIPE; ++g) {
                     const SynQuad &sq = sqv[g * TISSUE_CELLS + post];

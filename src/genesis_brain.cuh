@@ -363,9 +363,12 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
     u32 total_work = *pool.work_count;
     u32 grid_stride = ncta_x();
 
+    constexpr u32 MAX_SRC_SLOTS = 16u;
     __attribute__((shared)) u8 s_tk[TISSUE_CELLS];
-    __attribute__((shared)) u8 s_all_rings[MAX_LAYERS_PER_CREATURE][TISSUE_CELLS]; // 8 KiB coalesced 32-layer ring cache!
-    __attribute__((shared)) u32 s_l_spk[MAX_LAYERS_PER_CREATURE];                  // Per-source-layer activity bitmask!
+    __attribute__((shared)) u8 s_src_rings[MAX_SRC_SLOTS][TISSUE_CELLS]; // 4 KiB compact 16-slot ring cache (supports 64L!)
+    __attribute__((shared)) u8 s_l_slot[MAX_LAYERS_PER_CREATURE];        // 64 B: source layer z -> compact slot 0..15 (255=unused)
+    __attribute__((shared)) u8 s_slot_z[MAX_SRC_SLOTS];                  // 16 B: compact slot k -> source layer z
+    __attribute__((shared)) u32 s_l_spk[MAX_LAYERS_PER_CREATURE];        // Per-source-layer activity bitmask!
     __attribute__((shared)) u32 s_mod_w[8];
     __attribute__((shared)) u32 s_warp_spk[8];
     __attribute__((shared)) u32 s_warp_ed[8];
@@ -375,6 +378,10 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
     __attribute__((shared)) u32 s_cr_slabs[MAX_LAYERS_PER_CREATURE];
     __attribute__((shared)) u32 s_has_exc;
     __attribute__((shared)) u32 s_has_mod;
+    __attribute__((shared)) u32 s_used_lo;
+    __attribute__((shared)) u32 s_used_hi;
+    __attribute__((shared)) u32 s_n_slots;
+    __attribute__((shared)) u32 s_layer_active;
     __attribute__((shared)) u32 s_any_spk[2];
     __attribute__((shared)) u32 s_pv_act[2];  // Packer & Yuste (2011) gap-junction PV+ basket-cell column shunting!
     __attribute__((shared)) u32 s_col_act[2]; // 4x8-bit Sperry minicolumn activity for PV-gated lateral surround competition!
@@ -416,8 +423,11 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
         if (tid < 8u) s_mod_w[tid] = 0u;
         if (tid < 16u) s_eff[tid] = 0.0f;
         if (tid < MAX_STRIPES_PER_LAYER) s_lss[tid] = pool.layer_syn_slabs[u64(slab) * MAX_STRIPES_PER_LAYER + tid];
-        if (tid < MAX_LAYERS_PER_CREATURE) { s_cr_slabs[tid] = cr.layer_slabs[tid]; s_l_spk[tid] = 0u; }
-        if (tid == 0u) { s_has_exc = 0u; s_has_mod = 0u; s_any_spk[0] = 0u; s_any_spk[1] = 0u; s_pv_act[0] = 0u; s_pv_act[1] = 0u; s_col_act[0] = 0u; s_col_act[1] = 0u; s_pred_err = 0u; }
+        if (tid < MAX_LAYERS_PER_CREATURE) { s_cr_slabs[tid] = cr.layer_slabs[tid]; s_l_spk[tid] = 0u; s_l_slot[tid] = 255u; }
+        if (tid == 0u) {
+            s_has_exc = 0u; s_has_mod = 0u; s_used_lo = 0u; s_used_hi = 0u; s_n_slots = 0u; s_layer_active = 0u;
+            s_any_spk[0] = 0u; s_any_spk[1] = 0u; s_pv_act[0] = 0u; s_pv_act[1] = 0u; s_col_act[0] = 0u; s_col_act[1] = 0u; s_pred_err = 0u;
+        }
         sync_block();
         u32 exc_bm = warp_ballot(my_exc);
         u32 pv_sh_bm = warp_ballot(tk == TK_NEU_PV);
@@ -430,24 +440,7 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
         u32 layer_pv_cnt = s_has_mod >> 16;
         bool layer_has_mod = ((s_has_mod & 0xffffu) != 0u);
         bool warp_has_exc = (exc_bm != 0u);
-        u8 *s_ring = s_all_rings[layer_idx];
-
-        // Blackwell Coalesced Shared-Memory Inter-Layer Spike-Ring Cache (4 KiB, 100% coalesced 256-thread reads!):
-        // Loads ALL source layers on L0 (safe across post-natal maturation layer growth!) and <=5 laminar neighbors on deep layers!
-        for (u32 zl = 0u; zl < num_layers; ++zl) {
-            bool need_zl = (layer_idx == 0u) ? true
-                                             : ((layer_idx == 1u) ? (zl <= 3u) : (zl + 2u >= layer_idx && zl <= layer_idx + 2u));
-            if (!need_zl) continue;
-            u32 zsl = s_cr_slabs[zl];
-            u8 r_val = (zl == layer_idx)
-                           ? (my_exc ? u8(ring) : 0u)
-                           : ((zsl != INVALID_SLAB && zsl < pool.max_layers)
-                                  ? ld_nc_u8(pool.spike_ring + u64(zsl) * TISSUE_CELLS + tid)
-                                  : 0u);
-            s_all_rings[zl][tid] = r_val;
-            if (warp_ballot(r_val != 0u) && lane_id() == 0u) atomic_or_gen_u32(&s_l_spk[zl], 1u);
-        }
-        sync_block();
+        u8 *s_ring = s_src_rings[0];
 
         u32 cidx_r = (u32(i32(cr.y + HF * 2.0f) & i32(MY)) << SY) |
                      u32(i32(cr.x + WF * 2.0f) & i32(MX));
@@ -768,24 +761,68 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
             i32 ext_tot[4] = {0, 0, 0, 0};
             i32 ext_apic[4] = {0, 0, 0, 0};
             bool has_st0 = (is_excitable && !is_sens && my_stripes > 0u && ss0 != INVALID_SLAB && ss0 < pool.max_syn_slabs);
-            u32 src_l0 = 0u;
+            u32 src_code0 = 0u, src_l0 = 0u;
             bool st0_ext = false, st0_local = false, st0_loaded = false;
             bool do_nmda_br = (layer_idx >= 1u && is_pyr);
             bool pfc_gate_flush = (eff_da > 18 || eff_da < -18);
             bool pfc_shield = false;
             bool st0_stf_hold = false;
+            // Phase 2a: Discover exact connected source layers (0..63) across all 256 cells & load compact 16-slot s_src_rings (4 KiB!)
+            u64 my_src_mask = 0ull;
             if (is_excitable && !is_sens) {
                 for (u32 st = 0; st < my_stripes; ++st) {
                     u32 ss = s_lss[st];
                     if (ss == INVALID_SLAB || ss >= pool.max_syn_slabs) { my_stripes = st; break; }
                     u32 raw_sl = u32(pool.stripe_src_layer[u64(ss) * TISSUE_CELLS + tid]);
-                    u32 sl_i = (raw_sl & 0x1fu) % num_layers;
-                    packed_src_l |= (u64(sl_i & 31u) << (st * 5u));
+                    u32 raw_c = raw_sl & 0x1fu;
+                    u32 sl_i = decode_src_layer(layer_idx, raw_c, num_layers);
+                    packed_src_l |= (u64(raw_c) << (st * 5u));
+                    my_src_mask |= (1ull << sl_i);
                     if (raw_sl & 0x20u) st_flags_mask |= (1u << st);
                     if (raw_sl & 0x40u) st_flags_mask |= (1u << (st + 12u));
                     if (st == 0u && (raw_sl & 0x80u)) st0_stf_hold = true;
                 }
-                src_l0 = u32(packed_src_l & 31ull);
+            }
+            if (u32(my_src_mask) != 0u) atomic_or_gen_u32(&s_used_lo, u32(my_src_mask));
+            if (u32(my_src_mask >> 32) != 0u) atomic_or_gen_u32(&s_used_hi, u32(my_src_mask >> 32));
+            sync_block();
+            if (tid == 0u) {
+                u64 um = u64(s_used_lo) | (u64(s_used_hi) << 32);
+                // Always include local layer_idx in slot 0 + ascending sensory-gate layer for L3..L7 STF checks!
+                if (layer_idx >= 3u && layer_idx <= 5u && (layer_idx - 2u) < num_layers) um |= (1ull << (layer_idx - 2u));
+                else if (layer_idx >= 6u && (layer_idx - 1u) < num_layers) um |= (1ull << (layer_idx - 1u));
+                s_l_slot[layer_idx] = 0u;
+                s_slot_z[0] = u8(layer_idx);
+                u32 ns = 1u;
+                um &= ~(1ull << layer_idx);
+                while (um != 0ull && ns < MAX_SRC_SLOTS) {
+                    u32 zl = u32(__builtin_ctzll(um));
+                    um &= (um - 1ull);
+                    if (zl < num_layers) {
+                        s_l_slot[zl] = u8(ns);
+                        s_slot_z[ns] = u8(zl);
+                        ++ns;
+                    }
+                }
+                s_n_slots = ns;
+            }
+            sync_block();
+            u32 n_src_slots = s_n_slots;
+            for (u32 sl_k = 0u; sl_k < n_src_slots; ++sl_k) {
+                u32 zl = u32(s_slot_z[sl_k]);
+                u32 zsl = s_cr_slabs[zl];
+                u8 r_val = (zl == layer_idx)
+                               ? (my_exc ? u8(ring) : 0u)
+                               : ((zsl != INVALID_SLAB && zsl < pool.max_layers)
+                                      ? ld_nc_u8(pool.spike_ring + u64(zsl) * TISSUE_CELLS + tid)
+                                      : 0u);
+                s_src_rings[sl_k][tid] = r_val;
+                if (warp_ballot(r_val != 0u) && lane_id() == 0u) atomic_or_gen_u32(&s_l_spk[zl], 1u);
+            }
+            sync_block();
+            if (is_excitable && !is_sens) {
+                src_code0 = u32(packed_src_l & 31ull);
+                src_l0 = decode_src_layer(layer_idx, src_code0, num_layers);
                 st0_ext = (has_st0 && src_l0 != layer_idx && s_cr_slabs[src_l0] != INVALID_SLAB);
                 st0_local = (has_st0 && !st0_ext);
                 // Authentic O'Reilly & Frank (2006) + Miller & Cohen (2001) + Murray (2014) 3-Tier Prefrontal Executive Hierarchy:
@@ -807,7 +844,8 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                         }
                     }
                     for (u32 st = 1u; st < my_stripes; ++st) {
-                        u32 src_l = u32((packed_src_l >> (st * 5u)) & 31ull);
+                        u32 src_code = u32((packed_src_l >> (st * 5u)) & 31ull);
+                        u32 src_l = decode_src_layer(layer_idx, src_code, num_layers);
                         if (src_l == layer_idx) {
                             local_extra_mask |= (1u << st);
                         } else if (s_cr_slabs[src_l] != INVALID_SLAB) {
@@ -818,6 +856,8 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                                     ext_need_mask |= (1u << st);
                                 continue;
                             }
+                            u32 src_slot = u32(s_l_slot[src_l]);
+                            if (src_slot >= MAX_SRC_SLOTS) continue;
                             u64 sbase = u64(s_lss[st]) * LAYER_SYN_QUADS;
                             u32 sq[4];
                             u32 st_need = 0u;
@@ -833,7 +873,7 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                                     if (s == 0u) break;
                                     u32 pre = s & 0xffu;
                                     u32 delay = abl.zero_delays ? 3u : min_u32((s >> 23) & 7u, 4u);
-                                    u32 pre_r_b = u32(s_all_rings[src_l][pre]);
+                                    u32 pre_r_b = u32(s_src_rings[src_slot][pre]);
                                     u32 win = (pre_r_b >> delay) & 0x0fu;
                                     u32 elig_nz = (((s >> 16) & 0x7fu) ^ 64u);
                                     st_need |= win | ((do_dec_tick || mod_est_tick) ? elig_nz : 0u) |
@@ -879,6 +919,8 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                     bool has_d0 = (st_flags_mask & (1u << 12)) != 0u;
                     if ((has_d0 && do_rec_tick) || (has_e0 && (do_dec_tick || mod_est_tick))) st0_ext_need = 1u;
                 } else {
+                    u32 src_slot0 = u32(s_l_slot[src_l0]);
+                    if (src_slot0 < MAX_SRC_SLOTS) {
                     for (u32 g = 0; g < st0_qcnt; ++g) {
                         i32 br_b[4] = {0, 0, 0, 0};
                         u32 br_hits = 0u;
@@ -888,7 +930,7 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                             if (s == 0u) break;
                             u32 pre = s & 0xffu;
                             u32 delay = abl.zero_delays ? 3u : min_u32((s >> 23) & 7u, 4u);
-                            u32 pre_r_b = u32(s_all_rings[src_l0][pre]);
+                            u32 pre_r_b = u32(s_src_rings[src_slot0][pre]);
                             u32 win = (pre_r_b >> delay) & 0x0fu;
                             u32 elig_nz = (((s >> 16) & 0x7fu) ^ 64u);
                             st0_ext_need |= win | ((do_dec_tick || mod_est_tick) ? elig_nz : 0u) |
@@ -921,6 +963,7 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                                 }
                             }
                         }
+                    }
                     }
                 }
             }
@@ -966,6 +1009,30 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                                                : max_u32(8u, min_u32(22u, layer_exc_cnt / 9u));
                 s_mod_w[3] = (layer_pv_cnt * 16u >= layer_exc_cnt) ? k_tick : max_u32(k_tick, layer_exc_cnt / 4u);
             }
+            // Pillar 5 Event-Driven Silent-Layer Fast-Path (100% Bit-Exact! Skips 4x barriers & Top-k on quiet deep layers!)
+            bool my_layer_act = (layer_idx == 0u) || (any_loc_spk != 0u) ||
+                                ((ext_tot[0] | ext_tot[1] | ext_tot[2] | ext_tot[3] | ext_apic[0] | ext_apic[1] | ext_apic[2] | ext_apic[3]) != 0) ||
+                                (is_excitable && (st0_stf_hold || plat != 0u || va >= apic_thresh - 160 || vs >= dyn_thresh - 120 ||
+                                                  fa_da > 12 || fa_da < -12 || (is_resting && tick >= 32u && (tick & 31u) == 0u) ||
+                                                  (layer_idx == 3u && cr.last_vocal_tick > 0u && tick > cr.last_vocal_tick && tick <= cr.last_vocal_tick + 6u)));
+            if (warp_ballot(my_layer_act) && lane_id() == 0u) atomic_or_gen_u32(&s_layer_active, 1u);
+            sync_block();
+            if (s_layer_active == 0u) {
+                if (is_excitable) {
+                    #pragma unroll
+                    for (u32 sub = 0; sub < SUBSTEPS_PER_TICK; ++sub) {
+                        if (is_pyr) { va = clamp_i32(va - (va >> apic_leak_shift), -1500, 1500); plat = (va >= apic_thresh) ? 1u : 0u; }
+                        if (refrac > 0u) { --refrac; vs = vs - (vs >> 2); }
+                        else {
+                            i32 ac = (layer_idx >= 2u && is_pyr) ? (i32(ua) << 1) : (i32(ua) * 3);
+                            vs = clamp_i32(vs - (vs >> soma_leak_shift) - ac, -4000, 4000);
+                        }
+                        if (ua > 0u) ua = ua - ((ua + 7u) >> 3);
+                        ring = (ring << 1) & 0xffu;
+                        ema = (ema * 31u) >> 5;
+                    }
+                }
+            } else
             for (u32 sub = 0; sub < SUBSTEPS_PER_TICK; ++sub) {
                 u32 cur_b = sub & 1u;
                 // Blackwell Warp-Uniform Empty-Warp Fast-Path: empty warps (exc_bm==0) skip s_ring store, ballots & membrane math!
@@ -1347,20 +1414,28 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                             u32 kth = 16u;
                             u32 trim_mod = 0u;
                             if (k_rem > 0u) {
-                                u32 acc = 0u;
-                                kth = 0u;
-                                for (i32 b = 15; b >= 0; --b) {
-                                    u32 c = s_v_hist[b];
-                                    if (acc + c > k_rem) {
-                                        kth = u32(b);
-                                        u32 left = (k_rem > acc) ? (k_rem - acc) : 1u;
-                                        if (c > left) trim_mod = min_u32(15u, max_u32(2u, (c + left - 1u) / left));
-                                        acc = k_rem;
-                                        break;
+                                u32 tot_cand = 0u;
+                                #pragma unroll
+                                for (u32 b = 0u; b < 16u; ++b) tot_cand += s_v_hist[b];
+                                if (tot_cand <= k_rem) {
+                                    kth = 0u;
+                                    s_mod_w[3] = (tick_rem > tot_cand) ? (tick_rem - tot_cand) : 0u;
+                                } else {
+                                    u32 acc = 0u;
+                                    kth = 0u;
+                                    for (i32 b = 15; b >= 0; --b) {
+                                        u32 c = s_v_hist[b];
+                                        if (acc + c > k_rem) {
+                                            kth = u32(b);
+                                            u32 left = (k_rem > acc) ? (k_rem - acc) : 1u;
+                                            if (c > left) trim_mod = min_u32(15u, max_u32(2u, (c + left - 1u) / left));
+                                            acc = k_rem;
+                                            break;
+                                        }
+                                        acc += c;
                                     }
-                                    acc += c;
+                                    s_mod_w[3] = (tick_rem > acc) ? (tick_rem - acc) : 0u;
                                 }
-                                s_mod_w[3] = (tick_rem > acc) ? (tick_rem - acc) : 0u;
                             }
                             s_kth_bin = kth | (trim_mod << 8);
                         }
@@ -1486,7 +1561,8 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                     bool is_ext = (src_l != layer_idx);
                     bool is_ap_syn = (s & 0x04000000u) != 0u;
                     u32 delay = abl.zero_delays ? 3u : (is_ext ? min_u32(bfe_u32(s, 23u, 3u), 4u) : bfe_u32(s, 23u, 3u));
-                    u32 pre_r = u32(is_ext ? (s_l_spk[src_l] ? s_all_rings[src_l][pre] : 0u) : s_ring[pre]);
+                    u32 sl_s = is_ext ? u32(s_l_slot[src_l]) : 0u;
+                    u32 pre_r = u32(is_ext ? ((s_l_spk[src_l] && sl_s < MAX_SRC_SLOTS) ? s_src_rings[sl_s][pre] : 0u) : s_ring[pre]);
                     u32 shifted = pre_r >> delay;
                     u32 post4 = ring & 0x0fu;
                     u32 pre4 = shifted & 0x0fu;
@@ -1823,11 +1899,12 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                             }
                         }
                         u32 old_f0 = (has_e0 ? 0x20u : 0u) | (has_d0 ? 0x40u : 0u) | (st0_stf_hold ? 0x80u : 0u);
-                        if (new_f0 != old_f0) pool.stripe_src_layer[u64(ss0) * TISSUE_CELLS + tid] = u8((src_l0 & 0x1fu) | new_f0);
+                        if (new_f0 != old_f0) pool.stripe_src_layer[u64(ss0) * TISSUE_CELLS + tid] = u8((src_code0 & 0x1fu) | new_f0);
                     }
                     // Stripes 1..my_stripes-1: Blackwell 100% bit-exact zero-work external & local stripe skip!
                     for (u32 st = 1u; st < my_stripes; ++st) {
-                        u32 src_l = u32((packed_src_l >> (st * 5u)) & 31ull);
+                        u32 src_code = u32((packed_src_l >> (st * 5u)) & 31ull);
+                        u32 src_l = decode_src_layer(layer_idx, src_code, num_layers);
                         bool is_ext_st = (src_l != layer_idx && s_cr_slabs[src_l] != INVALID_SLAB);
                         bool has_e = (st_flags_mask & (1u << st)) != 0u;
                         bool has_d = (st_flags_mask & (1u << (st + 12u))) != 0u;
@@ -1854,7 +1931,7 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                             }
                         }
                         u32 old_f = (has_e ? 0x20u : 0u) | (has_d ? 0x40u : 0u);
-                        if (new_f != old_f) pool.stripe_src_layer[u64(ss) * TISSUE_CELLS + tid] = u8((src_l & 0x1fu) | new_f);
+                        if (new_f != old_f) pool.stripe_src_layer[u64(ss) * TISSUE_CELLS + tid] = u8((src_code & 0x1fu) | new_f);
                     }
                 }
             }
@@ -1947,8 +2024,8 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
             if (tot_rw) atomic_add_u32(&cr.syn_rewires, tot_rw);
             if (tot_mp + tot_mn > 0u) {
                 i32 net_m = i32(tot_mp) - i32(tot_mn);
-                if (net_m >= 2 || net_m <= -2)
-                    atomic_add_f32(&cr.int_da, clampf(float(net_m) * 0.04f, -0.20f, 0.20f));
+                if (net_m != 0)
+                    atomic_add_f32(&cr.int_da, clampf(float(net_m) * 0.05f, -0.22f, 0.22f));
                 atomic_add_f32(&cr.int_ach, clampf(float(tot_mp + tot_mn) * 0.05f, 0.0f, 0.35f));
             }
             if (layer_idx >= 1u && layer_idx <= 3u && s_pred_err > 0u && !abl.silence_apical) {

@@ -32,12 +32,12 @@ inline constexpr u32 WORLD_H = 256;
 inline constexpr u32 WORLD_MASK = 255;
 inline constexpr u32 WORLD_CELLS = WORLD_W * WORLD_H;
 
-// Unified anatomical tissue sheet: 16x16 = 256 cells per layer, growing across 1..32 layers (up to 8,192 neurons/org)!
+// Unified anatomical tissue sheet: 16x16 = 256 cells per layer, growing across 1..64 layers (up to 16,384 neurons/org)!
 inline constexpr u32 TISSUE_W = 16;
 inline constexpr u32 TISSUE_H = 16;
 inline constexpr u32 TISSUE_CELLS = TISSUE_W * TISSUE_H; // 256 unified somatic+neural cells / layer
-inline constexpr u32 MAX_LAYERS_PER_CREATURE = 32;       // Up to 8,192 unified cells / neurons per organism!
-inline constexpr u32 MAX_STRIPES_PER_LAYER = 12;         // Up to 12 x 16 = 192 variable fan-in synapses / neuron (1.57M syn/org)!
+inline constexpr u32 MAX_LAYERS_PER_CREATURE = 64;       // Up to 16,384 unified cells / neurons per organism!
+inline constexpr u32 MAX_STRIPES_PER_LAYER = 12;         // Up to 12 x 16 = 192 variable fan-in synapses / neuron (3.15M syn/org)!
 inline constexpr u32 SYN_PER_STRIPE = 16;
 inline constexpr u32 QUADS_PER_STRIPE = SYN_PER_STRIPE / 4; // 4 x 128-bit v4.u32 coalesced loads (4 NMDA branch subunits/stripe!)
 inline constexpr u32 LAYER_SYN_QUADS = TISSUE_CELLS * QUADS_PER_STRIPE; // 1,024 SynQuads per SynSlab (16 KiB)
@@ -275,7 +275,7 @@ struct alignas(16) CreatureState {
     i8 voc_da_q;      // Dedicated Songbird VTA -> Area-X vocal performance RPE (-64..+64; isolates vocal from locomotor DA!)
     u8 peer_tpl_band; // LSO-localized nearby peer auditory vocal template (0|1|2, 3=none; pure 2D wavefield excess!)
     u8 peer_tpl_age;  // Ticks since localized peer template arrived (0..255; >4=stale)
-    u32 layer_slabs[MAX_LAYERS_PER_CREATURE]; // GPU TissueSlab indices (up to 32 layers = 8,192 cells/neurons!)
+    u32 layer_slabs[MAX_LAYERS_PER_CREATURE]; // GPU TissueSlab indices (up to 64 layers = 16,384 cells/neurons!)
 
     // Pillar 3 & 4 Extended State (appended after layer_slabs so AXGEN013 v55 checkpoints load cleanly via prefix!)
     float v_est;          // Learned Ventral-Striatal / TK_NEU_MOD internal TD state-value V(s) in [-0.85, +0.85]
@@ -438,6 +438,36 @@ AX_FN u8 tis_state(u64 t) { return u8((t >> 4) & 0xfu); }
 AX_FN u8 tis_budget(u64 t) { return u8((t >> 8) & 0xffu); }
 AX_FN u16 tis_tag(u64 t) { return u16((t >> 16) & 0xffffu); }
 AX_FN i32 tis_m(u64 t, u32 c) { return i32(i8((t >> (32u + c * 8u)) & 0xffu)); }
+
+// Zero-overhead 5-bit modular layer addressing (supports 1..64 layers in 5 bits with 0 B extra VRAM!):
+// - num_layers <= 32: exact 1-to-1 code = src_l (0..31)
+// - num_layers >  32: tz < 24 -> 0..23 direct + 24..31 top-8 apex layers;
+//                     tz >= 24 -> 0..15 global hubs + 16..31 local window [tz-8..tz+7] (covers dz<=4 & local!)
+AX_FN u32 encode_src_layer(u32 tz, u32 sz, u32 num_layers) {
+    if (num_layers <= 32u) return sz & 31u;
+    if (tz < 24u) {
+        if (sz < 24u) return sz;
+        if (sz + 8u >= num_layers) return 24u + (sz + 8u - num_layers);
+        return sz & 15u;
+    }
+    if (sz < 16u) return sz;
+    i32 rel = i32(sz) - i32(tz) + 8;
+    if (rel >= 0 && rel < 16) return 16u + u32(rel);
+    return sz & 15u;
+}
+AX_FN u32 decode_src_layer(u32 tz, u32 code, u32 num_layers) {
+    code &= 31u;
+    if (num_layers <= 32u) return (num_layers > 0u) ? (code % num_layers) : 0u;
+    if (tz < 24u) {
+        if (code < 24u) return code;
+        return (num_layers - 8u) + (code - 24u);
+    }
+    if (code < 16u) return code;
+    i32 sz = i32(tz) + i32(code) - 24;
+    if (sz < 0) sz = 0;
+    if (sz >= i32(num_layers)) sz = i32(num_layers) - 1;
+    return u32(sz);
+}
 
 // Packed Synapse Bitfield Accessors (4 Bytes / Multi-Compartment Delayed Plastic Synapse!)
 AX_FN u32 pack_synapse(u32 pre, i32 weight, i32 elig, u32 delay, u32 comp, u32 rule_id, u32 stp) {

@@ -136,10 +136,10 @@ KERNEL_LB(256, 1) void genesis_build_worklist(const CreatureState *creatures, Ti
         atomic_add_gen_u32(&s_atp_x100, u32(clampf(creatures[cid].atp, 0.0f, 100.0f) * 100.0f));
         u32 nl = min_u32(u32(creatures[cid].num_layers), MAX_LAYERS_PER_CREATURE);
         u32 valid_cnt = 0u;
-        u32 valid_mask = 0u;
+        u64 valid_mask = 0ull;
         for (u32 l = 0; l < nl; ++l) {
             if (creatures[cid].layer_slabs[l] != INVALID_SLAB) {
-                valid_mask |= (1u << l);
+                valid_mask |= (1ull << l);
                 ++valid_cnt;
             }
         }
@@ -147,7 +147,7 @@ KERNEL_LB(256, 1) void genesis_build_worklist(const CreatureState *creatures, Ti
         u32 base = atomic_add_gen_u32(&s_total, valid_cnt);
         u32 out_k = 0u;
         for (u32 l = 0; l < nl; ++l) {
-            if ((valid_mask & (1u << l)) != 0u && base + out_k < pool.max_layers) {
+            if ((valid_mask & (1ull << l)) != 0ull && base + out_k < pool.max_layers) {
                 pool.work_list[base + out_k] = (cid << 16) | l;
                 ++out_k;
             }
