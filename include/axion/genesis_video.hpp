@@ -206,9 +206,20 @@ class GenesisVideoRecorder {
                     draw_ring(cx, cy, 4, 255, 224, 130);
                 } else if (ob.kind == OBJ_FUEL) {
                     draw_disc(cx, cy, 2, 134, 242, 156);
-                } else if (ob.kind == OBJ_STONE) {
+                } else if (ob.kind == OBJ_STONE || ob.kind == OBJ_SHARD) {
                     bool temp = (ob.flags & 2u) != 0u;
                     draw_disc(cx, cy, 2, temp ? 140 : 185, temp ? 235 : 196, temp ? 255 : 210);
+                } else if (ob.kind == OBJ_COMPOSITE) {
+                    draw_disc(cx, cy, 2, 110, 248, 255);
+                    draw_ring(cx, cy, 4, 246, 212, 108);
+                } else if (ob.kind == OBJ_BEACON) {
+                    draw_disc(cx, cy, 2, 232, 152, 255);
+                    draw_ring(cx, cy, 5, 255, 226, 128);
+                } else if (ob.kind == OBJ_TRAP) {
+                    bool armed = (ob.flags & 128u) != 0u;
+                    draw_ring(cx, cy, 3, armed ? 255 : 140, armed ? 164 : 110, armed ? 64 : 90);
+                } else if (ob.kind == OBJ_CACHE) {
+                    fill_rect(cx - 2, cy - 2, 5, 5, 92, 236, 168);
                 } else if (ob.kind == OBJ_APEX) {
                     draw_disc(cx, cy, 3, 246, 68, 72);
                     draw_ring(cx, cy, 5, 255, 118, 110);

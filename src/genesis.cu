@@ -120,16 +120,20 @@ KERNEL_LB(256, 2) void genesis_develop_trace(const GenesisDNA *dna, BodyPhenotyp
     develop_organism_block(*dna, *body, *cr, pool, false, snaps, seed);
 }
 
-// 6. Single-CTA Shared-Prefix Compact Active Tissue-Layer Worklist on GPU!
-// Zeroes *pool.work_count on-device (ELIMINATES per-tick synchronous cuMemsetD8_v2 stall & 1,024 global atomics!)
-KERNEL_LB(256, 1) void genesis_build_worklist(const CreatureState *creatures, TissuePool pool, u32 pop_n) {
+// 6. Single-CTA Shared-Prefix Compact Active Tissue-Layer Worklist + Closed-Mass Planetary Ecology Meter on GPU!
+// Zeroes *pool.work_count on-device AND updates wb.eco_state[0..3] (alive, biomass ATP, closed-mass pp_scale) in ~0.2 us!
+KERNEL_LB(256, 1) void genesis_build_worklist(const CreatureState *creatures, TissuePool pool, WorldBuffers wb, u32 pop_n) {
     u32 tid = tid_x();
     __attribute__((shared)) u32 s_total;
-    if (tid == 0u) s_total = 0u;
+    __attribute__((shared)) u32 s_alive;
+    __attribute__((shared)) u32 s_atp_x100;
+    if (tid == 0u) { s_total = 0u; s_alive = 0u; s_atp_x100 = 0u; }
     sync_block();
 
     for (u32 cid = tid; cid < pop_n; cid += 256u) {
         if (creatures[cid].alive != 1u || creatures[cid].num_layers == 0u) continue;
+        atomic_add_gen_u32(&s_alive, 1u);
+        atomic_add_gen_u32(&s_atp_x100, u32(clampf(creatures[cid].atp, 0.0f, 100.0f) * 100.0f));
         u32 nl = min_u32(u32(creatures[cid].num_layers), MAX_LAYERS_PER_CREATURE);
         u32 valid_cnt = 0u;
         u32 valid_mask = 0u;
@@ -150,7 +154,26 @@ KERNEL_LB(256, 1) void genesis_build_worklist(const CreatureState *creatures, Ti
         }
     }
     sync_block();
-    if (tid == 0u) *pool.work_count = min_u32(s_total, pool.max_layers);
+    if (tid == 0u) {
+        *pool.work_count = min_u32(s_total, pool.max_layers);
+        if (wb.eco_state) {
+            float alive_f = float(s_alive);
+            float sum_atp = float(s_atp_x100) * 0.01f;
+            float cap_atp = float(pop_n) * 20.0f;
+            if (cap_atp < 1.0f) cap_atp = 1.0f;
+            float occ_frac = sum_atp / cap_atp;
+            // Strictly-Monotonic Closed-Mass Planetary Nutrient Conservation (ZERO lesion overcompensation!):
+            // - Below 65% biomass capacity: constant 1.00x solar/geothermal primary productivity (zero boost to crashed lesions!)
+            // - Above 65% capacity: living biomass sequesters finite dissolved carbon/nutrients smoothly down to 0.35x,
+            //   preventing slot-cap saturation while pushing dense populations up the hunting & compositional tech ladder!
+            float over = (occ_frac > 0.65f) ? (occ_frac - 0.65f) : 0.0f;
+            float pp_scale = clampf(1.00f - 1.15f * over, 0.35f, 1.00f);
+            wb.eco_state[0] = alive_f;
+            wb.eco_state[1] = sum_atp;
+            wb.eco_state[2] = pp_scale;
+            wb.eco_state[3] = occ_frac;
+        }
+    }
 }
 
 // 7. Persistent Blackwell Grid-Stride Variable-Fan-In Spiking Brain Step!

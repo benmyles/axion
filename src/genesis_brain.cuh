@@ -380,6 +380,7 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
     __attribute__((shared)) u32 s_col_act[2]; // 4x8-bit Sperry minicolumn activity for PV-gated lateral surround competition!
     __attribute__((shared)) u32 s_v_hist[16]; // 64 B PV-gated top-k sparse cortical coding histogram (cos_dist > 0.60!)
     __attribute__((shared)) u32 s_kth_bin;    // Exact adaptive PV+ k-WTA threshold bin + tie-break slack
+    __attribute__((shared)) u32 s_pred_err;   // Apical predictive-coding surprise counter (for intrinsic curiosity!)
 
     u32 W = wb.w, H = wb.h, MX = wb.mask_x, MY = wb.mask_y, SY = wb.shift_y;
     float WF = float(W), HF = float(H);
@@ -416,7 +417,7 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
         if (tid < 16u) s_eff[tid] = 0.0f;
         if (tid < MAX_STRIPES_PER_LAYER) s_lss[tid] = pool.layer_syn_slabs[u64(slab) * MAX_STRIPES_PER_LAYER + tid];
         if (tid < MAX_LAYERS_PER_CREATURE) { s_cr_slabs[tid] = cr.layer_slabs[tid]; s_l_spk[tid] = 0u; }
-        if (tid == 0u) { s_has_exc = 0u; s_has_mod = 0u; s_any_spk[0] = 0u; s_any_spk[1] = 0u; s_pv_act[0] = 0u; s_pv_act[1] = 0u; s_col_act[0] = 0u; s_col_act[1] = 0u; }
+        if (tid == 0u) { s_has_exc = 0u; s_has_mod = 0u; s_any_spk[0] = 0u; s_any_spk[1] = 0u; s_pv_act[0] = 0u; s_pv_act[1] = 0u; s_col_act[0] = 0u; s_col_act[1] = 0u; s_pred_err = 0u; }
         sync_block();
         u32 exc_bm = warp_ballot(my_exc);
         u32 pv_sh_bm = warp_ballot(tk == TK_NEU_PV);
@@ -467,29 +468,31 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
             };
             float v = 0.0f;
             if (tk == TK_EYE && !abl.blind_eyes) {
-                // 4-Channel Realistic Retinotopic Cone-of-Vision Optics (ZERO X-ray food-vs-poison cheats!):
-                // Authentic photon-flux physics: photons originate at each target tile `wb.light[wi]` —
-                // pitch-black dark objects remain invisible (l<0.10 -> 0), while sunlit reefs/prey AND distant
-                // lighthouses/beacons/vents shine cleanly across a wide retinal receptive-field cone!
+                // Pillar 4: 2D Retinotopic Patch Vision (Azimuth dx_b x Depth-Focus dy_b) + Object Affordance + Peer Action!
+                // Authentic photon-flux physics: pitch-black dark objects remain invisible (l<0.10 -> 0), while sunlit
+                // reefs, prey, tools, traps, beacons, and nearby peers' active motor actions shine across a 2D retinal patch!
                 float ang_off = clampf(dx_b * 0.16f, -0.90f, 0.90f);
+                float foc = clampf(-dy_b * 0.30f, -1.0f, 1.4f);
+                float d1 = 4.0f + foc, d2 = 10.0f + foc * 1.8f, d3 = 20.0f + foc * 2.5f;
                 float rct = fast_cos(cr.theta + ang_off);
                 float rst = fast_sin(cr.theta + ang_off);
-                u32 i1 = sample_idx(fma_f32(rct, 4.0f, x), fma_f32(rst, 4.0f, y));
-                u32 i1L = sample_idx(fma_f32(rct, 4.0f, x) - rst * 1.5f, fma_f32(rst, 4.0f, y) + rct * 1.5f);
-                u32 i1R = sample_idx(fma_f32(rct, 4.0f, x) + rst * 1.5f, fma_f32(rst, 4.0f, y) - rct * 1.5f);
-                u32 i2 = sample_idx(fma_f32(rct, 10.0f, x), fma_f32(rst, 10.0f, y));
-                u32 i2L = sample_idx(fma_f32(rct, 10.0f, x) - rst * 2.5f, fma_f32(rst, 10.0f, y) + rct * 2.5f);
-                u32 i2R = sample_idx(fma_f32(rct, 10.0f, x) + rst * 2.5f, fma_f32(rst, 10.0f, y) - rct * 2.5f);
-                u32 i3 = sample_idx(fma_f32(rct, 20.0f, x), fma_f32(rst, 20.0f, y));
-                u32 i3L = sample_idx(fma_f32(rct, 20.0f, x) - rst * 4.0f, fma_f32(rst, 20.0f, y) + rct * 4.0f);
-                u32 i3R = sample_idx(fma_f32(rct, 20.0f, x) + rst * 4.0f, fma_f32(rst, 20.0f, y) - rct * 4.0f);
+                u32 i1 = sample_idx(fma_f32(rct, d1, x), fma_f32(rst, d1, y));
+                u32 i1L = sample_idx(fma_f32(rct, d1, x) - rst * 1.5f, fma_f32(rst, d1, y) + rct * 1.5f);
+                u32 i1R = sample_idx(fma_f32(rct, d1, x) + rst * 1.5f, fma_f32(rst, d1, y) - rct * 1.5f);
+                u32 i2 = sample_idx(fma_f32(rct, d2, x), fma_f32(rst, d2, y));
+                u32 i2L = sample_idx(fma_f32(rct, d2, x) - rst * 2.5f, fma_f32(rst, d2, y) + rct * 2.5f);
+                u32 i2R = sample_idx(fma_f32(rct, d2, x) + rst * 2.5f, fma_f32(rst, d2, y) - rct * 2.5f);
+                u32 i3 = sample_idx(fma_f32(rct, d3, x), fma_f32(rst, d3, y));
+                u32 i3L = sample_idx(fma_f32(rct, d3, x) - rst * 4.0f, fma_f32(rst, d3, y) + rct * 4.0f);
+                u32 i3R = sample_idx(fma_f32(rct, d3, x) + rst * 4.0f, fma_f32(rst, d3, y) - rct * 4.0f);
                 bool blk1 = (ld_nc_f32(wb.terrain + i1) > 3.5f || wb.material[i1] == MAT_POLYMER);
                 bool blk2 = blk1 || (ld_nc_f32(wb.terrain + i2) > 3.5f || wb.material[i2] == MAT_POLYMER);
-                // Collision-free rank-ordered retinal mosaic (matching ear_rank & 3u): guarantees 2-eye minds always span
-                // Warm-ON + Cool-ON and 4-eye minds ALWAYS span all 4 channels (Object, Warm-ON, Looming, Cool-ON)!
+                // Collision-free rank-ordered retinal mosaic:
+                // 2-3 eyes: Warm/Cool opponent; 4-5 eyes: Object, Warm, Loom, Cool; >=6 eyes: +Tool/Artifact & +Peer-Action!
                 u32 eye_rank = 0u;
                 for (u32 ei = 0u; ei < tid; ++ei) if (s_tk[ei] == TK_EYE) ++eye_rank;
-                u32 mode = eye_rank & 3u;
+                bool rich_eye = (bp.counts[TK_EYE] >= 6u);
+                u32 mode = rich_eye ? (eye_rank % 6u) : (eye_rank & 3u);
                 bool broad_eye = (bp.counts[TK_EYE] < 4u);
                 auto first_obj = [&](u32 a, u32 b, u32 c) -> u32 {
                     u32 o = wb.tile_obj_id[a];
@@ -497,23 +500,28 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                     o = wb.tile_obj_id[b];
                     return o ? o : wb.tile_obj_id[c];
                 };
+                auto first_occ = [&](u32 a, u32 b, u32 c) -> u32 {
+                    u32 o = wb.tile_occ_id[a];
+                    if (o && o != cid + 1u) return o;
+                    o = wb.tile_occ_id[b];
+                    if (o && o != cid + 1u) return o;
+                    o = wb.tile_occ_id[c];
+                    return (o && o != cid + 1u) ? o : 0u;
+                };
                 auto vis_l = [&](u32 wi) -> float {
                     float l = ld_nc_f32(wb.light + wi);
                     if (l < 0.10f) return 0.0f;
                     float bl = clampf((l - 0.08f) * 1.45f, 0.0f, 2.2f);
-                    // Scorching Trisolaran Syzygy surface glare (bright + overheated shallows) mildly softens eye gain while keeping diurnal vision crisp!
                     return (abl.challenge_tier >= 2u && l > 1.24f && ld_nc_f32(wb.temp + wi) > 0.62f) ? (bl * 0.65f) : bl;
                 };
                 auto opt_f = [&](u32 wi, u32 oid) -> float {
                     float l = vis_l(wi);
                     if (l <= 0.0f) return 0.0f;
-                    float ob = (oid != 0u && wb.objects && (oid - 1u) < wb.max_objects &&
-                                wb.objects[oid - 1u].kind != OBJ_APEX)
-                                   ? (wb.objects[oid - 1u].kind == OBJ_PREY ? 4.4f : 3.6f)
-                                   : 0.0f;
-                    // Kuffler (1953) / Barlow (1961) Center-Surround Retinal Background Adaptation:
-                    // Uniform featureless neutral daylight (l~0.70, no reef/object) stays quiet (0.02f floor)
-                    // while sunlit golden beacons (l>1.15), reef blooms, ore sheen & physical objects shine sharply!
+                    float ob = 0.0f;
+                    if (oid != 0u && wb.objects && (oid - 1u) < wb.max_objects) {
+                        u16 ok = wb.objects[oid - 1u].kind;
+                        if (ok != OBJ_APEX) ob = (ok == OBJ_PREY) ? 4.4f : ((ok == OBJ_CACHE || ok == OBJ_BEACON) ? 4.0f : 3.6f);
+                    }
                     float reef_sheen = ld_nc_f32(wb.chem_a + wi) * 0.72f + ld_nc_f32(wb.chem_c + wi) * 1.75f + (l > 1.15f ? 1.45f : 0.0f);
                     return l * (0.04f + reef_sheen + ob);
                 };
@@ -521,8 +529,12 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                     float l = vis_l(wi);
                     if (l <= 0.0f) return 0.0f;
                     float prey_hue = 0.0f;
-                    if (oid != 0u && wb.objects && (oid - 1u) < wb.max_objects && wb.objects[oid - 1u].kind == OBJ_PREY)
-                        prey_hue = ((wb.objects[oid - 1u].flags & 8u) == 0u) ? 2.9f : -2.9f;
+                    if (oid != 0u && wb.objects && (oid - 1u) < wb.max_objects) {
+                        const WorldObject &wo = wb.objects[oid - 1u];
+                        if (wo.kind == OBJ_PREY) prey_hue = ((wo.flags & 8u) == 0u) ? 2.9f : -2.9f;
+                        else if (wo.kind == OBJ_BEACON) prey_hue = 1.6f;
+                        else if (wo.kind == OBJ_COMPOSITE || wo.kind == OBJ_SHARD) prey_hue = -1.6f;
+                    }
                     float lw = ld_nc_f32(wb.light + wi);
                     float tw = ld_nc_f32(wb.temp + wi);
                     float warm = clampf(lw - 0.72f, 0.0f, 1.3f) * (tw > 0.46f ? 1.65f : 0.35f) +
@@ -538,12 +550,29 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                                   wb.objects[oid - 1u].kind == OBJ_APEX) ? 3.5f : 0.0f;
                     return wscale * (apex + float(wb.cell_occ[wi]) * 0.95f) * clampf(l, 0.2f, 1.0f);
                 };
+                auto tool_sig = [&](u32 wi, u32 oid) -> float {
+                    float l = vis_l(wi);
+                    if (l <= 0.0f || oid == 0u || !wb.objects || (oid - 1u) >= wb.max_objects) return 0.0f;
+                    const WorldObject &wo = wb.objects[oid - 1u];
+                    if (wo.kind == OBJ_COMPOSITE) return 2.8f * clampf(l, 0.3f, 1.2f);
+                    if (wo.kind == OBJ_STONE || wo.kind == OBJ_SHARD) return (1.3f + float(wo.sharpness) * 0.005f) * clampf(l, 0.3f, 1.2f);
+                    if (wo.kind == OBJ_TRAP) return ((wo.flags & 128u) ? 2.2f : 0.6f) * clampf(l, 0.3f, 1.2f);
+                    if (wo.kind == OBJ_BEACON || wo.kind == OBJ_CACHE) return 1.9f * clampf(l, 0.3f, 1.2f);
+                    return 0.0f;
+                };
+                auto peer_sig = [&](u32 wi, u32 occ_id) -> float {
+                    float l = vis_l(wi);
+                    if (l <= 0.0f || occ_id == 0u) return 0.0f;
+                    const CreatureState &pr = creatures[occ_id - 1u];
+                    if (pr.alive != 1u) return 0.0f;
+                    float act_v = (pr.last_action_code > 0u) ? (0.45f * float(pr.last_action_code)) : 0.25f;
+                    float carry_v = (pr.carried_obj != INVALID_OBJ) ? 1.15f : 0.0f;
+                    return clampf((act_v + carry_v) * clampf(l, 0.25f, 1.1f), 0.0f, 3.0f);
+                };
                 u32 o1 = first_obj(i1, i1L, i1R);
                 u32 o2 = first_obj(i2, i2L, i2R);
                 u32 o3 = first_obj(i3, i3L, i3R);
                 if (broad_eye) {
-                    // Compact 1-3 cell vertebrate proto-retina with symmetric Kuffler Warm-ON / Cool-ON opponency:
-                    // Even 2-eye minds cleanly discriminate Warm vs Cool Batesian prey & Sunlit Food vs Cool Mineral!
                     float v_opt = clampf((opt_f(i1, o1) + (blk1 ? 0.0f : opt_f(i2, o2)) + (blk2 ? 0.0f : opt_f(i3, o3) * 0.85f)) * 0.60f, 0.0f, 2.4f);
                     float v_hue = clampf((rcue(i1, o1) + (blk1 ? 0.0f : rcue(i2, o2))) * 1.15f, -2.6f, 2.6f);
                     if ((mode & 1u) == 0u) {
@@ -553,23 +582,26 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                         v = v_opt * 0.65f - v_hue - v_lm * 0.95f;
                     }
                 } else if (mode == 0u) {
-                    // Bioluminescent object (prey/pod/megapod/fuel) & sunlit Golden Reef bloom sheen over physical cone!
                     v = (opt_f(i1, o1) + (blk1 ? 0.0f : opt_f(i2, o2)) + (blk2 ? 0.0f : opt_f(i3, o3) * 0.85f)) * 1.80f;
                 } else if (mode == 1u) {
-                    // Kuffler (1953) Warm-Amber-ON opponent retinal ganglion channel (Warm prey/sunlit reef -> +, Cool -> silent)!
-                    // NEVER reveals edibility — ONLY live STDP + BAC + PV/SST inhibition can track 180t seasonal flips!
                     v = (rcue(i1, o1) + (blk1 ? 0.0f : rcue(i2, o2)) + (blk2 ? 0.0f : rcue(i3, o3) * 0.85f)) * 1.85f;
                 } else if (mode == 2u) {
-                    // Looming OBJ_APEX Predator silhouette, solid cliffs/polymer shelters & conspecifics!
                     v = clampf(loom(i1, o1, 1.3f) + (blk1 ? 1.35f * vis_l(i1) : loom(i2, o2, 1.0f)) +
                                (blk2 ? 0.0f : loom(i3, o3, 0.7f)), 0.0f, 3.0f);
-                } else {
-                    // Kuffler (1953) Cool-Mineral-ON opponent retinal ganglion channel + spatial beacon depth gradient!
-                    // Fires strongly on Cool Batesian prey & Cool chem_a ore, silent on Warm prey/Food -> symmetric 180t STDP reversal!
+                } else if (mode == 3u) {
                     float r_sum = (rcue(i1, o1) + (blk1 ? 0.0f : rcue(i2, o2)) + (blk2 ? 0.0f : rcue(i3, o3) * 0.85f)) * 1.85f;
                     float l_near = ld_nc_f32(wb.light + i1);
                     float l_far = blk1 ? l_near : ld_nc_f32(wb.light + i2);
                     v = clampf((l_far - l_near) * 2.2f - r_sum, -1.5f, 3.0f);
+                } else if (mode == 4u) {
+                    // Artifact & Tool Affordance Channel: sharp spears, traps, etched beacons & storage caches!
+                    v = clampf(tool_sig(i1, o1) + (blk1 ? 0.0f : tool_sig(i2, o2) * 0.85f) +
+                               (blk2 ? 0.0f : tool_sig(i3, o3) * 0.55f), 0.0f, 3.0f);
+                } else {
+                    // Mirror-Neuron Social Peer-Action Channel: observes nearby kin actions & carried tools!
+                    u32 p1 = first_occ(i1, i1L, i1R);
+                    u32 p2 = blk1 ? 0u : first_occ(i2, i2L, i2R);
+                    v = clampf(peer_sig(i1, p1) + peer_sig(i2, p2) * 0.75f, 0.0f, 3.0f);
                 }
             } else if (tk == TK_EAR && !abl.deaf_ears) {
                 // Binaural stereo 4-wavefield cochlear tonotopy (acoust_p, v0, v1, v2) + inner-ear vestibular compass!
@@ -983,15 +1015,16 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                                         i32 curr = sw_i * i32(stp_v + 2u);
                                         bool is_ap_l = (s & 0x04000000u) != 0u;
                                         if (layer_idx >= 2u && sw_i > 0 && !is_ap_l) {
-                                            // Authentic Mongillo-Wang Bistable 3-Tier Prefrontal STF Attractor:
-                                            // L3/L4 WM hubs hold 2.5x (stp>=4, crisp zero-reverberation edge-of-chaos);
-                                            // L5 BA10 frontopolar executive holds 3.0x (stp>=4, 48-63t);
-                                            // L2 bigram holds 2.0x (stp>=5); resting (stp<4) & L6+ remain strictly subcritical!
+                                            // Authentic Mongillo-Wang Bistable 4-Tier Prefrontal + Hippocampal (L6-L7) STF Attractor:
+                                            // L3/L4 WM hubs: 2.5x (stp>=4); L5 BA10 executive: 3.0x (stp>=4, 48-63t);
+                                            // L6/L7 Hippocampal spatial place/grid map: 2.25x (stp>=4, 24-31t); L2 bigram: 2.0x (stp>=5)!
                                             curr = (layer_idx == 5u)
                                                        ? ((stp_v >= 4u) ? (curr * 3) : (curr >> 2))
                                                        : ((layer_idx == 3u || layer_idx == 4u)
                                                               ? ((stp_v >= 4u) ? ((curr * 5) >> 1) : (curr >> 2))
-                                                              : ((layer_idx == 2u && stp_v >= 5u) ? (curr << 1) : ((layer_idx >= 6u) ? (curr >> 3) : (curr >> 2))));
+                                                              : ((layer_idx == 6u || layer_idx == 7u)
+                                                                     ? ((stp_v >= 4u) ? ((curr * 9) >> 2) : (curr >> 2))
+                                                                     : ((layer_idx == 2u && stp_v >= 5u) ? (curr << 1) : ((layer_idx >= 8u) ? (curr >> 3) : (curr >> 2)))));
                                         } else if (layer_idx == 1u && sw_i > 0) {
                                             curr >>= 3;
                                         } else if (layer_idx == 0u && !is_eff && sw_i > 0 && !tk_is_sensor(s_tk[pre])) {
@@ -1031,7 +1064,9 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                                                            ? ((stp_v >= 4u) ? (curr * 3) : (curr >> 2))
                                                            : ((layer_idx == 3u || layer_idx == 4u)
                                                                   ? ((stp_v >= 4u) ? ((curr * 5) >> 1) : (curr >> 2))
-                                                                  : ((layer_idx == 2u && stp_v >= 5u) ? (curr << 1) : ((layer_idx >= 6u) ? (curr >> 3) : (curr >> 2))));
+                                                                  : ((layer_idx == 6u || layer_idx == 7u)
+                                                                         ? ((stp_v >= 4u) ? ((curr * 9) >> 2) : (curr >> 2))
+                                                                         : ((layer_idx == 2u && stp_v >= 5u) ? (curr << 1) : ((layer_idx >= 8u) ? (curr >> 3) : (curr >> 2)))));
                                             } else if (layer_idx == 1u && sw_i > 0) {
                                                 curr >>= 3;
                                             } else if (layer_idx == 0u && !is_eff && sw_i > 0 && !tk_is_sensor(s_tk[pre])) {
@@ -1167,30 +1202,54 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                         va = clamp_i32(va - (va >> apic_leak_shift) + (i_apical >> 1) + da_apic_teach - sst_shunt - (col_shunt >> 1) - sahp_va, -1500, 1500);
                         plat = (va >= apic_thresh) ? 1u : 0u;
                     } else { va = 0; plat = 0u; }
+                    // Authentic Egorov et al. (2002 Nature) Intrinsic Ca2+-Gated Entorhinal/Prefrontal I_CAN Persistence (L3..L7!):
+                    // BA10 L5 retains its phrase/subgoal attractor across intermediate -DA errors until episode retirement (ext_ach_q>42) or STF decay!
+                    bool ican_flushed = (layer_idx == 5u) ? false : ((layer_idx >= 4u) ? (eff_da < -18) : pfc_gate_flush);
+                    u32 ican_ema_min = (layer_idx >= 4u) ? 2u : 4u;
+                    bool ican_self_ca = ((ring & 0xffu) != 0u) || (ema >= ican_ema_min);
+                    i32 ican_curr = ((layer_idx >= 3u && layer_idx <= 7u) && is_pyr && st0_stf_hold && !ican_flushed && ican_self_ca)
+                                        ? ((layer_idx == 5u) ? 135 : ((layer_idx >= 6u) ? 105 : 125))
+                                        : 0;
+                    // Authentic Songbird 4-Band Uva -> HVC / Broca Modulatory Vocal Efference Copy (Fee 2014 / Hickok 2012):
+                    // Widened 1..6t corollary-discharge window spans 3-syllable phrase transitions (Win 0 -> Win 1 -> Win 2),
+                    // gating nonlinear L5->L3 executive apical BAC coincidence cleanly onto post-v1 continuation neurons!
+                    bool uva_on = (layer_idx == 3u && is_pyr && ((st0_stf_hold && ican_self_ca) || i_basal >= 40 || plat != 0u) &&
+                                   cr.last_vocal_tick > 0u && tick > cr.last_vocal_tick && tick <= cr.last_vocal_tick + 6u);
+                    u32 uva_b = (((tid >> 1) + (tid >> 5)) & 3u);
+                    i32 uva_curr = uva_on ? ((uva_b == u32(cr.last_vocal_band)) ? 230 : -150) : 0;
                     // Authentic Larkum (1999 Nature / 2013 TINS) Strictly Multiplicative Apical×Basal BAC Coincidence Detection:
-                    // Descending apical Ca2+ plateau (plat==1, 2-4t window) is strictly MODULATORY — ZERO autonomous ignition
-                    // when i_basal <= 80, delivering full burst amplification on bottom-up / STF basal coincidences (>= 180 pA)!
+                    // On L3, positive Uva corollary discharge participates in basal drive so L5->L3 apical executive goals
+                    // cleanly ignite distinct (Goal x Post-Syllable) assemblies across 3-syllable syntax & multi-step plans!
                     i32 raw_bac = 0;
                     if (plat) {
                         i32 eff_bac = (layer_idx == 3u) ? ((bac_gain * 5) >> 2) : bac_gain;
-                        if (i_basal >= 180) raw_bac = eff_bac;
-                        else if (i_basal > 80) raw_bac = (eff_bac * (i_basal - 80)) / 100;
+                        i32 bac_drive = (layer_idx == 3u && uva_curr > 0) ? (i_basal + (uva_curr >> 1)) : i_basal;
+                        if (bac_drive >= 180) raw_bac = eff_bac;
+                        else if (bac_drive > 80) raw_bac = (eff_bac * (bac_drive - 80)) / 100;
                     }
                     i32 bac_curr = (layer_idx >= 2u) ? ((raw_bac * i32(pv_div_scale)) >> 12) : raw_bac;
-                    // Authentic Buzsaki (2015) / Jadhav (2012 Science) Sleep & Awake Consummatory-Pause Hippocampal SWR:
-                    // Gentle subthreshold consolidation pulse on recently active L3/L4 WM assemblies during resting pauses
-                    // OR awake rewarded consummatory pauses (mot_thrust < 0.25, suppressed by locomotor theta during running!)
-                    i32 sleep_drive = (is_resting && ((tick & 31u) == 0u) && layer_idx > 0u && is_pyr && ema >= 8u && ema < 20u)
-                                          ? 18
-                                          : (((layer_idx >= 3u && layer_idx <= 5u) && is_pyr && st0_stf_hold && eff_da > 28 && ((prev_fa_act & 8u) == 0u) && ema >= 8u && ema < 22u) ? 32 : 0);
+                    // Authentic Moser (2008) Grid-Cell + O'Keefe (1971) Place-Cell Allocentric Spatial Map on L6..L7:
+                    // Driven strictly by inner-ear vestibular path integration (home_dx, home_dy; requires TK_EAR>=1 && !deaf)
+                    // at 2 spatial scales (L6=16-tile local map, L7=64-tile macro-biome map), strictly subthreshold modulatory!
+                    i32 hip_place_curr = 0;
+                    if ((layer_idx == 6u || layer_idx == 7u) && is_pyr && !abl.deaf_ears && bp.counts[TK_EAR] >= 1u &&
+                        i_basal > 80) {
+                        float k_s = (layer_idx == 6u) ? 0.3927f : 0.0982f;
+                        float ang_g = float(tid & 3u) * 1.0471975f;
+                        float ph_g = float((ux * 3u + uy * 5u) & 15u) * 0.3927f;
+                        float g_proj = cr.home_dx * fast_cos(ang_g) + cr.home_dy * fast_sin(ang_g);
+                        float g_cos = fast_cos(k_s * g_proj + ph_g);
+                        if (g_cos > 0.35f) hip_place_curr = i32((g_cos - 0.35f) * 160.0f);
+                    }
+                    // Authentic Buzsaki (2015) / Jadhav (2012 Science) Sleep & Awake Consummatory-Pause Hippocampal SWR (L3..L7!):
+                    i32 sleep_drive = (is_resting && tick >= 32u && ((tick & 31u) == 0u) && layer_idx > 0u && is_pyr && ema >= 10u && ema < 20u)
+                                          ? ((layer_idx >= 6u && layer_idx <= 7u && st0_stf_hold) ? 36 : 18)
+                                          : (((layer_idx >= 3u && layer_idx <= 7u) && is_pyr && st0_stf_hold && eff_da > 24 && ((prev_fa_act & 8u) == 0u) && ema >= 8u && ema < 22u) ? 34 : 0);
                     u32 pv_sh_cap = (layer_idx >= 2u) ? 200u : 140u;
                     i32 pv_shunt = (layer_idx >= 1u && is_pyr && !has_topk_pv && pv_cnt > 1u)
                                        ? i32(min_u32(pv_sh_cap, (pv_cnt - 1u) * 10u))
                                        : 0;
                     // Authentic Songbird LMAN Exploratory Switching + Striatal D2-NoGo Immediate Error-Fold Veto (Olveczky 2005):
-                    // - Operant -DA (`eff_da < -10`): crisp D2-NoGo error-fold veto + LMAN exploration.
-                    // - Juvenile peer-template babbling (`age < 120`, fresh localized template, `vta_voc_q < -18`): gentle
-                    //   Olveczky juvenile LMAN exploratory nudge on rival folds WITHOUT shutting down adult/juvenile catalysis!
                     i32 lman_curr = 0;
                     bool d2_err_veto = false;
                     bool juv_lman_err = (cr.age < 120u && (cr.peer_tpl_band & 0x03u) < 3u && cr.peer_tpl_age <= 4u && vta_voc_q < -18);
@@ -1214,30 +1273,12 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                         lman_curr = (i32(mix(((tick >> 1) * 2654435761u) ^ (tid * 31337u)) & 255u) - 128) * 3;
                     }
                     // Authentic Weber-Fechner / Shapley (1984) Retinal + Kurahashi & Menini (1997 Nature) Olfactory CNG Adaptation:
-                    // Unchanging static daylight wallpaper or constant ambient chemistry smoothly adapts below threshold while
-                    // moving prey/predators/reefs and fresh nutrient/toxin plumes stay crisp (ZERO dark tonic flooding!).
                     i32 eff_sens = sens_curr;
                     if (is_sens && eff_sens > 0) {
                         if (tk == TK_EYE && ema > 8u) eff_sens = (eff_sens * 28) / i32(28u + ema);
                         else if (tk == TK_CHEM && ema > 4u) eff_sens = (eff_sens * 18) / i32(18u + ema);
                     }
-                    // Authentic Egorov et al. (2002 Nature) Intrinsic Ca2+-Gated Entorhinal/Prefrontal I_CAN Persistence:
-                    // Strictly self-Ca2+ gated (ring!=0 || ema>=ican_ema_min -> ZERO un-cued bystander hijack!) and calibrated
-                    // to sustain exact 6-10 neuron cue assemblies across 24-60t pitch-black delays on deep 2,000+ neuron cortices!
-                    bool ican_flushed = (layer_idx >= 4u) ? (eff_da < -18) : pfc_gate_flush;
-                    u32 ican_ema_min = (layer_idx >= 4u) ? 2u : 4u;
-                    bool ican_self_ca = ((ring & 0xffu) != 0u) || (ema >= ican_ema_min);
-                    i32 ican_curr = ((layer_idx >= 3u && layer_idx <= 5u) && is_pyr && st0_stf_hold && !ican_flushed && ican_self_ca)
-                                        ? ((layer_idx == 5u) ? 135 : 125)
-                                        : 0;
-                    // Authentic Songbird 4-Band Uva -> HVC / Broca Modulatory Vocal Efference Copy (Fee 2014 / Hickok 2012):
-                    // - Bands 0, 1, 2: post-v0, post-v1, post-v2 continuation bands (+230 / -150 pA across 1..3t phrase transitions!)
-                    // - Band 3: dedicated onset/non-vocal pool (ZERO common-mode bias during !uva_on -> sharp orthogonal Q&A/Peer/Ctx!)
-                    bool uva_on = (layer_idx == 3u && is_pyr && ((st0_stf_hold && ican_self_ca) || i_basal >= 80) &&
-                                   cr.last_vocal_tick > 0u && tick > cr.last_vocal_tick && tick <= cr.last_vocal_tick + 3u);
-                    u32 uva_b = (((tid >> 1) + (tid >> 5)) & 3u);
-                    i32 uva_curr = uva_on ? ((uva_b == u32(cr.last_vocal_band)) ? 230 : -150) : 0;
-                    i32 inp = is_sens ? eff_sens : (i_basal + bac_curr + ican_curr + uva_curr + sleep_drive + lman_curr + sens_curr - pv_shunt - col_shunt);
+                    i32 inp = is_sens ? eff_sens : (i_basal + bac_curr + ican_curr + uva_curr + hip_place_curr + sleep_drive + lman_curr + sens_curr - pv_shunt - col_shunt);
                     if (is_eff) inp += (i_apical >> 2);
                     if (d2_err_veto) {
                         vs = -160;
@@ -1355,6 +1396,10 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                         ua = (tk == TK_GLAND) ? 0u : min_u32(127u, ua + u32(is_pv ? (adapt_inc >> 2) : adapt_inc));
                         ++spk_acc;
                         if (is_mod) { if ((tid & 1u) == 0u) ++mod_pos_acc; else ++mod_neg_acc; }
+                        // Intrinsic Curiosity / Apical Predictive-Coding Surprise Meter (L1..L3 unpredicted basal spikes):
+                        if (layer_idx >= 1u && layer_idx <= 3u && is_pyr && !plat && i_basal > 120) {
+                            atomic_add_gen_u32(&s_pred_err, 1u);
+                        }
                     } else if (ua > 0u) {
                         ua = ua - ((ua + 7u) >> 3);
                     }
@@ -1406,9 +1451,11 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                 u32 mod_pos = (do_ltp && tot_da > 18) ? 1u : 0u;
                 u32 mod_neg = (do_ltp && tot_da < -18) ? 1u : 0u;
                 bool mod_gate = (mod_pos || mod_neg);
-                // True Signed Vector-FA Credit on L1..L_top Pyramidal Basal STDP (Payeur-Naud-Richards 2021):
-                // Hidden layers receive action-specific signed efference-copy error (`fa_da + int_da`) instead of global scalar DA!
-                i32 pyr_da = (layer_idx >= 1u && is_pyr) ? clamp_i32(fa_da + int_da, -64, 64) : tot_da;
+                // True Signed Vector-FA Credit on L1..L_top Pyramidal Basal STDP (Payeur-Naud-Richards 2021)
+                // + Authentic Shen (2008) Striatal D1/D2 Opponency on Ventral-Striatal TD Critic TK_NEU_MOD (even tid=D1 +DA, odd tid=D2 -DA)!
+                i32 pyr_da = (layer_idx >= 1u && is_pyr)
+                                 ? clamp_i32(fa_da + int_da, -64, 64)
+                                 : ((tk == TK_NEU_MOD && (tid & 1u) != 0u) ? -tot_da : tot_da);
                 u32 st_pos = (do_ltp && pyr_da > 16) ? 1u : 0u;
                 u32 st_neg = (do_ltp && pyr_da < -16) ? 1u : 0u;
                 bool st_gate = (st_pos || st_neg);
@@ -1638,46 +1685,35 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                     u32 s_stp;
                     if (is_eff && !pre_inh) {
                         s_stp = (s & 0x1fffffffu) | 0xe0000000u;
-                    } else if (layer_idx >= 2u && layer_idx <= 5u && !is_ext && is_pyr && !pre_inh && !is_ap_syn) {
+                    } else if (layer_idx >= 2u && layer_idx <= 7u && !is_ext && is_pyr && !pre_inh && !is_ap_syn) {
                         u32 cs_u = s >> 29;
-                        // True 3-Tier One-Shot Associative Hebbian-PBWM Cell-Assembly STF (Mongillo 2008 + Murray 2014):
+                        // True 4-Tier One-Shot Associative Hebbian-PBWM + Hippocampal Spatial STF (Mongillo 2008 + Murray 2014):
                         // - L2: fast bigram echo (~12t)
-                        // - L3: Slot 2 ACh-gated working memory (~24t)
+                        // - L3: Slot 2 ACh-gated premotor working memory (~24t)
                         // - L4: Slot 1 DA-buffered shielded context memory (~31t)
-                        // - L5: Slot 0 Frontopolar BA10 slow executive goal hub (~48-63t, survives 3-syl phrases & distractors!)
-                        bool is_wm_hub = (layer_idx >= 3u && layer_idx <= 5u);
+                        // - L5: Slot 0 Frontopolar BA10 slow executive goal hub (~48-63t, survives 3-syl phrases & multi-step plans!)
+                        // - L6..L7: Entorhinal/Hippocampal spatial place/grid trajectory memory (~24-31t, SWR replayed!)
+                        bool is_wm_hub = (layer_idx >= 3u && layer_idx <= 7u);
                         i32 asc_sum = ext_tot[0] + ext_tot[1] + ext_tot[2] + ext_tot[3];
-                        // Strictly sensory-present STF encoding (L1->L3, L2->L4, strong cue burst->L5):
-                        // Prevents dark persistent activity in L3/L4 from recruiting un-cued bystander cells during pitch-black delays!
                         bool sens_on = (layer_idx == 3u) ? (s_l_spk[1] != 0u)
                                                          : ((layer_idx == 4u) ? (s_l_spk[2] != 0u)
-                                                                              : ((layer_idx == 5u) ? (s_l_spk[3] != 0u && asc_sum > 80) : true));
+                                                                              : ((layer_idx == 5u) ? (s_l_spk[3] != 0u && asc_sum > 80)
+                                                                                                   : ((layer_idx >= 6u) ? (s_l_spk[layer_idx - 1u] != 0u && asc_sum > 90) : true)));
                         bool got_asc = (!pfc_shield) && sens_on && (asc_sum > ((layer_idx >= 4u) ? 90 : 140));
                         if (cs_u <= 2u && pre_rec && post_recent && (got_asc || (!pfc_shield && sens_on && ext_ach_q > 12))) {
                             s_stp = (s & 0x1fffffffu) | 0xe0000000u; // One-shot crisp encode to stp=7!
                         } else if (is_wm_hub && pfc_gate_flush) {
-                            // Authentic Ca2+-Buffered 3-Tier PBWM Gating (O'Reilly & Frank 2006 / Murray 2014):
-                            // - L3 (Premotor) and -DA errors flush immediately to resting (stp=1).
-                            // - L4 (DLPFC medium slot): steps -2 on +DA (7->5 -> retires cleanly on next Q&A trial!), flushes <=5!
-                            // - L5 (BA10 deep goal slot): steps -1 across 3-syl phrases (7->6->5->4 -> survives Win 2!), flushes <=4!
                             if (layer_idx == 4u && eff_da > 18 && cs_u >= 6u)
                                 s_stp = s - 0x40000000u;
-                            else if (layer_idx == 5u && eff_da > 18 && cs_u >= 5u)
+                            else if ((layer_idx == 5u && (eff_da > 18 || eff_da < -18) && cs_u >= 5u) ||
+                                     (layer_idx >= 6u && eff_da > 18 && cs_u >= 5u))
                                 s_stp = s - 0x20000000u;
                             else
                                 s_stp = (s & 0x1fffffffu) | 0x20000000u;
                         } else if ((layer_idx == 3u && ((ext_ach_q > 18 && !post_recent && cs_u <= 5u && cs_u >= 4u) || (ext_ach_q > 42 && cs_u >= 4u))) ||
-                                   (layer_idx == 4u && ((ext_ach_q > 20 && cs_u == 4u) || (ext_ach_q > 42 && cs_u >= 4u))) ||
-                                   (layer_idx == 5u && ((ext_ach_q > 20 && cs_u == 4u) || (ext_ach_q > 42 && cs_u >= 4u)))) {
-                            // Hasselmo (2006) Weber-Fechner Cholinergic New-Episode Retirement:
-                            // - L3 protects fresh 6..7 against distractors while retiring 4..5 on any sensory onset.
-                            // - L4 & L5 survive single-band dark queries (ext_ach_q ~ 19-25) and continuous mid-trial transitions
-                            //   (Weber-Fechner rel_d -> ext_ach_q ~ 0), while a brand-new multimodal episode from silence
-                            //   (ext_ach_q > 42) cleanly retires prior-episode shields so new trials encode fresh on tick 1!
+                                   (layer_idx >= 4u && layer_idx <= 7u && ((ext_ach_q > 20 && cs_u == 4u) || (ext_ach_q > 42 && cs_u >= 4u)))) {
                             s_stp = (s & 0x1fffffffu) | 0x20000000u;
                         } else {
-                            // Authentic Murray et al. (2014 Nature Neurosci) Intrinsic Cortical Timescale Hierarchy:
-                            // L2: ~12t ((tick&3)==0, >=5); L3/L4: ~24-31t ((tick&7)==0, >=4); L5 BA10: ~48-63t ((tick&15)==0, >=4)!
                             bool stf_dec = (layer_idx == 2u) ? ((tick & 3u) == 0u) : ((layer_idx == 5u) ? ((tick & 15u) == 0u) : ((tick & 7u) == 0u));
                             if (stf_dec) {
                                 s_stp = (cs_u > 1u) ? (s - 0x20000000u) : ((cs_u == 0u) ? (s + 0x20000000u) : s);
@@ -1710,16 +1746,16 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                     bool cell_idle = (!post_het && !homeo_due);
                     auto syn_flags = [&](u32 nw, bool loc_st) __attribute__((always_inline)) -> u32 {
                         if (nw == 0u) return 0u;
-                        bool stf_n = (loc_st && layer_idx >= 2u && layer_idx <= 5u && is_pyr && bfe_s32(nw, 8u, 8u) > 0 && ((nw & 0x04000000u) == 0u));
+                        bool stf_n = (loc_st && layer_idx >= 2u && layer_idx <= 7u && is_pyr && bfe_s32(nw, 8u, 8u) > 0 && ((nw & 0x04000000u) == 0u));
                         u32 dep_f = stf_n ? (((nw >> 29) != 1u) ? 0x40u : 0u) : ((nw < 0xe0000000u) ? 0x40u : 0u);
-                        u32 hold_f = (stf_n && (nw >> 29) >= ((layer_idx >= 3u) ? 4u : 5u)) ? 0x80u : 0u; // Exact 1-bit PBWM active-STF hold (L3/L4/L5!)
+                        u32 hold_f = (stf_n && (nw >> 29) >= ((layer_idx >= 3u) ? 4u : 5u)) ? 0x80u : 0u; // Exact 1-bit PBWM/Hippocampal active-STF hold (L3..L7!)
                         return ((((nw >> 16) & 0x7fu) != 64u) ? 0x20u : 0u) | dep_f | hold_f;
                     };
                     // Stripe 0: bit-exact zero-work skip for BOTH external AND silent-layer local stripes!
                     bool has_e0 = (st_flags_mask & 1u) != 0u;
                     bool has_d0 = (st_flags_mask & (1u << 12)) != 0u;
                     bool loc0_need = st0_local && (any_loc_spk != 0u || spk_acc != 0u ||
-                                                   (has_d0 && (do_rec_tick || pfc_gate_flush || (layer_idx >= 3u && layer_idx <= 5u && ext_ach_q > 18))) ||
+                                                   (has_d0 && (do_rec_tick || pfc_gate_flush || (layer_idx >= 3u && layer_idx <= 7u && ext_ach_q > 18))) ||
                                                    (do_ltp && has_e0 && (do_dec_tick || mod_est_tick)) || (do_ltp && (tick & 63u) == 0u));
                     if (loc0_need || !cell_idle || st0_ext_need != 0u) {
                         u64 sb0 = u64(ss0) * LAYER_SYN_QUADS;
@@ -1915,6 +1951,9 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                     atomic_add_f32(&cr.int_da, clampf(float(net_m) * 0.04f, -0.20f, 0.20f));
                 atomic_add_f32(&cr.int_ach, clampf(float(tot_mp + tot_mn) * 0.05f, 0.0f, 0.35f));
             }
+            if (layer_idx >= 1u && layer_idx <= 3u && s_pred_err > 0u && !abl.silence_apical) {
+                atomic_add_f32(&cr.pred_err_ema, clampf(float(s_pred_err) * 0.012f, 0.0f, 0.30f));
+            }
 
             float rest_disc = is_resting ? 0.50f : 1.0f;
             // Authentic mammalian sparse-coding excitotoxicity law (~15% cortical duty cycle = 0.60 spk/cell/t on deep layers!):
@@ -1963,6 +2002,13 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                 cr.mot_vocal0 = air_sac(rv0);
                 cr.mot_vocal1 = air_sac(rv1);
                 cr.mot_vocal2 = air_sac(rv2);
+                // Pillar 4: 2-Formant Combinatorial Vocal Chord Register (6 discrete symbols: v0/v1/v2 + v0v1/v0v2/v1v2 chords!)
+                u8 cflags = 0u;
+                if (bp.counts[TK_GLAND] >= 4u && rmax > 0.30f) {
+                    u32 active_f = (rv0 >= 0.48f * rmax ? 1u : 0u) | (rv1 >= 0.48f * rmax ? 2u : 0u) | (rv2 >= 0.48f * rmax ? 4u : 0u);
+                    if (popc_u32(active_f) >= 2u) cflags = u8(active_f | 8u);
+                }
+                cr.voc_chord_flags = cflags;
                 cr.mot_secrete = clampf(float(eu[8]) / (85.0f * nl), 0.0f, 1.0f);
 
                 // Authentic Pure-Sensory Weber-Fechner Nucleus Basalis Onset Cholinergic Novelty (Hasselmo 2006 / Yu & Dayan 2005):
@@ -2319,7 +2365,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                             cr.atp -= 15.0f;
                         }
                     }
-                } else if (ob.kind == OBJ_FUEL && cr.mot_eat > 0.15f && ob.energy > 0.5f) {
+                } else if ((ob.kind == OBJ_FUEL || ob.kind == OBJ_CACHE) && cr.mot_eat > 0.15f && ob.energy > 0.5f) {
                     float bite_e = clampf(ob.energy, 0.0f, 9.0f * flow_vent);
                     float old_e = atomic_add_f32(&ob.energy, -bite_e);
                     if (old_e > 0.5f) {
@@ -2331,16 +2377,22 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                         cr.atp += gain; cr.energy_gained += gain;
                         if (ctr) {
                             atomic_add_u64(&ctr->total_energy_x100, u64(gain * 100.0f));
-                            if (ob.flags & 4u) atomic_add_u32(&ctr->total_cached_feasts, 1u);
+                            if ((ob.flags & 4u) || ob.kind == OBJ_CACHE) atomic_add_u32(&ctr->total_cached_feasts, 1u);
                         }
                         ++cr.food_events;
                         if (old_e - bite_e <= 0.5f) ob.kind = OBJ_NONE;
                     }
                 } else if (ob.kind == OBJ_MEGAPOD && bp.grasp_power > 0.18f && (cr.mot_build > 0.30f || cr.mot_dig > 0.30f)) {
-                    // Multi-step Tool Use (raw vs Stage-2 tempered stone!) & Stage-3 2-Note Ancient Vault Resonance!
-                    bool has_stone_hammer = (cr.carried_obj != INVALID_OBJ && cr.carried_obj < wb.max_objects &&
-                                             wb.objects[cr.carried_obj].kind == OBJ_STONE);
-                    bool is_tempered = has_stone_hammer && ((wb.objects[cr.carried_obj].flags & 2u) != 0u);
+                    // Compositional Property-Driven Tool Leverage (hardness + sharpness + bond_count) & 2-Note Vault Resonance!
+                    bool has_tool = (cr.carried_obj != INVALID_OBJ && cr.carried_obj < wb.max_objects &&
+                                     (wb.objects[cr.carried_obj].kind == OBJ_STONE ||
+                                      wb.objects[cr.carried_obj].kind == OBJ_SHARD ||
+                                      wb.objects[cr.carried_obj].kind == OBJ_COMPOSITE));
+                    float tool_lev = 0.0f;
+                    if (has_tool) {
+                        const WorldObject &tl = wb.objects[cr.carried_obj];
+                        tool_lev = 0.85f + (float(tl.hardness) + float(tl.sharpness)) * (1.0f / 170.0f) + float(tl.bond_count) * 0.55f;
+                    }
                     bool coop_allies = (wb.cell_occ[idx] + wb.cell_occ[fidx] >= 2u);
                     u32 pod_b0 = (ob.flags >> 4) & 3u;
                     u32 pod_b1 = (pod_b0 + 1u + ((ob.flags >> 6) & 1u)) % 3u;
@@ -2354,33 +2406,37 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                     if (seq2_match) mega_seq_ok = true;
                     float res_mul = seq2_match ? 5.50f : (resonant_match ? 2.45f : 1.0f);
                     float solo_base = (abl.challenge_tier >= 2u) ? 0.08f : 0.14f;
-                    float dmg = has_stone_hammer ? ((is_tempered ? 2.60f : 1.35f) + 0.35f * bp.grasp_power)
-                                                 : (coop_allies ? ((vocal_duet ? 2.10f : 0.45f) * res_mul + 0.36f * bp.grasp_power)
-                                                                : (seq2_match ? 1.65f : (resonant_match ? 0.55f : solo_base)));
+                    float dmg = has_tool ? (tool_lev + 0.35f * bp.grasp_power)
+                                         : (coop_allies ? ((vocal_duet ? 2.10f : 0.45f) * res_mul + 0.36f * bp.grasp_power)
+                                                        : (seq2_match ? 1.65f : (resonant_match ? 0.55f : solo_base)));
                     ob.flags |= 1u;
                     float old_int = atomic_add_f32(&ob.integrity, -dmg);
-                    atomic_add_f32(&wb.acoust_p[fidx], has_stone_hammer ? 0.85f : 0.55f);
+                    atomic_add_f32(&wb.acoust_p[fidx], has_tool ? 0.85f : 0.55f);
                     if (old_int > 0.0f && old_int - dmg <= 0.0f) {
                         if (ctr) {
-                            if (has_stone_hammer) atomic_add_u32(&ctr->total_tool_cracks, 1u);
+                            if (has_tool) atomic_add_u32(&ctr->total_tool_cracks, 1u);
                             if (coop_allies) atomic_add_u32(&ctr->total_coop_cracks, 1u);
                             if (vocal_duet) atomic_add_u32(&ctr->total_duet_coops, 1u);
                         }
                     }
                 } else if (ob.kind == OBJ_APEX) {
-                    // Autonomous Apex Predator Encounter:
-                    // - Carrying an OBJ_STONE (or Stage-2 tempered blade!) OR vocal-duet pack mobbing slays predator (72 ATP!)
-                    // - Lone unprotected swimmer outside a MAT_POLYMER wall suffers a lethal predator bite!
-                    bool has_stone = (cr.carried_obj != INVALID_OBJ && cr.carried_obj < wb.max_objects &&
-                                      wb.objects[cr.carried_obj].kind == OBJ_STONE);
-                    bool is_tempered = has_stone && ((wb.objects[cr.carried_obj].flags & 2u) != 0u);
+                    // Autonomous Apex Predator Encounter with Continuous Physical Weapon Leverage:
+                    bool has_tool = (cr.carried_obj != INVALID_OBJ && cr.carried_obj < wb.max_objects &&
+                                     (wb.objects[cr.carried_obj].kind == OBJ_STONE ||
+                                      wb.objects[cr.carried_obj].kind == OBJ_SHARD ||
+                                      wb.objects[cr.carried_obj].kind == OBJ_COMPOSITE));
+                    float weap_lev = 0.0f;
+                    if (has_tool) {
+                        const WorldObject &tl = wb.objects[cr.carried_obj];
+                        weap_lev = 0.70f + (float(tl.hardness) * 0.45f + float(tl.sharpness) * 1.15f) * (1.0f / 160.0f) + float(tl.bond_count) * 0.60f;
+                    }
                     u32 mob_n = wb.cell_occ[idx] + wb.cell_occ[fidx];
                     bool vocal_duet = (mob_n >= 2u) && (cr.last_vocal_tick > 0u && tick <= cr.last_vocal_tick + 32u) &&
                                       (cr.last_heard_tick > 0u && tick <= cr.last_heard_tick + 32u);
-                    if ((has_stone || mob_n >= 3u || vocal_duet) && bp.grasp_power > 0.16f && (cr.mot_build > 0.24f || cr.mot_dig > 0.24f)) {
+                    if ((has_tool || mob_n >= 3u || vocal_duet) && bp.grasp_power > 0.16f && (cr.mot_build > 0.24f || cr.mot_dig > 0.24f)) {
                         bool alarm_duet = vocal_duet && (cr.last_vocal_band == 1u || cr.last_heard_band == 1u);
-                        float dmg = has_stone ? ((is_tempered ? 2.30f : 0.95f) + 0.35f * bp.grasp_power)
-                                              : (((alarm_duet ? 3.80f : (vocal_duet ? 1.45f : 0.50f))) + 0.25f * bp.grasp_power);
+                        float dmg = has_tool ? (weap_lev + 0.35f * bp.grasp_power)
+                                             : (((alarm_duet ? 3.80f : (vocal_duet ? 1.45f : 0.50f))) + 0.25f * bp.grasp_power);
                         float old_int = atomic_add_f32(&ob.integrity, -dmg);
                         atomic_add_f32(&wb.acoust_p[fidx], 0.90f);
                         if (ctr && vocal_duet && old_int > 0.0f && old_int - dmg <= 0.0f)
@@ -2409,7 +2465,8 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                         atomic_add_f32(&wb.acoust_p[idx], 0.75f);
                         if (cr.hp <= 0.0f && ctr) atomic_add_u32(&ctr->total_apex_deaths, 1u);
                     }
-                } else if ((ob.kind == OBJ_POD || ob.kind == OBJ_STONE) && cr.carried_obj == INVALID_OBJ &&
+                } else if ((ob.kind == OBJ_POD || ob.kind == OBJ_STONE || ob.kind == OBJ_SHARD ||
+                            ob.kind == OBJ_COMPOSITE || ob.kind == OBJ_FUEL) && cr.carried_obj == INVALID_OBJ &&
                            bp.grasp_power > 0.22f && cr.mot_dig > 0.25f) {
                     u16 want_k = ob.kind;
                     u32 expect = u32(want_k) | (u32(INVALID_OBJ) << 16);
@@ -2423,6 +2480,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
         }
         if (cr.carried_obj != INVALID_OBJ && cr.carried_obj < wb.max_objects) {
             WorldObject &ob = wb.objects[cr.carried_obj];
+            bool is_tool_obj = (ob.kind == OBJ_STONE || ob.kind == OBJ_SHARD || ob.kind == OBJ_COMPOSITE);
             if (ob.kind == OBJ_NONE || ob.carrier_id != u16(cid)) {
                 cr.carried_obj = INVALID_OBJ;
             } else if (ob.kind == OBJ_FUEL && cr.mot_eat > 0.15f) {
@@ -2438,26 +2496,98 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
             } else if (cr.mot_build > 0.35f) {
                 u8 fm = wb.material[fidx];
                 u32 f_oid = wb.tile_obj_id[fidx];
-                bool on_stone_anvil = (f_oid != 0u && (f_oid - 1u) < wb.max_objects &&
-                                       wb.objects[f_oid - 1u].kind == OBJ_STONE);
-                bool on_pod_target = (f_oid != 0u && (f_oid - 1u) < wb.max_objects &&
-                                      (wb.objects[f_oid - 1u].kind == OBJ_POD || wb.objects[f_oid - 1u].kind == OBJ_MEGAPOD));
-                bool on_apex_target = (f_oid != 0u && (f_oid - 1u) < wb.max_objects &&
-                                       wb.objects[f_oid - 1u].kind == OBJ_APEX);
-                if (ob.kind == OBJ_STONE && on_pod_target) {
-                    // Multi-step Tool Hammer Strike (Stage-2 tempered blade deals 2x leverage!)
+                bool f_valid = (f_oid != 0u && (f_oid - 1u) < wb.max_objects && (f_oid - 1u) != cr.carried_obj);
+                u16 f_kind = f_valid ? wb.objects[f_oid - 1u].kind : u16(OBJ_NONE);
+                bool on_stone_anvil = f_valid && (f_kind == OBJ_STONE || f_kind == OBJ_SHARD);
+                bool on_pod_target = f_valid && (f_kind == OBJ_POD || f_kind == OBJ_MEGAPOD);
+                bool on_apex_target = f_valid && (f_kind == OBJ_APEX);
+                float t_lev = 0.85f + (float(ob.hardness) + float(ob.sharpness)) * (1.0f / 170.0f) + float(ob.bond_count) * 0.55f;
+                if (is_tool_obj && on_pod_target) {
+                    // Property-Driven Tool Hammer/Spear Strike on Pod/Megapod!
                     WorldObject &tpod = wb.objects[f_oid - 1u];
                     tpod.flags |= 1u;
-                    float dmg = (((ob.flags & 2u) ? 2.65f : 1.45f) + 0.40f * bp.grasp_power) * motor_eff;
+                    float dmg = (t_lev + 0.40f * bp.grasp_power) * motor_eff;
                     float old_int = atomic_add_f32(&tpod.integrity, -dmg);
                     atomic_add_f32(&wb.acoust_p[fidx], 0.90f);
                     if (ctr && old_int > 0.0f && old_int - dmg <= 0.0f) atomic_add_u32(&ctr->total_tool_cracks, 1u);
-                } else if (ob.kind == OBJ_STONE && on_apex_target) {
-                    // Multi-step Stone Weapon Defense (Stage-2 tempered spear 1-shots OBJ_APEX!)
+                } else if (is_tool_obj && on_apex_target) {
+                    // Property-Driven Weapon Defense against Apex Predator!
                     WorldObject &tapex = wb.objects[f_oid - 1u];
-                    float dmg = (((ob.flags & 2u) ? 2.35f : 1.10f) + 0.35f * bp.grasp_power) * motor_eff;
+                    float dmg = (0.70f + (float(ob.hardness) * 0.45f + float(ob.sharpness) * 1.15f) * (1.0f / 160.0f) +
+                                 float(ob.bond_count) * 0.60f + 0.35f * bp.grasp_power) * motor_eff;
                     atomic_add_f32(&tapex.integrity, -dmg);
                     atomic_add_f32(&wb.acoust_p[fidx], 0.95f);
+                } else if (is_tool_obj && on_stone_anvil && ob.bond_count < 3u) {
+                    // Compositional Object Binding: combine two mineral parts (e.g. STONE + SHARD) into a hafted OBJ_COMPOSITE spear/pick!
+                    WorldObject &part_b = wb.objects[f_oid - 1u];
+                    u32 expect_b = u32(f_kind) | (u32(INVALID_OBJ) << 16);
+                    u32 want_b = u32(OBJ_NONE) | (u32(INVALID_OBJ) << 16);
+                    if (atomic_cas_u32(reinterpret_cast<u32 *>(&part_b.kind), expect_b, want_b) == expect_b) {
+                        ob.kind = OBJ_COMPOSITE;
+                        ob.hardness = u8(min_u32(255u, u32(ob.hardness) + (u32(part_b.hardness) >> 1) + 25u));
+                        ob.sharpness = u8(min_u32(255u, u32(ob.sharpness) + (u32(part_b.sharpness) >> 1) + 45u));
+                        ob.bond_count = u8(min_u32(4u, u32(ob.bond_count) + u32(part_b.bond_count) + 1u));
+                        ob.creator_lin = cr.lineage_id;
+                        ob.flags |= 1u;
+                        atomic_add_f32(&wb.acoust_p[fidx], 0.70f);
+                        atomic_add_f32(&wb.light[fidx], 0.85f);
+                        if (ctr) atomic_add_u32(&ctr->total_composites, 1u);
+                    }
+                } else if (is_tool_obj && ob.bond_count == 0u && cr.carry_c > 0.14f && cr.mot_catalyze > 0.25f) {
+                    // Polymer-Bound Composite Hafting: bind carried stone/shard with catalyzed polymer resin!
+                    cr.carry_c -= 0.12f;
+                    ob.kind = OBJ_COMPOSITE;
+                    ob.hardness = u8(min_u32(255u, u32(ob.hardness) + 45u));
+                    ob.sharpness = u8(min_u32(255u, u32(ob.sharpness) + 55u));
+                    ob.bond_count = 1u;
+                    ob.creator_lin = cr.lineage_id;
+                    ob.flags |= 1u;
+                    atomic_add_f32(&wb.light[fidx], 0.75f);
+                    if (ctr) atomic_add_u32(&ctr->total_composites, 1u);
+                } else if (is_tool_obj && cr.last_vocal_tick > 0u && tick <= cr.last_vocal_tick + 8u && cr.mot_secrete > 0.30f) {
+                    // Etch Persistent Tribal Landmark Beacon (OBJ_BEACON) carrying creator's acoustic formant chord!
+                    ob.kind = OBJ_BEACON;
+                    ob.trigger_mode = 1u;
+                    ob.buoyancy = 210u;
+                    ob.signal_band = cr.last_vocal_band;
+                    ob.creator_lin = cr.lineage_id;
+                    ob.age = 0u;
+                    ob.flags |= 1u;
+                    ob.carrier_id = INVALID_OBJ;
+                    ob.x = float(i32(cr.x + ct * 1.2f + WF * 2.0f) & i32(MX)) + 0.5f;
+                    ob.y = float(i32(cr.y + st * 1.2f + HF * 2.0f) & i32(MY)) + 0.5f;
+                    cr.carried_obj = INVALID_OBJ;
+                    if (ctr) atomic_add_u32(&ctr->total_beacons, 1u);
+                } else if ((ob.kind == OBJ_SHARD || ob.kind == OBJ_COMPOSITE) && cr.carry_soil > 0.10f && cr.mot_dig > 0.25f) {
+                    // Deploy Armed Mechanical Pressure Snare Trap (OBJ_TRAP) anchored in hunting corridor!
+                    cr.carry_soil -= 0.10f;
+                    ob.kind = OBJ_TRAP;
+                    ob.trigger_mode = 2u;
+                    ob.buoyancy = 20u;
+                    ob.integrity = 1.60f;
+                    ob.creator_lin = cr.lineage_id;
+                    ob.age = 0u;
+                    ob.flags |= (1u | 128u); // Handled + Armed!
+                    ob.carrier_id = INVALID_OBJ;
+                    ob.x = float(i32(cr.x + ct * 1.2f + WF * 2.0f) & i32(MX)) + 0.5f;
+                    ob.y = float(i32(cr.y + st * 1.2f + HF * 2.0f) & i32(MY)) + 0.5f;
+                    cr.carried_obj = INVALID_OBJ;
+                } else if (ob.kind == OBJ_FUEL && (cr.carry_soil > 0.08f || near_wall)) {
+                    // Seal Insulated Storage Cache (OBJ_CACHE) preserving up to 120 ATP through Cryo-Eclipses!
+                    if (cr.carry_soil > 0.08f) cr.carry_soil -= 0.08f;
+                    ob.kind = OBJ_CACHE;
+                    ob.trigger_mode = 3u;
+                    ob.buoyancy = 20u;
+                    ob.energy = clampf(ob.energy + 12.0f * clampf(cr.carry_c, 0.0f, 1.0f), 10.0f, 120.0f);
+                    cr.carry_c *= 0.65f;
+                    ob.creator_lin = cr.lineage_id;
+                    ob.age = 0u;
+                    ob.flags |= (1u | 4u);
+                    ob.carrier_id = INVALID_OBJ;
+                    ob.x = float(i32(cr.x + ct * 1.2f + WF * 2.0f) & i32(MX)) + 0.5f;
+                    ob.y = float(i32(cr.y + st * 1.2f + HF * 2.0f) & i32(MY)) + 0.5f;
+                    cr.carried_obj = INVALID_OBJ;
+                    if (ctr) atomic_add_u32(&ctr->total_caches, 1u);
                 } else {
                     if (ob.kind == OBJ_POD && (fm == MAT_ORE || fm == MAT_POLYMER || fm == MAT_CATALYST || on_stone_anvil)) {
                         ob.flags |= 1u;
@@ -2531,22 +2661,37 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
     if (bp.grasp_power > 0.1f && cr.mot_dig > 0.40f && cr.carry_soil < 1.5f) {
         u8 fmat = wb.material[fidx];
         if ((fmat == MAT_LOAM || fmat == MAT_ORE) && wb.terrain[fidx] > 0.35f) {
-            float dig_amt = 0.06f * bp.grasp_power * motor_eff * flow_vent;
+            float dig_tool_m = 1.0f;
+            if (cr.carried_obj != INVALID_OBJ && cr.carried_obj < wb.max_objects) {
+                const WorldObject &dt = wb.objects[cr.carried_obj];
+                if (dt.kind == OBJ_STONE || dt.kind == OBJ_SHARD || dt.kind == OBJ_COMPOSITE)
+                    dig_tool_m = 1.0f + float(dt.hardness) * (0.85f / 255.0f) + float(dt.bond_count) * 0.35f;
+            }
+            float dig_amt = 0.06f * bp.grasp_power * motor_eff * flow_vent * dig_tool_m;
             atomic_add_f32(&wb.terrain[fidx], -dig_amt);
             cr.carry_soil += dig_amt;
             if (fmat == MAT_ORE) {
                 cr.carry_a = clampf(cr.carry_a + dig_amt * 1.9f, 0.0f, 2.0f);
                 u32 sr = mix(seed ^ tick ^ (cid * 7919u));
-                u32 stone_base = (wb.max_objects * 3u) >> 2;
+                u32 stone_base = (wb.max_objects * 21u) >> 5;
                 if (wb.objects && wb.max_objects > stone_base && (sr & 3u) == 0u) {
                     u32 oi = stone_base + (sr % (wb.max_objects - stone_base));
+                    bool make_shard = ((sr & 4u) != 0u);
+                    u16 new_k = make_shard ? u16(OBJ_SHARD) : u16(OBJ_STONE);
                     u32 expect = u32(OBJ_NONE) | (u32(INVALID_OBJ) << 16);
-                    u32 want_s = u32(OBJ_STONE) | (u32(INVALID_OBJ) << 16);
+                    u32 want_s = u32(new_k) | (u32(INVALID_OBJ) << 16);
                     if (atomic_cas_u32(reinterpret_cast<u32 *>(&wb.objects[oi].kind), expect, want_s) == expect) {
-                        wb.objects[oi].x = cr.x; wb.objects[oi].y = cr.y;
-                        wb.objects[oi].vx = 0.0f; wb.objects[oi].vy = 0.0f;
-                        wb.objects[oi].energy = 0.0f; wb.objects[oi].integrity = 1.0f;
-                        wb.objects[oi].age = 0u; wb.objects[oi].flags = 1u;
+                        WorldObject &no = wb.objects[oi];
+                        no.x = cr.x; no.y = cr.y;
+                        no.vx = 0.0f; no.vy = 0.0f;
+                        no.energy = 0.0f; no.integrity = 1.0f;
+                        no.age = 0u; no.flags = 1u;
+                        no.hardness = make_shard ? 95u : 115u;
+                        no.thermal_cond = 185u;
+                        no.buoyancy = make_shard ? 65u : 40u;
+                        no.sharpness = make_shard ? 145u : 60u;
+                        no.bond_count = 0u; no.trigger_mode = 0u; no.signal_band = 0u;
+                        no.creator_lin = cr.lineage_id;
                         if (ctr) atomic_add_u32(&ctr->total_stones_made, 1u);
                     }
                 }
@@ -2634,6 +2779,13 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
             if (dom_b == 0u) atomic_add_f32(&wb.acoust_v0[idx], amp);
             else if (dom_b == 1u) atomic_add_f32(&wb.acoust_v1[idx], amp);
             else atomic_add_f32(&wb.acoust_v2[idx], amp);
+            // Pillar 4: 2-Formant Combinatorial Harmonic Overtone (6-symbol alphabet on zero extra wavefield VRAM!)
+            if ((cr.voc_chord_flags & 8u) != 0u) {
+                u32 sec_m = u32(cr.voc_chord_flags & 7u) & ~(1u << dom_b);
+                if (sec_m & 1u) atomic_add_f32(&wb.acoust_v0[idx], amp * 0.42f);
+                else if (sec_m & 2u) atomic_add_f32(&wb.acoust_v1[idx], amp * 0.42f);
+                else if (sec_m & 4u) atomic_add_f32(&wb.acoust_v2[idx], amp * 0.42f);
+            }
             // Trisolaris-9 Physical Bioacoustic Semantics (100% energy-conserving physical consequences -> VTA +/-DA!):
             // - Food reef/object (vctx==0): v0 bass dislodges physical chem_c spores; v1 panic spooks swarm (-0.30 ATP)!
             // - Predator/injury (vctx==1): v1 shriek startles apex (0.25x bite); v0 bass attracts ambush (-0.45 ATP)!
@@ -2721,6 +2873,61 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
 
     atomic_add_f32(&wb.temp[idx], 0.002f * bp.basal_cost);
 
+    // Pillar 4: Mirror-Neuron Observational Action Imitation (Rizzolatti 2004 — Cumulative Cross-Generational Culture!)
+    // 1. Classify this creature's active skilled motor/tool action so nearby sighted kin can visually observe it.
+    u8 act_now = 0u;
+    if (bp.grasp_power > 0.1f && cr.mot_build > 0.35f && cr.carried_obj != INVALID_OBJ) act_now = 3u;           // craft / strike / deploy tool
+    else if (bp.grasp_power > 0.1f && cr.mot_dig > 0.30f && cr.mot_dig >= cr.mot_build && cr.carry_soil < 1.5f) act_now = 1u; // quarry ore / dig
+    else if (bp.grasp_power > 0.1f && cr.mot_build > 0.30f && cr.carry_soil > 0.12f) act_now = 2u;             // build shelter / fish-weir
+    else if (cr.mot_eat > 0.25f && wb.tile_obj_id[idx] != 0u) act_now = 5u;                                    // hunt / harvest object
+    else if (cr.mot_secrete > 0.30f && cr.atp > 17.0f) act_now = 7u;                                           // prosocial kin share
+    if (act_now != 0u) cr.last_action_code = act_now;
+    else if ((tick & 3u) == 0u) cr.last_action_code = 0u;
+
+    // 2. Visually observe nearby peer's active skilled motor action (strictly requires TK_EYE>=1 && !blind && daylight!)
+    if (cr.obs_action_age < 255u) ++cr.obs_action_age;
+    if (bp.counts[TK_EYE] >= 1u && !abl.blind_eyes && wb.light[idx] >= 0.12f) {
+        u32 tx_o = idx & MX, ty_o = idx >> SY;
+        u8 best_act = 0u;
+        float best_peer_e = -1.0f;
+        for (i32 dyo = -3; dyo <= 3; ++dyo) {
+            u32 nyo = (ty_o + u32(dyo + i32(H))) & MY;
+            for (i32 dxo = -3; dxo <= 3; ++dxo) {
+                if ((dxo == 0 && dyo == 0) || (dxo * dxo + dyo * dyo > 10)) continue;
+                u32 pidx = (nyo << SY) | ((tx_o + u32(dxo + i32(W))) & MX);
+                u32 occ_p = wb.tile_occ_id[pidx];
+                if (occ_p != 0u && occ_p != cid + 1u && (occ_p - 1u) < pop_n) {
+                    const CreatureState &pr = creatures[occ_p - 1u];
+                    if (pr.alive == 1u && pr.last_action_code != 0u && pr.energy_gained >= best_peer_e) {
+                        best_peer_e = pr.energy_gained;
+                        best_act = pr.last_action_code;
+                    }
+                }
+            }
+        }
+        if (best_act != 0u) {
+            cr.obs_action_tpl = best_act;
+            cr.obs_action_age = 0u;
+        }
+    }
+    // 3. Mirror-neuron motor comparator: juveniles/observers reproducing a recently observed peer skill get intrinsic
+    //    social imitation reinforcement (+DA bounded <= 0.24 < PBWM flush, +ACh) — ZERO external food reward needed!
+    //    Executing the wrong manipulation (dig vs build vs craft) while satiated delivers gentle comparator mismatch (-0.18)!
+    float obs_im_da = 0.0f;
+    if (!abl.silence_neuromod && !abl.blind_eyes && !abl.freeze_plasticity &&
+        cr.obs_action_tpl != 0u && cr.obs_action_age <= 8u && act_now != 0u &&
+        (cr.age < 180u || abl.challenge_tier == 0u)) {
+        if (act_now == cr.obs_action_tpl) {
+            obs_im_da = 0.24f;
+            cr.int_ach = clampf(cr.int_ach + 0.14f, 0.0f, 0.45f);
+            cr.obs_action_age = 20u; // Consume once per observed demonstration (prevents tonic spam!)
+            if (ctr) atomic_add_u32(&ctr->total_obs_imitations, 1u);
+        } else if (cr.atp > 12.0f && cr.obs_action_tpl <= 3u && act_now <= 3u) {
+            obs_im_da = -0.18f;
+            cr.obs_action_age = 12u;
+        }
+    }
+
     // 8. Authentic Signed Schultz VTA TD Reward Prediction Error + Relief Learning (Seymour 2005 / Dayan & Niv 2008):
     // - Positive surprise (prey/bloom/escape-to-shelter relief: net_r > da_baseline) fires crisp phasic +DA!
     // - Sudden venom/toxin/predator shock fires crisp 1-tick phasic -DA for rapid reversal learning!
@@ -2738,6 +2945,26 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
     float pain = (cd_here > 0.24f ? (cd_here - 0.24f) * 2.4f : 0.0f) +
                  (therm_stress > 0.24f ? (therm_stress - 0.24f) * 1.8f : 0.0f);
     float net_r = r_sig - pain;
+    // Pillar 3A: Learned Ventral-Striatal / TK_NEU_MOD Internal TD Critic V(s) (Schultz 1997 / Sutton & Barto, ZERO backprop!):
+    // Cortical-driven TK_NEU_MOD firing estimates upcoming state value V(s) in [-0.85, +0.85].
+    // Temporal-difference bootstrapping delta_td = 0.96*V(s_t) - V(s_{t-1}) delivers secondary internal +/-DA bounded to
+    // +/-0.265 (+/-17q: > 15 STDP threshold so intermediate tool/kiln/trap subgoals chain across 50-200t, yet < 18 so it
+    // NEVER prematurely flushes active PBWM working memory!) + baseline leak prevents wireheading!
+    cr.prev_v_est = cr.v_est;
+    float raw_v = abl.silence_neuromod ? 0.0f : clampf(cr.int_da * 2.4f, -0.85f, 0.85f);
+    cr.v_est = abl.silence_neuromod ? 0.0f : clampf(cr.v_est * 0.78f + raw_v * 0.22f, -0.85f, 0.85f);
+    if (fabsf_dev(net_r) < 0.04f) cr.v_est *= 0.96f;
+    float td_boot = abl.silence_neuromod ? 0.0f : clampf(0.96f * cr.v_est - cr.prev_v_est, -0.45f, 0.45f);
+    // Pillar 3B: Intrinsic Curiosity / Active-Inference Predictive-Coding Learning Progress (Schmidhuber 1991 / Friston):
+    // Resolving apical prediction error while actively exploring novel biomes/objects delivers gentle intrinsic +ACh/+DA!
+    float pe_drop = (cur_spd > 0.12f && !abl.silence_apical && !abl.silence_neuromod)
+                        ? clampf(cr.prev_pred_err - cr.pred_err_ema, 0.0f, 0.35f)
+                        : 0.0f;
+    cr.prev_pred_err = cr.pred_err_ema;
+    cr.pred_err_ema *= 0.85f;
+    if (!abl.silence_apical && !abl.silence_neuromod && cr.pred_err_ema > 0.18f) {
+        cr.int_ach = clampf(cr.int_ach + 0.09f, 0.0f, 0.45f);
+    }
     float rpe = 0.0f;
     if (net_r > 0.04f) {
         rpe = (net_r > cr.da_baseline) ? (net_r - cr.da_baseline) : 0.0f;
@@ -2752,6 +2979,11 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
         cr.da_baseline *= 0.94f;
     }
     float phasic = clampf(rpe * 3.0f, -1.0f, 1.0f);
+    if (fabsf_dev(phasic) <= 0.06f && !abl.silence_neuromod) {
+        float sec_da = (fabsf_dev(td_boot) > 0.08f ? td_boot * 0.65f : 0.0f) +
+                       (pe_drop > 0.06f ? pe_drop * 0.45f : 0.0f) + obs_im_da;
+        if (fabsf_dev(sec_da) > 0.06f) phasic = clampf(sec_da, -0.265f, 0.265f);
+    }
     // Fast striatal DAT reuptake (*0.22): delivers ONE crisp phasic VTA burst per RPE without bleeding across ticks!
     cr.mod_da = (fabsf_dev(phasic) > 0.06f) ? phasic : (cr.mod_da * 0.22f);
     // CRITICAL: Clamp glycogen max_atp strictly to metabolically active soft tissue (excluding dead calcified TK_STRUCT shell!)
@@ -2808,6 +3040,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
         cr.num_layers = 0u;
         atomic_add_f32(&wb.chem_a[idx], 0.14f + 0.020f * float(bp.total_cells));
         atomic_add_f32(&wb.chem_b[idx], 0.24f + 0.028f * float(bp.total_cells));
+        atomic_add_f32(&wb.chem_c[idx], 0.08f + 0.012f * clampf(cr.atp, 0.0f, 30.0f));
         if (ctr) atomic_add_u32(&ctr->deaths, 1u);
         membar_gl();
         atomic_exch_u32(&cr.alive, 0u); // Publish empty slot ONLY AFTER all slabs & metadata are cleanly released!

@@ -59,7 +59,7 @@ struct GenesisGpu {
     Temporary d_temp, d_temp_next;
     Temporary d_ca, d_ca_next, d_cb, d_cb_next, d_cc, d_cc_next, d_cd, d_cd_next;
     Temporary d_ap, d_ap_prev, d_ap_next, d_av0, d_av0_prev, d_av0_next, d_av1, d_av1_prev, d_av1_next, d_av2, d_av2_prev, d_av2_next;
-    Temporary d_light, d_occ, d_occ_id, d_obj_id, d_objects;
+    Temporary d_light, d_occ, d_occ_id, d_obj_id, d_objects, d_eco_state;
 
     // Population & Unified 3D Tissue + Variable Fan-In Synapse Slab Pool
     Temporary d_dnas, d_bodies, d_creatures, d_needs_dev, d_counters;
@@ -126,6 +126,7 @@ struct GenesisGpu {
           d_occ_id(s.d, size_t(world_cells) * sizeof(u32)),
           d_obj_id(s.d, size_t(world_cells) * sizeof(u32)),
           d_objects(s.d, size_t(max_objects) * sizeof(WorldObject)),
+          d_eco_state(s.d, 16u * sizeof(float)),
           d_dnas(s.d, size_t(pop_n) * sizeof(GenesisDNA)),
           d_bodies(s.d, size_t(pop_n) * sizeof(BodyPhenotype)),
           d_creatures(s.d, size_t(pop_n) * sizeof(CreatureState)),
@@ -201,6 +202,7 @@ struct GenesisGpu {
         wb.num_reefs = (world_w >= 1024u) ? 64u : ((world_w >= 512u) ? 64u : 16u);
         wb.num_vents = (world_w >= 1024u) ? 38u : ((world_w >= 512u) ? 28u : 10u);
         wb.num_storms = (world_w >= 1024u) ? 20u : ((world_w >= 512u) ? 8u : 3u);
+        wb.eco_state = reinterpret_cast<float *>(d_eco_state.ptr);
 
         pool.max_layers = max_layers;
         pool.max_syn_slabs = max_syn_slabs;
@@ -229,10 +231,16 @@ struct GenesisGpu {
         std::vector<u32> inv(size_t(max_layers) * MAX_STRIPES_PER_LAYER, INVALID_SLAB);
         s.d.check(s.d.upload(d_layer_syn_slabs.ptr, inv.data(), inv.size() * sizeof(u32)), "init lss");
         s.d.check(s.d.zero(d_counters.ptr, 0, sizeof(SimCounters)), "zero counters");
+        std::array<float, 16> eco_init{};
+        eco_init[2] = 1.0f;
+        s.d.check(s.d.upload(d_eco_state.ptr, eco_init.data(), sizeof(eco_init)), "init eco_state");
     }
 
     void init_world(u32 seed, u32 shift_chem = 0) {
         s.d.check(s.d.zero(d_objects.ptr, 0, size_t(max_objects) * sizeof(WorldObject)), "zero objects");
+        std::array<float, 16> eco_init{};
+        eco_init[2] = 1.0f;
+        s.d.check(s.d.upload(d_eco_state.ptr, eco_init.data(), sizeof(eco_init)), "init eco_state w");
         void *args[]{&wb, &seed, &shift_chem};
         s.d.check(s.d.launch(fn_world_init, world_w / 16u, world_h / 16u, 1, 16, 16, 1, 0, nullptr, args, nullptr),
                   "genesis world init");
@@ -325,8 +333,8 @@ struct GenesisGpu {
     }
 
     void step_brains(u32 tick, AblationFlags abl) {
-        // Single-CTA shared-prefix worklist zeroes *pool.work_count on-device (ZERO per-tick sync cuMemsetD8 stall!)
-        void *wl_args[]{&d_creatures.ptr, &pool, &pop_n};
+        // Single-CTA shared-prefix worklist zeroes *pool.work_count on-device & updates closed-mass wb.eco_state!
+        void *wl_args[]{&d_creatures.ptr, &pool, &wb, &pop_n};
         s.d.check(s.d.launch(fn_build_wl, 1, 1, 1, 256, 1, 1, 0, nullptr, wl_args, nullptr),
                   "genesis build worklist");
         maybe_sync("sync build_worklist");
@@ -488,7 +496,7 @@ void save_checkpoint(const std::string &path, u32 tick, u32 seed, const std::vec
                      const std::vector<CreatureState> &crs) {
     std::ofstream out(path, std::ios::binary);
     if (!out) throw std::runtime_error("cannot write genesis checkpoint " + path);
-    const char magic[8] = {'A', 'X', 'G', 'E', 'N', '0', '1', '3'};
+    const char magic[8] = {'A', 'X', 'G', 'E', 'N', '0', '1', '4'};
     out.write(magic, 8);
     u32 n = u32(dnas.size());
     out.write(reinterpret_cast<const char *>(&n), sizeof(n));
@@ -504,10 +512,11 @@ void load_checkpoint(const std::string &path, u32 &tick, u32 &seed, std::vector<
     if (!in) throw std::runtime_error("cannot read genesis checkpoint " + path);
     char magic[8]{};
     in.read(magic, 8);
+    bool is_v14 = (std::memcmp(magic, "AXGEN014", 8) == 0);
     bool is_v13 = (std::memcmp(magic, "AXGEN013", 8) == 0);
     bool is_v12 = (std::memcmp(magic, "AXGEN012", 8) == 0);
-    if (!is_v13 && !is_v12)
-        throw std::runtime_error("incompatible checkpoint version (expected AXGEN012/AXGEN013 CA-DNA): " + path);
+    if (!is_v14 && !is_v13 && !is_v12)
+        throw std::runtime_error("incompatible checkpoint version (expected AXGEN012/013/014 CA-DNA): " + path);
     u32 n = 0;
     in.read(reinterpret_cast<char *>(&n), sizeof(n));
     in.read(reinterpret_cast<char *>(&tick), sizeof(tick));
@@ -515,9 +524,18 @@ void load_checkpoint(const std::string &path, u32 &tick, u32 &seed, std::vector<
     if (n == 0 || n > MAX_POP * 4u) throw std::runtime_error("corrupt population count in " + path);
     dnas.resize(n);
     in.read(reinterpret_cast<char *>(dnas.data()), std::streamsize(n * sizeof(GenesisDNA)));
-    if (is_v13) {
+    if (is_v14) {
         crs.resize(n);
         in.read(reinterpret_cast<char *>(crs.data()), std::streamsize(n * sizeof(CreatureState)));
+        has_states = true;
+    } else if (is_v13) {
+        crs.assign(n, CreatureState{});
+        constexpr size_t v13_bytes = offsetof(CreatureState, v_est);
+        // AXGEN013 had alignas(16) size rounded up to 16-byte multiple (v13_bytes is already 16-byte aligned!)
+        size_t stride13 = (v13_bytes + 15u) & ~size_t(15u);
+        std::vector<char> raw13(n * stride13);
+        in.read(raw13.data(), std::streamsize(raw13.size()));
+        for (u32 i = 0; i < n; ++i) std::memcpy(&crs[i], raw13.data() + size_t(i) * stride13, v13_bytes);
         has_states = true;
     } else {
         crs.clear();
@@ -1177,6 +1195,8 @@ int run_evolve(Session &s, u32 pop_n, u32 max_layers, u32 ticks, u32 seed, u32 c
                               << "  apex_k=" << ctr.total_apex_kills << "  apex_d=" << ctr.total_apex_deaths
                               << "  echo=" << ctr.total_echo_hits << "  duet=" << ctr.total_duet_coops
                               << "  temp_t=" << ctr.total_tempered_tools << "  cache=" << ctr.total_cached_feasts
+                              << "  comp=" << ctr.total_composites << "  traps=" << ctr.total_traps_sprung
+                              << "  bcn=" << ctr.total_beacons << "  kiln=" << ctr.total_kiln_smelts
                               << "  vresp=" << ctr.total_vocal_resp << "  vrepl=" << ctr.total_vocal_replies
                               << "  mimics=" << ctr.total_vocal_mimics
                               << "  matures=" << ctr.total_maturations
@@ -1250,6 +1270,9 @@ int run_evolve(Session &s, u32 pop_n, u32 max_layers, u32 ticks, u32 seed, u32 c
               << "  apex_k=" << sel_ctr.total_apex_kills << "  apex_d=" << sel_ctr.total_apex_deaths
               << "  echo=" << sel_ctr.total_echo_hits << "  duet=" << sel_ctr.total_duet_coops
               << "  tempered=" << sel_ctr.total_tempered_tools << "  cached=" << sel_ctr.total_cached_feasts
+              << "  composites=" << sel_ctr.total_composites << "  traps=" << sel_ctr.total_traps_sprung
+              << "  beacons=" << sel_ctr.total_beacons << "  caches=" << sel_ctr.total_caches
+              << "  kilns=" << sel_ctr.total_kiln_smelts << "  obs_im=" << sel_ctr.total_obs_imitations
               << "  prey=" << sel_ctr.total_prey_caught
               << "  matures=" << sel_ctr.total_maturations
               << "  dug=" << sel_ctr.total_dug << "  built=" << sel_ctr.total_built
@@ -3978,6 +4001,255 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                   << "  ac_hit=" << std::setprecision(2) << ac_h
                   << "  ca_hit=" << ca_h
                   << "  stdp_edits=" << t20_ed << '\n';
+    }
+
+    // -------------------------------------------------------------------------
+    // Assay 21: Ventral-Striatal TD Critic & Multi-Step Delayed Subgoal Planning
+    // Tests Pillar 3: Cue A (0 food) -> 6t Neutral Corridor -> Cue B (+ATP) vs
+    // Distractor Cue X (-ATP). Measures learned internal state value V(Cue A)
+    // BEFORE Cue B or reward arrives, vs neuromodulation-ablated control!
+    // -------------------------------------------------------------------------
+    {
+        auto run_td_arm = [&](bool silence_mod) -> std::tuple<double, double, double, u32, u64> {
+            GenesisGpu gpu(s, 64u, 64u * 24u);
+            gpu.init_world(seed ^ 0x5521u, 0u);
+            gpu.upload_dnas_and_spawn(dnas, std::min<u32>(u32(dnas.size()), 64u), seed ^ 0x5521u);
+            gpu.step_develop(seed ^ 0x5521u);
+            std::vector<BodyPhenotype> bps(64u);
+            s.d.check(s.d.download(bps.data(), gpu.d_bodies.ptr, 64u * sizeof(BodyPhenotype)), "t21 bp");
+            std::vector<u8> ok_m(64u, 0u);
+            u32 n_ok = 0u;
+            for (u32 i = 0; i < 64u; ++i) {
+                if (bps[i].counts[TK_NEU_MOD] >= 1u && bps[i].counts[TK_EYE] >= 1u) { ok_m[i] = 1u; ++n_ok; }
+            }
+            if (n_ok < 8u) {
+                n_ok = 0u;
+                for (u32 i = 0; i < 64u; ++i) if (bps[i].active_neurons >= 16u) { ok_m[i] = 1u; ++n_ok; }
+            }
+            AblationFlags abl{};
+            abl.challenge_tier = 0u;
+            abl.silence_neuromod = silence_mod ? 1u : 0u;
+
+            std::vector<float> flat_t(WORLD_CELLS, 0.50f), flat_w(WORLD_CELLS, 1.0f), flat_ter(WORLD_CELLS, 1.1f);
+            std::vector<float> zero_f(WORLD_CELLS, 0.0f), l_hi(WORLD_CELLS, 1.85f), l_mid(WORLD_CELLS, 0.55f), l_dark(WORLD_CELLS, 0.14f);
+            std::vector<float> c_hi(WORLD_CELLS, 1.30f), a_hi(WORLD_CELLS, 1.30f), d_mild(WORLD_CELLS, 0.35f), v_hi(WORLD_CELLS, 1.50f);
+            s.d.check(s.d.upload(DevicePtr(gpu.wb.temp), flat_t.data(), WORLD_CELLS * sizeof(float)), "t21 t");
+            s.d.check(s.d.upload(DevicePtr(gpu.wb.water), flat_w.data(), WORLD_CELLS * sizeof(float)), "t21 w");
+            s.d.check(s.d.upload(DevicePtr(gpu.wb.terrain), flat_ter.data(), WORLD_CELLS * sizeof(float)), "t21 ter");
+            s.d.check(s.d.zero(DevicePtr(gpu.wb.chem_b), 0, WORLD_CELLS * sizeof(float)), "t21 cb");
+
+            std::vector<CreatureState> cs(64u);
+            s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "t21 dl");
+            for (u32 i = 0; i < 64u; ++i) {
+                cs[i].x = 40.0f + float((i & 7u) * 20u);
+                cs[i].y = 40.0f + float(((i >> 3) & 7u) * 20u);
+                cs[i].theta = 0.0f; cs[i].atp = 22.0f; cs[i].prev_atp = 22.0f; cs[i].hp = 100.0f; cs[i].body_temp = 0.50f;
+            }
+            s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "t21 ul");
+
+            u32 sim_t = 0u;
+            auto set_cue = [&](int kind) {
+                // 0=neutral corridor, 1=Cue A (subgoal), 2=Cue B (goal), 3=Cue X (distractor)
+                const auto &lf = (kind == 1 || kind == 2) ? l_hi : (kind == 3 ? l_dark : l_mid);
+                s.d.check(s.d.upload(DevicePtr(gpu.wb.light), lf.data(), WORLD_CELLS * sizeof(float)), "t21 l");
+                s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_a), (kind == 1 ? a_hi : zero_f).data(), WORLD_CELLS * sizeof(float)), "t21 ca");
+                s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_c), (kind == 2 ? c_hi : zero_f).data(), WORLD_CELLS * sizeof(float)), "t21 cc");
+                s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_d), (kind == 3 ? d_mild : zero_f).data(), WORLD_CELLS * sizeof(float)), "t21 cd");
+                s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v0), (kind == 1 ? v_hi : zero_f).data(), WORLD_CELLS * sizeof(float)), "t21 v0");
+                s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v1), (kind == 2 ? v_hi : zero_f).data(), WORLD_CELLS * sizeof(float)), "t21 v1");
+                s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v2), (kind == 3 ? v_hi : zero_f).data(), WORLD_CELLS * sizeof(float)), "t21 v2");
+            };
+
+            auto eval_cue_v = [&](int cue_kind) -> double {
+                s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "t21 edl");
+                for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u) {
+                    cs[i].atp = 22.0f; cs[i].prev_atp = 22.0f; cs[i].hp = 100.0f;
+                    cs[i].v_est = 0.0f; cs[i].prev_v_est = 0.0f; cs[i].da_baseline = 0.0f;
+                }
+                s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "t21 eul");
+                for (u32 k = 0; k < 5u; ++k, ++sim_t) { set_cue(cue_kind); gpu.step_brains(sim_t, abl); gpu.step_bodies(sim_t, seed, abl); }
+                s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "t21 epost");
+                double sv = 0.0; u32 sn = 0u;
+                for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u && ok_m[i]) { sv += double(cs[i].v_est); ++sn; }
+                for (u32 k = 0; k < 3u; ++k, ++sim_t) { set_cue(0); gpu.step_brains(sim_t, abl); gpu.step_bodies(sim_t, seed, abl); }
+                return sn ? (sv / double(sn)) : 0.0;
+            };
+
+            double pre_vA = eval_cue_v(1);
+            for (u32 tr = 0; tr < 16u; ++tr) {
+                // Rewarded 2-step chain: Cue A (4t, 0 reward) -> Corridor (6t) -> Cue B (4t, +ATP at end)
+                s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "t21 rdl");
+                for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u) { cs[i].atp = 20.0f; cs[i].prev_atp = 20.0f; cs[i].hp = 100.0f; }
+                s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "t21 rul");
+                for (u32 k = 0; k < 4u; ++k, ++sim_t) { set_cue(1); gpu.step_brains(sim_t, abl); gpu.step_bodies(sim_t, seed, abl); }
+                for (u32 k = 0; k < 6u; ++k, ++sim_t) { set_cue(0); gpu.step_brains(sim_t, abl); gpu.step_bodies(sim_t, seed, abl); }
+                for (u32 k = 0; k < 4u; ++k, ++sim_t) {
+                    set_cue(2);
+                    gpu.step_brains(sim_t, abl);
+                    if (k == 2u) {
+                        s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "t21 gdl");
+                        for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u) cs[i].atp += 3.2f;
+                        s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "t21 gul");
+                    }
+                    gpu.step_bodies(sim_t, seed, abl);
+                }
+                for (u32 k = 0; k < 4u; ++k, ++sim_t) { set_cue(0); gpu.step_brains(sim_t, abl); gpu.step_bodies(sim_t, seed, abl); }
+
+                // Interleaved aversive Cue X (4t, -ATP)
+                s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "t21 xdl");
+                for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u) { cs[i].atp = 20.0f; cs[i].prev_atp = 20.0f; cs[i].hp = 100.0f; }
+                s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "t21 xul");
+                for (u32 k = 0; k < 4u; ++k, ++sim_t) {
+                    set_cue(3);
+                    gpu.step_brains(sim_t, abl);
+                    if (k == 2u) {
+                        s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "t21 pdl");
+                        for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u) cs[i].atp = std::max(10.0f, cs[i].atp - 1.8f);
+                        s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "t21 pul");
+                    }
+                    gpu.step_bodies(sim_t, seed, abl);
+                }
+                for (u32 k = 0; k < 4u; ++k, ++sim_t) { set_cue(0); gpu.step_brains(sim_t, abl); gpu.step_bodies(sim_t, seed, abl); }
+            }
+            double post_vA = eval_cue_v(1);
+            double post_vX = eval_cue_v(3);
+            u64 ed = gpu.read_counters().total_edits;
+            return {pre_vA, post_vA, post_vX, n_ok, ed};
+        };
+
+        auto [pre_vA, post_vA, post_vX, n_t21, t21_ed] = run_td_arm(false);
+        auto [nm_pre, nm_vA, nm_vX, nm_n, nm_ed] = run_td_arm(true);
+        (void)nm_pre; (void)nm_n; (void)nm_ed;
+        double td_sep = post_vA - post_vX;
+        double nomod_sep = nm_vA - nm_vX;
+        std::cout << "genesis_probe=td_multistep_planning  trials=16  agents=" << n_t21
+                  << "  pre_vA=" << std::fixed << std::setprecision(3) << pre_vA
+                  << "  post_vA=" << post_vA
+                  << "  post_vX=" << post_vX
+                  << "  td_sep=" << td_sep
+                  << "  nomod_sep=" << nomod_sep
+                  << "  stdp_edits=" << t21_ed << '\n';
+    }
+
+    // -------------------------------------------------------------------------
+    // Assay 22: Mirror-Neuron Observational Motor Imitation (ZERO Food Reward!)
+    // Tests Pillar 4: Sighted juvenile observers watch adjacent tutors executing
+    // Dig (action=1) vs Build (action=2) in daylight with ZERO external ATP
+    // reward. Measures whether pure visual mirror-neuron comparison drives
+    // imitation above baseline & above blind observer control!
+    // -------------------------------------------------------------------------
+    {
+        auto run_obs_arm = [&](bool blind_ctrl) -> std::tuple<double, double, double, double, u32, u32, u64> {
+            GenesisGpu gpu(s, 64u, 64u * 24u);
+            gpu.init_world(seed ^ 0x5522u, 0u);
+            gpu.upload_dnas_and_spawn(dnas, std::min<u32>(u32(dnas.size()), 64u), seed ^ 0x5522u);
+            gpu.step_develop(seed ^ 0x5522u);
+            std::vector<BodyPhenotype> bps(64u);
+            s.d.check(s.d.download(bps.data(), gpu.d_bodies.ptr, 64u * sizeof(BodyPhenotype)), "t22 bp");
+            std::vector<u8> ok_o(32u, 0u);
+            u32 n_ok = 0u;
+            for (u32 i = 0; i < 32u; ++i) {
+                if (bps[i].counts[TK_EYE] >= 1u && bps[i].grasp_power > 0.1f) { ok_o[i] = 1u; ++n_ok; }
+            }
+            if (n_ok < 4u) {
+                n_ok = 0u;
+                for (u32 i = 0; i < 32u; ++i) if (bps[i].grasp_power > 0.1f) { ok_o[i] = 1u; ++n_ok; }
+            }
+            AblationFlags abl{};
+            abl.challenge_tier = 0u;
+            abl.blind_eyes = blind_ctrl ? 1u : 0u;
+
+            std::vector<float> flat_t(WORLD_CELLS, 0.50f), flat_w(WORLD_CELLS, 1.0f), flat_ter(WORLD_CELLS, 1.2f);
+            std::vector<float> flat_l(WORLD_CELLS, 1.65f), zero_f(WORLD_CELLS, 0.0f), a_hi(WORLD_CELLS, 1.15f), c_hi(WORLD_CELLS, 1.15f);
+            s.d.check(s.d.upload(DevicePtr(gpu.wb.temp), flat_t.data(), WORLD_CELLS * sizeof(float)), "t22 t");
+            s.d.check(s.d.upload(DevicePtr(gpu.wb.water), flat_w.data(), WORLD_CELLS * sizeof(float)), "t22 w");
+            s.d.check(s.d.upload(DevicePtr(gpu.wb.terrain), flat_ter.data(), WORLD_CELLS * sizeof(float)), "t22 ter");
+            s.d.check(s.d.upload(DevicePtr(gpu.wb.light), flat_l.data(), WORLD_CELLS * sizeof(float)), "t22 l");
+            s.d.check(s.d.zero(DevicePtr(gpu.wb.chem_b), 0, WORLD_CELLS * sizeof(float)), "t22 cb");
+            s.d.check(s.d.zero(DevicePtr(gpu.wb.chem_d), 0, WORLD_CELLS * sizeof(float)), "t22 cd");
+
+            std::vector<CreatureState> cs(64u);
+            u32 sim_t = 0u;
+            auto run_demo = [&](u8 tutor_act, bool train_phase) -> double {
+                s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "t22 rdl");
+                for (u32 i = 0; i < 32u; ++i) {
+                    float bx = 32.0f + float((i & 7u) * 24u);
+                    float by = 32.0f + float((i >> 3) * 44u);
+                    // Observer (slot i) faces East right toward Tutor (slot 32+i, 2 tiles away)!
+                    cs[i].x = bx; cs[i].y = by; cs[i].theta = 0.0f; cs[i].vx = 0.0f; cs[i].vy = 0.0f;
+                    cs[i].atp = 20.0f; cs[i].prev_atp = 20.0f; cs[i].hp = 100.0f; cs[i].body_temp = 0.50f;
+                    cs[i].age = 40u; cs[i].carry_soil = 0.65f; cs[i].carried_obj = INVALID_OBJ;
+                    cs[i].da_baseline = 0.0f;
+                    u32 tj = 32u + i;
+                    cs[tj].x = bx + 2.0f; cs[tj].y = by; cs[tj].theta = 3.14159f; cs[tj].vx = 0.0f; cs[tj].vy = 0.0f;
+                    cs[tj].atp = 22.0f; cs[tj].prev_atp = 22.0f; cs[tj].hp = 100.0f; cs[tj].body_temp = 0.50f;
+                    cs[tj].energy_gained = 120.0f; cs[tj].last_action_code = tutor_act;
+                    cs[tj].carry_soil = 0.80f; cs[tj].carried_obj = INVALID_OBJ;
+                }
+                s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "t22 rul");
+                s.d.check(s.d.zero(DevicePtr(gpu.wb.tile_occ_id), 0, WORLD_CELLS * sizeof(u32)), "t22 zocc");
+                // Set distinct environmental context paired with tutor's visible skilled demonstration
+                s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_a), (tutor_act == 1u ? a_hi : zero_f).data(), WORLD_CELLS * sizeof(float)), "t22 ca");
+                s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_c), (tutor_act == 2u ? c_hi : zero_f).data(), WORLD_CELLS * sizeof(float)), "t22 cc");
+
+                u32 n_steps = train_phase ? 6u : 5u;
+                double dig_acc[32]{}, bld_acc[32]{};
+                for (u32 k = 0; k < n_steps; ++k, ++sim_t) {
+                    // Keep tutor visibly performing `tutor_act` right in front of observer!
+                    s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "t22 kdl");
+                    for (u32 i = 0; i < 32u; ++i) {
+                        u32 tj = 32u + i;
+                        cs[tj].x = cs[i].x + 2.0f; cs[tj].y = cs[i].y;
+                        cs[tj].last_action_code = tutor_act;
+                        cs[i].carry_soil = 0.65f;
+                        // ZERO external food reward: keep observer ATP steady!
+                        cs[i].atp = 20.0f; cs[i].prev_atp = 20.0f;
+                    }
+                    s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "t22 kul");
+                    gpu.step_brains(sim_t, abl);
+                    gpu.step_bodies(sim_t, seed, abl);
+                    if (k >= 1u) {
+                        s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "t22 md");
+                        for (u32 i = 0; i < 32u; ++i) if (cs[i].alive == 1u && ok_o[i]) {
+                            dig_acc[i] += double(cs[i].mot_dig);
+                            bld_acc[i] += double(cs[i].mot_build);
+                        }
+                    }
+                }
+                u32 sn = 0u, hits = 0u;
+                for (u32 i = 0; i < 32u; ++i) if (cs[i].alive == 1u && ok_o[i]) {
+                    ++sn;
+                    if (tutor_act == 1u && dig_acc[i] > bld_acc[i] + 0.01) ++hits;
+                    else if (tutor_act == 2u && bld_acc[i] > dig_acc[i] + 0.01) ++hits;
+                }
+                return sn ? (double(hits) / double(sn)) : 0.0;
+            };
+
+            double pre_d = run_demo(1u, false);
+            double pre_b = run_demo(2u, false);
+            double pre_hit = 0.5 * (pre_d + pre_b);
+            for (u32 tr = 0; tr < 12u; ++tr) {
+                run_demo(1u, true);
+                run_demo(2u, true);
+            }
+            double post_d = run_demo(1u, false);
+            double post_b = run_demo(2u, false);
+            double post_hit = 0.5 * (post_d + post_b);
+            SimCounters c22 = gpu.read_counters();
+            return {pre_hit, post_hit, post_d, post_b, n_ok, c22.total_obs_imitations, c22.total_edits};
+        };
+
+        auto [pre_o, post_o, dig_h, bld_h, n_t22, n_im, ed_o] = run_obs_arm(false);
+        auto [bp_o, bpost_o, bd_h, bb_h, bn_t22, bn_im, bed_o] = run_obs_arm(true);
+        (void)bp_o; (void)bd_h; (void)bb_h; (void)bn_t22; (void)bn_im; (void)bed_o;
+        std::cout << "genesis_probe=observational_motor_imitation  trials=12  observers=" << n_t22
+                  << "  pre_hit=" << std::fixed << std::setprecision(3) << pre_o
+                  << "  post_hit=" << post_o
+                  << "  dig_hit=" << std::setprecision(2) << dig_h
+                  << "  bld_hit=" << bld_h
+                  << "  blind_hit=" << std::setprecision(3) << bpost_o
+                  << "  imitations=" << n_im
+                  << "  stdp_edits=" << ed_o << '\n';
     }
     return 0;
 }

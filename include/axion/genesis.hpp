@@ -52,12 +52,17 @@ inline constexpr u16 INVALID_OBJ = 0xffffu;
 // Persistent movable physical objects/artifacts & reactive prey/predators in the GPU world
 enum ObjectKind : u16 {
     OBJ_NONE = 0,
-    OBJ_POD = 1,     // Hard-shelled nutrient pod (32 ATP feast; cracks at vents or stone/ore/polymer anvils)
-    OBJ_FUEL = 2,    // Cracked/cooked open multi-portion feast (immediately edible or cacheable)
-    OBJ_STONE = 3,   // Heavy mineral hammer/weapon stone (chipped from coastal ore ridges, carryable tool!)
-    OBJ_PREY = 4,    // Fast, shy bioluminescent glider (flees noisy/clumsy swimmers; rewards sighted/eared stalking)
-    OBJ_MEGAPOD = 5, // Giant calcified cooperative/tool-required mega-pod (64 ATP communal feast: needs STONE hammer or 2+ allies!)
-    OBJ_APEX = 6     // Autonomous roaming apex predator (hunts lone swimmers; blocked by POLYMER walls; slain by STONE weapon or 3+ mobbing allies for 64 ATP!)
+    OBJ_POD = 1,       // Hard-shelled nutrient pod (42 ATP feast; cracks at kilns/vents or stone/composite anvils)
+    OBJ_FUEL = 2,      // Cracked/cooked open multi-portion feast (immediately edible or cacheable)
+    OBJ_STONE = 3,     // Heavy mineral hammer/weapon stone (chipped from coastal ore ridges, carryable tool!)
+    OBJ_PREY = 4,      // Fast, shy bioluminescent glider (flees noisy approaches; seasonal Batesian morphs)
+    OBJ_MEGAPOD = 5,   // Giant calcified cooperative/tool-required mega-pod (160 ATP communal vault!)
+    OBJ_APEX = 6,      // Autonomous roaming apex predator (hunts lone swimmers; blocked by POLYMER walls)
+    OBJ_SHARD = 7,     // Sharp mineral flake/blade chipped from ore (high sharpness, combinable!)
+    OBJ_COMPOSITE = 8, // Multi-part bound composite spear/pick/tool (hardness+sharpness leverage up to 3.8x!)
+    OBJ_BEACON = 9,    // Etched persistent acoustic/optical tribal landmark humming its crafter's formant band!
+    OBJ_TRAP = 10,     // Armed mechanical pressure snare (immobilizes/wounds passing prey/apex + audible snap!)
+    OBJ_CACHE = 11     // Insulated multi-portion storage cache (preserves up to 120 ATP for 3,200 ticks!)
 };
 
 struct alignas(16) WorldObject {
@@ -66,11 +71,23 @@ struct alignas(16) WorldObject {
     float energy;
     float integrity;
     u16 kind;
-    u16 carrier_id; // 0xffff = free on ground, else creature slot carrying it
+    u16 carrier_id;   // 0xffff = free on ground, else creature slot carrying it (4B-aligned with kind for atomicCAS!)
     u16 age;
-    u16 flags;      // bit 0: handled/carried by a creature (proves genuine organism tool/cooking agency!)
+    u16 flags;        // bit 0: handled, bit 1: tempered/smelted, bit 2: cached/insulated,
+                      // bit 3: warm/cool morph, bits 4..6: vault chord, bit 7: armed trap/active trigger
+    // Compositional Physical Material Properties (0..255 continuous GPU physics — ZERO hardcoded scripts!)
+    u8 hardness;      // Structural strength / cracking & mining leverage
+    u8 thermal_cond;  // Heat conduction / kiln smelting retention
+    u8 buoyancy;      // Hydrodynamic drift (20=anchored trap, 128=neutral, 220=floating beacon)
+    u8 sharpness;     // Cutting/hunting/harvesting edge
+    u8 bond_count;    // Bound composite components (0=raw, 1=hafted, 2+=multi-part mechanism)
+    u8 trigger_mode;  // 0=passive, 1=etched beacon, 2=pressure snare trap, 3=insulated storage cache
+    u8 signal_band;   // Etched cultural/landmark acoustic formant signature (0..5)
+    u8 _pad_obj;
+    u32 creator_lin;  // Lineage ID of crafter (enables cross-generational artifact telemetry!)
+    u32 _pad_obj2;
 };
-static_assert(sizeof(WorldObject) == 32);
+static_assert(sizeof(WorldObject) == 48);
 
 // 128-bit coalesced synaptic stripe quad: 4 packed 32-bit plastic synapses loaded in 1 Blackwell v4.u32 instruction!
 struct alignas(16) SynQuad {
@@ -259,6 +276,16 @@ struct alignas(16) CreatureState {
     u8 peer_tpl_band; // LSO-localized nearby peer auditory vocal template (0|1|2, 3=none; pure 2D wavefield excess!)
     u8 peer_tpl_age;  // Ticks since localized peer template arrived (0..255; >4=stale)
     u32 layer_slabs[MAX_LAYERS_PER_CREATURE]; // GPU TissueSlab indices (up to 32 layers = 8,192 cells/neurons!)
+
+    // Pillar 3 & 4 Extended State (appended after layer_slabs so AXGEN013 v55 checkpoints load cleanly via prefix!)
+    float v_est;          // Learned Ventral-Striatal / TK_NEU_MOD internal TD state-value V(s) in [-0.85, +0.85]
+    float prev_v_est;     // Previous tick V(s_{t-1}) for local Schultz TD error delta = r + 0.96*V(s') - V(s)
+    float pred_err_ema;   // Cortical apical predictive-coding mismatch EMA (intrinsic curiosity / active inference)
+    float prev_pred_err;  // Previous tick pred_err_ema for Schmidhuber learning-progress curiosity
+    u8 last_action_code;  // Most recent skilled motor action (0=idle,1=dig,2=build,3=craft,4=temper,5=hunt,6=beacon/trap,7=share)
+    u8 obs_action_tpl;    // Mirror-neuron observed nearby peer motor action (0=none, 1..7)
+    u8 obs_action_age;    // Ticks since visual peer-action observation (0..255)
+    u8 voc_chord_flags;   // 2-formant combinatorial vocal chord register (bits 0..2: secondary formant, bit 3: chord active)
 };
 
 // ---------------------------------------------------------------------------
@@ -349,6 +376,7 @@ struct WorldBuffers {
     u32 num_reefs;  // Scaled nomadic reefs (16 @ 256, 48 @ 512+)
     u32 num_vents;  // Scaled geothermal vents (10 @ 256, 28 @ 512+)
     u32 num_storms; // Scaled barometric storms (3 @ 256, 8 @ 512+)
+    float *eco_state; // 16-float planetary closed-mass ecology state: [0]=alive, [1]=sum_atp, [2]=pp_scale, [3]=occ_frac
 };
 
 struct SimCounters {
@@ -376,6 +404,12 @@ struct SimCounters {
     u32 total_duet_coops;     // Reciprocal vocal-duet coordinated mega-pod / apex pack actions!
     u32 total_tempered_tools; // Stage-2 heat/catalyst-tempered composite stone tools forged!
     u32 total_cached_feasts;  // Insulated food preserved & consumed beside built MAT_POLYMER shelters!
+    u32 total_composites;     // Multi-part bound composite spears/picks crafted via compositional binding!
+    u32 total_traps_sprung;   // Armed mechanical pressure snares sprung on passing prey/apex!
+    u32 total_beacons;        // Persistent etched acoustic/optical tribal landmarks placed!
+    u32 total_caches;         // Insulated portable/stationary storage caches sealed!
+    u32 total_kiln_smelts;    // Tools/pods smelted/cooked inside organism-built thermal kilns!
+    u32 total_obs_imitations; // Mirror-neuron observational motor imitations across peers!
     u32 total_rewires;
     u32 total_maturations;    // Post-natal juvenile->adult live CA growth events!
     u32 active_count;
