@@ -1609,7 +1609,7 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                     if (!pre_inh && tk != TK_GLAND && dw == 0 && post_recent && !pre_rec && ema > comp_ema_thr && abs_w > comp_floor && ((tick + idx_k) & 3u) == 0u)
                         dw = -1;
                     i32 signed_dw = pre_inh ? -dw : dw;
-                    i32 homeo_floor = (layer_idx == 1u && src_l == 0u) ? 24 : ((layer_idx >= 2u && src_l < layer_idx) ? 16 : ((layer_idx >= 1u && !is_eff) ? 12 : 26));
+                    i32 homeo_floor = (layer_idx >= 1u && !is_eff) ? 12 : 26;
                     i32 homeo_ceil = (layer_idx >= 2u && !is_eff) ? 14 : 18;
                     u32 homeo_mask = (ema > u32(seizure_ema)) ? 3u : 15u;
                     if (!is_eff || (tk != TK_GLAND && ema > 192u)) {
