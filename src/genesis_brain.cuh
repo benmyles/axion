@@ -1530,8 +1530,8 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                             i32 esign = (elig > 0) ? 1 : -1;
                             dw = mod_neg ? (esign * (lr > 3 ? 3 : lr)) : (-esign * lr);
                         }
-                        i32 inh_hi = (layer_idx >= 2u && !is_eff) ? 34 : 36;
-                        if (abs_w > inh_hi && dw > 0) dw = ((abs_w < 62 && ((tick + idx_k) & 3u) == 0u) ? 1 : 0);
+                        i32 inh_hi = (tk != TK_GLAND && is_eff) ? 28 : ((layer_idx >= 2u && !is_eff) ? 34 : 36);
+                        if (abs_w > inh_hi && dw > 0) dw = ((abs_w < ((tk != TK_GLAND && is_eff) ? 28 : 62) && ((tick + idx_k) & 3u) == 0u) ? 1 : 0);
                         if (dw != 0) elig = (mod_gate ? 0 : (elig >> 1));
                     } else if (bac_gate && (elig > 7 || elig < -7)) {
                         i32 esign = (elig > 0) ? 1 : -1;
@@ -1610,18 +1610,22 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                         dw = -1;
                     i32 signed_dw = pre_inh ? -dw : dw;
                     i32 homeo_floor = (layer_idx >= 1u && !is_eff) ? 12 : 26;
-                    i32 homeo_ceil = (layer_idx >= 2u && !is_eff) ? 14 : 18;
+                    i32 homeo_ceil = is_eff ? 22 : ((layer_idx >= 2u) ? 14 : 18);
                     u32 homeo_mask = (ema > u32(seizure_ema)) ? 3u : 15u;
-                    if (!is_eff || (tk != TK_GLAND && ema > 192u)) {
-                        if (homeo_delta < 0 && (tick & homeo_mask) == 0u && ((pre_inh && abs_w < 54) || (!pre_inh && abs_w > homeo_floor)))
+                    // Authentic Turrigiano (2008) Bidirectional Homeostasis on Cortex & Motor End-Plates:
+                    // Prevents repeated -DA shocks from permanently paralyzing TK_MUSCLE / TK_GRASP at ema==0 across seasonal flips!
+                    if (!is_eff || (tk != TK_GLAND && (ema > 192u || ema == 0u))) {
+                        if (homeo_delta < 0 && (tick & homeo_mask) == 0u && ((pre_inh && abs_w < (is_eff ? 28 : 54)) || (!pre_inh && abs_w > homeo_floor)))
                             signed_dw += homeo_delta;
-                        else if (homeo_delta > 0 && (tick & 63u) == 0u && !pre_inh && abs_w < homeo_ceil)
-                            signed_dw += homeo_delta;
+                        else if (homeo_delta > 0 && (tick & (is_eff ? 15u : 63u)) == 0u) {
+                            if (!pre_inh && abs_w < homeo_ceil) signed_dw += homeo_delta;
+                            else if (pre_inh && is_eff && abs_w > 14) signed_dw += 1; // Relax locked D2 brake on silent motor unit!
+                        }
                     }
                     if (signed_dw != 0) {
                         i32 inh_ceil = (layer_idx >= 2u && !is_eff) ? -8 : (is_eff ? -2 : -4);
-                        i32 inh_floor = (tk == TK_GLAND) ? -14 : -64;
-                        i32 exc_floor = (layer_idx == 1u && src_l == 0u) ? 12 : ((tk == TK_GLAND) ? 1 : (is_eff ? 2 : 4));
+                        i32 inh_floor = (tk == TK_GLAND) ? -14 : (is_eff ? -28 : -64);
+                        i32 exc_floor = (layer_idx == 1u && src_l == 0u) ? 12 : ((tk == TK_GLAND) ? 1 : (is_eff ? 6 : 4));
                         i32 nw = pre_inh ? clamp_i32(w + signed_dw, inh_floor, inh_ceil) : clamp_i32(w + signed_dw, exc_floor, 64);
                         if (nw != w) { w = nw; ++edit_acc; }
                     }
@@ -1696,8 +1700,8 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
 
                 if (has_st0) {
                     u32 homeo_mask = (ema > u32(seizure_ema)) ? 3u : 15u;
-                    bool homeo_due = do_ltp && (!is_eff || (tk != TK_GLAND && ema > 192u)) &&
-                                     ((homeo_delta < 0 && (tick & homeo_mask) == 0u) || (homeo_delta > 0 && (tick & 63u) == 0u));
+                    bool homeo_due = do_ltp && (!is_eff || (tk != TK_GLAND && (ema > 192u || ema == 0u))) &&
+                                     ((homeo_delta < 0 && (tick & homeo_mask) == 0u) || (homeo_delta > 0 && (tick & (is_eff ? 15u : 63u)) == 0u));
                     // 100% Bit-Exact Blackwell Idle-Post External-Stripe STDP Skip:
                     u32 comp_ema_thr_chk = is_eff ? 160u : (u32(seizure_ema) - 6u);
                     bool post_het = do_ltp && ((post_recent && (((tk != TK_GLAND) && ema > comp_ema_thr_chk) || (post_burst && st_pos) ||
@@ -2209,7 +2213,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
         if (take_b > 0.005f) {
             atomic_add_f32(&wb.chem_b[idx], -take_b);
             float b_sens_m = (abl.challenge_tier >= 1u) ? ((act_sens_n == 0u) ? 0.18f : (0.56f + 0.56f * sens_acuity)) : 1.0f;
-            float b_e = (abl.challenge_tier >= 2u) ? 2.3f : 6.0f; // Trisolaris-18 golden balance -> thriving 10-16L minds + active hunting/STDP/BAC!
+            float b_e = (abl.challenge_tier >= 2u) ? 2.0f : 6.0f; // Trisolaris-18 trophic balance: shift calorie share from passive grazing to active hunting/pods!
             float gain = take_b * b_e * digest_mul * b_sens_m * chem_forage_m;
             cr.atp += gain; cr.energy_gained += gain;
             if (ctr) atomic_add_u64(&ctr->total_energy_x100, u64(gain * 100.0f));
@@ -2225,7 +2229,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                                   cr.last_heard_tick > 0u && tick <= cr.last_heard_tick + 36u && cr.last_heard_band == 0u);
             bool v_scare_bloom = (abl.challenge_tier >= 2u && cr.last_vocal_tick > 0u && tick <= cr.last_vocal_tick + 12u && cr.last_vocal_band != 0u);
             float v_bloom_m = v0_bloom_coop ? 2.15f : (v0_bloom_self ? 1.65f : (v_scare_bloom ? 0.80f : 1.0f));
-            float c_e = (abl.challenge_tier >= 2u) ? 9.0f : 14.5f;
+            float c_e = (abl.challenge_tier >= 2u) ? 8.0f : 14.5f;
             float gain = take_c * c_e * digest_mul * sens_forage_mul * v_bloom_m * chem_forage_m;
             cr.atp += gain; cr.energy_gained += gain;
             if (ctr) atomic_add_u64(&ctr->total_energy_x100, u64(gain * 100.0f));
@@ -2250,7 +2254,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                                  cr.carry_a < cr.carry_b ? cr.carry_a : cr.carry_b);
         cr.carry_a -= react_amt; cr.carry_b -= react_amt;
         cr.carry_c = clampf(cr.carry_c + react_amt * 1.25f, 0.0f, 2.0f);
-        float synth_atp = react_amt * ((abl.challenge_tier >= 2u) ? 5.8f : 10.5f);
+        float synth_atp = react_amt * ((abl.challenge_tier >= 2u) ? 4.2f : 10.5f);
         cr.atp += synth_atp; cr.energy_gained += synth_atp;
         if (ctr) {
             atomic_add_u64(&ctr->total_energy_x100, u64(synth_atp * 100.0f));
@@ -2292,7 +2296,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                         if (prey_edible) {
                             // Symmetric Diurnal Vision & Nocturnal Echolocation high-calorie seasonal Batesian prey feast:
                             // Permanently selects live STDP reversal + multimodal vision/hearing + prefrontal memory over passive grazing!
-                            float prey_e = (abl.challenge_tier >= 2u) ? 170.0f : 88.0f;
+                            float prey_e = (abl.challenge_tier >= 2u) ? 205.0f : 88.0f;
                             float gain = prey_e * digest_mul;
                             cr.atp += gain; cr.energy_gained += gain;
                             ++cr.food_events;
@@ -2316,7 +2320,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                         // Referential v0 food-recruitment bonus: peers arriving within 40t of a v0 call share +125% harvest efficiency!
                         bool v0_coop = (wb.cell_occ[idx] >= 2u && cr.last_heard_tick > 0u &&
                                         tick <= cr.last_heard_tick + 40u && cr.last_heard_band == 0u);
-                        float fuel_m = (abl.challenge_tier >= 2u) ? 1.40f : 1.0f;
+                        float fuel_m = (abl.challenge_tier >= 2u) ? 1.85f : 1.0f;
                         float gain = ((old_e < bite_e) ? old_e : bite_e) * digest_mul * fuel_m * (v0_coop ? 2.25f : 1.0f);
                         cr.atp += gain; cr.energy_gained += gain;
                         if (ctr) {
@@ -2594,7 +2598,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                 }
             }
         }
-        if (p_b < 3u) { cr.peer_tpl_band = p_b; cr.peer_tpl_age = 0u; }
+        if (p_b < 3u) { cr.peer_tpl_band = u8((cr.peer_tpl_band & 0xfcu) | (p_b & 0x03u)); cr.peer_tpl_age = 0u; }
     }
 
     // Real syrinx breath recovery enforces crisp discrete syllables & phrases while preserving nimble nocturnal sonar!
