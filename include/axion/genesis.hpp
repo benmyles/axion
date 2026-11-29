@@ -330,25 +330,17 @@ struct AblationFlags {
 };
 
 // ---------------------------------------------------------------------------
-// Runtime-Scalable World Device Buffer Views (Packed fp16 Acoustics/Flow/Light
-// + Exact fp32 Closed-Mass Chemistry & Hydrodynamics for Blackwell L2/GDDR7!)
+// Runtime-Scalable World Device Buffer Views (Full Blackwell fp16 Packed
+// World Fields: Chemistry, Water/Temp, Flow, Acoustics & Light for 2x L2/GDDR7!)
 // ---------------------------------------------------------------------------
 struct WorldBuffers {
     float *terrain;
     u8 *material;
-    float *water;
-    float *water_next;
+    u32 *wt;               // Packed 2x fp16 hydrodynamics & temp: [water, temp] (lanes 0..1)
+    u32 *wt_next;          // Packed 2x fp16 next tick [water, temp]
     u32 *flow;             // Packed 2x fp16 fluid velocity: [vx, vy] (bits 0..15, 16..31)
-    float *temp;
-    float *temp_next;
-    float *chem_a;
-    float *chem_a_next;
-    float *chem_b;
-    float *chem_b_next;
-    float *chem_c;
-    float *chem_c_next;
-    float *chem_d;
-    float *chem_d_next;
+    u64 *chem;             // Packed 4x fp16 closed-mass chemistry: [chem_a, chem_b, chem_c, chem_d]
+    u64 *chem_next;        // Packed 4x fp16 next tick chemistry
     u64 *acoust;           // Packed 4x fp16 2D wavefields: [p, v0, v1, v2] (lanes 0..3)
     u64 *acoust_prev;      // Packed 4x fp16 previous tick wavefields
     u64 *acoust_next;      // Packed 4x fp16 next tick wavefields

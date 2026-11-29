@@ -26,12 +26,14 @@ KERNEL void genesis_objects_step(WorldBuffers wb, const CreatureState *creatures
     world_step_objects(wb, creatures, ctr, pop_n, tick, seed, shift_chem);
 }
 
-// 3. Initialize Founder Population Unified CA-DNA + Starting Single-Zygote Layer Slabs
+// 3. Initialize Founder Population Unified CA-DNA + Starting Single-Zygote Layer Slabs (0 B local stack!)
 KERNEL void genesis_pop_init(GenesisDNA *dnas, CreatureState *creatures, u8 *needs_dev, TissuePool pool,
                              u32 pop_n, u32 initial_alive, u32 world_w, u32 world_h, u32 seed) {
     u32 i = cta_x() * ntid_x() + tid_x();
     if (i >= pop_n) return;
-    CreatureState cr{};
+    CreatureState &cr = creatures[i];
+    u32 *cw = reinterpret_cast<u32 *>(&cr);
+    for (u32 k = 0u; k < sizeof(CreatureState) / 4u; ++k) cw[k] = 0u;
     cr.carried_obj = INVALID_OBJ;
     cr.prev_vocal_band = 3u;
     cr.prev_vocal_age = 255u;
@@ -40,7 +42,7 @@ KERNEL void genesis_pop_init(GenesisDNA *dnas, CreatureState *creatures, u8 *nee
         u32 r = mix(seed ^ (i * 0x9e3779b9u + 1337u));
         u32 sl0 = alloc_slab(pool.layer_bitmap, pool.max_layers, i * 4u);
         if (sl0 != INVALID_SLAB) {
-            dnas[i] = make_founder_dna(r);
+            make_founder_dna_into(dnas[i], r);
             cr.layer_slabs[0] = sl0;
             cr.num_layers = 1u;
             cr.x = rand_unit(r) * float(world_w);
@@ -63,7 +65,6 @@ KERNEL void genesis_pop_init(GenesisDNA *dnas, CreatureState *creatures, u8 *nee
         cr.alive = 0u;
         needs_dev[i] = 0u;
     }
-    creatures[i] = cr;
 }
 
 // 4a. Compact Active Morphogenesis Queue (1 CTA, ~2 us! Eliminates empty-tick scans & prepares layer-parallel wire queue!)
@@ -94,8 +95,8 @@ KERNEL_LB(256, 1) void genesis_build_devlist(const CreatureState *creatures, u8 
     }
 }
 
-// 4b. Stage 1: Dynamic Work-Stealing CA-GRN Body+Tissue Growth (4 CTAs/SM, ~5.6 KiB shmem, enqueues all target layers tz!)
-KERNEL_LB(256, 4) void genesis_dev_grow(const GenesisDNA *dnas, BodyPhenotype *bodies, CreatureState *creatures,
+// 4b. Stage 1: Dynamic Work-Stealing CA-GRN Body+Tissue Growth (0 B spill, ~6.6 KiB shmem, enqueues all target layers tz!)
+KERNEL_LB(256, 3) void genesis_dev_grow(const GenesisDNA *dnas, BodyPhenotype *bodies, CreatureState *creatures,
                                         TissuePool pool, const u32 *dev_list, u32 *wire_list, u32 *dev_meta, u32 seed) {
     __attribute__((shared)) GrowSmem sm;
     __attribute__((shared)) u32 s_item;
@@ -133,8 +134,8 @@ KERNEL_LB(256, 4) void genesis_dev_grow(const GenesisDNA *dnas, BodyPhenotype *b
     }
 }
 
-// 4c. Stage 2: Layer-Parallel 3D Axon Growth Cones (1 CTA per target layer tz -> 4 CTAs/SM = 104 concurrent layers!)
-KERNEL_LB(256, 4) void genesis_dev_wire(const GenesisDNA *dnas, BodyPhenotype *bodies, const CreatureState *creatures,
+// 4c. Stage 2: Layer-Parallel 3D Axon Growth Cones (0 B spill, 3 CTAs/SM, 1 CTA per target layer tz!)
+KERNEL_LB(256, 3) void genesis_dev_wire(const GenesisDNA *dnas, BodyPhenotype *bodies, const CreatureState *creatures,
                                         TissuePool pool, const u32 *wire_list, u32 *dev_meta, u32 seed) {
     __attribute__((shared)) WireSmem sm;
     __attribute__((shared)) u32 s_item;
@@ -292,20 +293,20 @@ KERNEL_LB(256, 1) void genesis_build_worklist(const CreatureState *creatures, Ti
     }
 }
 
-// 7a. 1-Warp-Per-Sparse-Layer Blackwell Brain Engine (<=32 cells, 8 Concurrent Layers/CTA, 32 Layers/SM, Zero bar.sync!)
-KERNEL_LB(256, 4) void genesis_brain_step_warp(const GenesisDNA *dnas, const BodyPhenotype *bodies, CreatureState *creatures,
+// 7a. 1-Warp-Per-CTA Sparse-Layer Blackwell Brain Engine (<=32 cells, src<=128, 24 Layers/SM, TRUE 0 B Spill, Zero bar.sync!)
+KERNEL_LB(32, 24) void genesis_brain_step_warp(const GenesisDNA *dnas, const BodyPhenotype *bodies, CreatureState *creatures,
                                                WorldBuffers wb, TissuePool pool, SimCounters *ctr, u32 tick, AblationFlags abl) {
     brain_step_warp(dnas, bodies, creatures, wb, pool, ctr, tick, abl);
 }
 
-// 7b. 2-Warp Medium-Layer Blackwell Brain Engine (33..64 cells, 16 Concurrent Layers/SM!)
-KERNEL_LB(64, 16) void genesis_brain_step_64(const GenesisDNA *dnas, const BodyPhenotype *bodies, CreatureState *creatures,
+// 7b. 2-Warp Medium-Layer Blackwell Brain Engine (<=64 cells, src<=256, 10 Layers/SM, TRUE 0 B Spill!)
+KERNEL_LB(64, 10) void genesis_brain_step_64(const GenesisDNA *dnas, const BodyPhenotype *bodies, CreatureState *creatures,
                                              WorldBuffers wb, TissuePool pool, SimCounters *ctr, u32 tick, AblationFlags abl) {
     brain_step_block<64u>(dnas, bodies, creatures, wb, pool, ctr, tick, abl);
 }
 
-// 7c. Full 256-Thread Dense-Layer Blackwell Brain Engine (65..256 cells, 4 CTAs/SM, up to 16,384 neurons/creature!)
-KERNEL_LB(256, 4) void genesis_brain_step(const GenesisDNA *dnas, const BodyPhenotype *bodies, CreatureState *creatures,
+// 7c. Full 256-Thread Dense-Layer Blackwell Brain Engine (65..256 cells, TRUE 0 B Spill, up to 16,384 neurons/creature!)
+KERNEL_LB(256, 2) void genesis_brain_step(const GenesisDNA *dnas, const BodyPhenotype *bodies, CreatureState *creatures,
                                           WorldBuffers wb, TissuePool pool, SimCounters *ctr, u32 tick, AblationFlags abl) {
     brain_step_block<256u>(dnas, bodies, creatures, wb, pool, ctr, tick, abl);
 }
@@ -388,9 +389,13 @@ KERNEL void genesis_check_extinct(GenesisDNA *dnas, CreatureState *creatures, u8
         else if (nlive > 0u) donor = s_live_any[(r ^ idx) % nlive];
         else if (nhist > 0u) donor = s_hist[(r ^ idx) % nhist];
         if (donor != ~0u) mutate_dna_into(dnas[idx], dnas[donor], dnas[donor], r, false);
-        else dnas[idx] = make_founder_dna(r);
+        else make_founder_dna_into(dnas[idx], r);
 
-        CreatureState cr{};
+        u32 gen_n = (donor != ~0u) ? (creatures[donor].generation + 1u) : 1u;
+        u32 lin_n = (donor != ~0u) ? creatures[donor].lineage_id : (10000u + tick + idx);
+        CreatureState &cr = creatures[idx];
+        u32 *cw = reinterpret_cast<u32 *>(&cr);
+        for (u32 k = 0u; k < sizeof(CreatureState) / 4u; ++k) cw[k] = 0u;
         for (u32 l = 0; l < MAX_LAYERS_PER_CREATURE; ++l) cr.layer_slabs[l] = INVALID_SLAB;
         cr.layer_slabs[0] = sl0;
         cr.num_layers = 1u;
@@ -406,12 +411,11 @@ KERNEL void genesis_check_extinct(GenesisDNA *dnas, CreatureState *creatures, u8
         cr.prev_hp = 100.0f;
         cr.body_temp = 0.45f;
         cr.alive = 2u;
-        cr.generation = (donor != ~0u) ? (creatures[donor].generation + 1u) : 1u;
-        cr.lineage_id = (donor != ~0u) ? creatures[donor].lineage_id : (10000u + tick + idx);
-        creatures[idx] = cr;
+        cr.generation = gen_n;
+        cr.lineage_id = lin_n;
         needs_dev[idx] = 1u;
         membar_gl();
-        atomic_exch_u32(&creatures[idx].alive, 3u); // Gestate in parallel development wave!
+        atomic_exch_u32(&cr.alive, 3u); // Gestate in parallel development wave!
     }
 }
 
