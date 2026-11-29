@@ -127,7 +127,7 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
     sync_block();
     i32 tile_cx = i32((cta_x() * 16u + 8u) & MX);
     i32 tile_cy = i32((cta_y() * 16u + 8u) & MY);
-    u32 season_t = (challenge_tier >= 2u) ? (tick / 95u) : (tick / 160u);
+    u32 season_t = (challenge_tier >= 2u) ? (tick / 85u) : (tick / 160u);
     u32 hemi_here = (challenge_tier >= 2u) ? (((gx >> (SY - 1u)) ^ (gy >> (SY - 1u))) & 1u) : 0u;
     u32 bloom_phase = (season_t ^ hemi_here ^ shift_chem) & 1u;
     u32 n_reefs = (challenge_tier == 0u && wb.num_reefs == 0u) ? 0u : min_u32(wb.num_reefs ? wb.num_reefs : 16u, 128u);
@@ -260,7 +260,7 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
         bool pre_cold = (!chaot_cold && s3_next < -0.78f);
         if (chaot_heat) sun_phase = 1.34f;
         else if (chaot_cold) sun_phase = 0.02f;
-        else sun_phase = clampf(0.32f + 0.80f * s3_now + (pre_heat ? 0.14f : (pre_cold ? -0.10f : 0.0f)), 0.02f, 1.24f);
+        else sun_phase = clampf(0.28f + 0.84f * s3_now + (pre_heat ? 0.14f : (pre_cold ? -0.10f : 0.0f)), 0.02f, 1.24f);
         if ((pre_heat || pre_cold) && ((tick & 3u) == 0u) && ((gx & 7u) == 4u) && ((gy & 7u) == 4u)) {
             tri_precursor_p = pre_heat ? 1.20f : 0.95f; // Distinct Syzygy solar-crack vs Cryo-Eclipse glacial barometric precursor!
         }
@@ -346,7 +346,10 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
 
     if (!polar_winter) {
         if (in_warm_reef && reef_beacon) {
-            wb.light[idx] = clampf(wb.light[idx] + 0.90f, 0.05f, 2.0f);
+            // Pure reflected sunlight off warm shoal reefs (no artificial night glow — eyes truly go blind in pitch-black night!)
+            if (sun_phase >= 0.12f) {
+                wb.light[idx] = clampf(wb.light[idx] + 0.90f * clampf(sun_phase * 1.15f, 0.0f, 1.0f), 0.05f, 2.0f);
+            }
             wb.temp_next[idx] = clampf(wb.temp_next[idx] + 0.075f, 0.05f, 1.25f);
         }
         if (in_cool_reef && reef_beacon) {
@@ -359,9 +362,9 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
     }
 
     // Oligotrophic Open Ocean + Nomadic Reef Oases + Cryo-Drought Famine Cycles:
-    // - Passive coastal shelves stay truly oligotrophic (0.0115 in C2) so blind/deaf chem grazers CANNOT saturate pop slots!
-    // - Fast-shifting nomadic alternating Warm/Cool reef oases stay lush (pp_reef >= 0.58x) -> rewards long-range sight, sonar & learning!
-    // - Polar winter / Cryo-Eclipse drops shelf plankton to 0.26x -> rewards prey hunting, tools, caches & shelters!
+    // - Passive coastal shelves stay truly oligotrophic (0.0105 in C2) so blind/deaf chem grazers CANNOT saturate pop slots!
+    // - Fast-shifting nomadic alternating Warm/Cool reef oases stay lush (pp_reef >= 0.60x) -> rewards long-range sight, sonar & learning!
+    // - Polar winter / Cryo-Eclipse drops shelf plankton to 0.30x -> rewards prey hunting, tools, caches & shelters!
     float pp_s = s_pp_scale;
     float pp_reef = (pp_s < 0.60f) ? 0.60f : pp_s;
     float win_shelf = polar_winter ? 0.30f : 1.0f;
@@ -369,8 +372,9 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
     bool is_shelf = (!in_decoy && !abyss_tile && w > 0.25f && ter > 1.18f && ter < 2.12f);
     if (in_reef && ca < 1.35f) ca += 0.095f * pp_reef * win_reef;
     else if (is_shelf && ca < 0.72f) ca += 0.0125f * pp_s * win_shelf;
-    float reef_pk = (reef_ripe ? 0.53f : 0.23f) * win_reef * pp_reef;
-    float shelf_base = (challenge_tier >= 2u) ? 0.0138f : 0.0205f;
+    float reef_base = (challenge_tier >= 2u) ? (reef_ripe ? 0.56f : 0.24f) : (reef_ripe ? 0.53f : 0.23f);
+    float reef_pk = reef_base * win_reef * pp_reef;
+    float shelf_base = (challenge_tier >= 2u) ? 0.0105f : 0.0205f;
     float shelf_pk = is_shelf ? (shelf_base * win_shelf * pp_s) : 0.0f;
     float photo_k = (in_reef ? reef_pk : shelf_pk) * (polar_winter ? 0.55f : light_val) * clampf(w, 0.0f, 1.5f);
     float d_ab = photo_k * ca * (1.0f - clampf(cb, 0.0f, 1.0f));
@@ -387,7 +391,7 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
     cc += d_abc;
 
     // Corrosive mimic reef: blind/frozen foraging into the wrong seasonal/hemispheric reef causes severe toxic burn!
-    if (in_decoy && (reef_ripe || reef_beacon)) cd += (reef_ripe ? 0.340f : 0.145f);
+    if (in_decoy && (reef_ripe || reef_beacon)) cd += (reef_ripe ? 0.420f : 0.175f);
     if (bloom_phase == 0u && mat == MAT_VENT) cd += 0.024f;
 
     // 5. Multi-Cell Barometric Acoustic-Precursor Storms (CTA-culled s_storm[0..s_n_tile_storms-1]!)
@@ -892,11 +896,11 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
 
     if (ob.carrier_id == INVALID_OBJ) {
         wb.tile_obj_id[idx] = oid + 1u;
-        // Real Physical Object Echolocation: high-freq v1 sonar chirps reflect crisply off solid objects & nocturnal prey!
-        // Diurnal laminar prey gliders absorb daytime sonar (strictly visual-only by day, active-sonar by night!)
+        // Real Physical Object Echolocation: high-freq v1 sonar chirps reflect crisply off solid objects & nocturnal wildlife!
+        // Translucent sunlit pelagic prey & daytime reef sharks have water-matched acoustic impedance (visual-only by day, sonar by night!)
         float v1_hit = fabsf_dev(ld_nc_f32(wb.acoust_v1 + idx));
-        bool stealth_day_prey = (ob.kind == OBJ_PREY && wb.light[idx] >= 0.22f);
-        if (v1_hit > 0.03f && !stealth_day_prey) {
+        bool stealth_day_soft = ((ob.kind == OBJ_PREY || ob.kind == OBJ_APEX) && wb.light[idx] >= 0.22f);
+        if (v1_hit > 0.03f && !stealth_day_soft) {
             atomic_add_f32(&wb.acoust_p[idx], 1.80f * v1_hit);
             if (ctr) atomic_add_u32(&ctr->total_echo_hits, 1u);
         }

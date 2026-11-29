@@ -7,7 +7,7 @@
 
 Every organism begins as ONE undifferentiated stem cell carrying a compact, expandable cellular-automata genome (`GenesisDNA`). Through uniform local morphogen diffusion, asymmetric mitosis, cell differentiation, and 3D crawling axon growth cones, each embryo grows its own body, sensory organs (`EYE`, `EAR`, `CHEM`), effectors (`MUSCLE`, `GRASP`, `GLAND`), and 1–64 layered spiking neural tissue — then lives, hunts, avoids predators, builds polymer shelters, crafts tools, learns online through evolvable local synaptic plasticity LUTs, emits physical acoustic waves, and reproduces under open-ended natural selection.
 
-![Axion Genesis v63 — 250k-Tick / 1,173-Generation Pure-Emergence World, Seed-to-Creature Growth & 10-Layer 3D Spiking Brain](journal/runs/00000006-genesis/infographic.webp)
+![Axion Genesis v64 — 250k-Tick / Zero-Rescue Pure-Emergence World, Seed-to-Creature Growth & 9-Layer 217-Neuron 3D Spiking Brain](journal/runs/00000007-genesis/infographic.webp)
 
 ---
 
@@ -25,45 +25,41 @@ Every organism begins as ONE undifferentiated stem cell carrying a compact, expa
 
 ---
 
-## Latest Official Published Milestone — **Axion Genesis v63 (Blackwell 13× GPU Turbo, Opposing Hemispheric Seasons & 250,000-Tick / 1,173-Generation Pure-Emergence Civilization)** (`examples/genesis-v63.gen`)
+## Latest Official Published Milestone — **Axion Genesis v64 (Volume-Transmission Internal Neuromodulation, Coherent Vocal Cavity Zones, Chromatic-Toxin Optics & 250,000-Tick / Zero-Rescue Pure-Emergence Civilization)** (`examples/genesis-v64.gen`)
 
-Evolved strictly from our **minimal blank-slate 2–3 layer seed** across **250,000 uninterrupted continuous ticks** (`30,000` E1 Challenge 1 in `41.5s` + `220,000` E2 Challenge 2 Trisolaran opposing-hemisphere crucible in `8.5 min` — **`1,115,152` natural births (`986,669` E2) and EXACTLY ZERO extinction-guard rescues across all 220,000 E2 ticks!**) on a scale-invariant **`1024×1024` (`1,048,576`-tile, `1,024`-organism, `16,384`-object, `128`-reef, `56`-vent)** world:
+Evolved strictly from our **minimal blank-slate 2–3 layer seed** across **250,000 uninterrupted continuous Challenge-2 ticks** (`30,000` primordial Challenge-2 seed + `220,000` deep-time Challenge-2 crucible in `9.5 min` at `386.1 ticks/s` — **`966,812` natural births (`859,013` E2) and EXACTLY ZERO extinction-guard rescues from tick 0 through Gen 974!**) on a scale-invariant **`1024×1024` (`1,048,576`-tile, `1,024`-organism, `16,384`-object, `128`-reef, `56`-vent)** world:
 
-- **Major Blackwell SM 12.0 GPU Turbo (`7.6×–13.3×` Speedup, `0 B` Spill Across ALL 12 CUDA Kernels) & Pure-Physics Ecology (`AGENTS.md` 100% Compliant):**
-  - **Concurrent 3-Stream 3-Tier Brain Engine (`<= 64` regs = 4 CTAs/SM, `0 B` spill):** Exact per-layer tier packing (`1-warp <=32`, `2-warp <=64`, `dense <=256`) routes ~90–96% of layers into the zero-`bar.sync` 1-warp engine (`brain_step_warp`), launching `dense → b64 → warp` concurrently on 3 non-blocking CUDA streams with heavy-first LPT work-stealing, 32-cell warp-tiled coalesced `v4.u32` synaptic slabs, `q3 == 0` sentinel-load elimination, fused external STP + immediate hot-tag (`|elig| > 6`) expression with 4-tick cold-tail consolidation, and zero integer `div/rem` or `.local` PTX ops.
-  - **Layer-Parallel Split Morphogenesis (`dev_grow` → `dev_wire` → `dev_finish`, `64` regs, `0 B` spill):** Splits 3D axon growth-cone wiring to 1 CTA per `(creature, target_layer)` across all 26 Blackwell SMs with kernel-scoped shared memory (`5.1–23.7 KiB`), cutting evolved `1024`-organism morphogenesis **`8.5×`** (`~180 ms → 21.2 ms`) and in-loop `dev_us` by `3.3×–4.0×`; CTA bounding-box culling accelerates `512×512` `world_physics` to **`74.3 µs` (`3,528 Mcells/s`)**.
-  - **Opposing Hemispheric Seasons & Selective Bioacoustics (Pure World Physics):** Hemispheric seasonal polarity (`hemi = ((x >> (SY-1)) ^ (y >> (SY-1))) & 1`) flips every `95` ticks in Challenge 2 (`95 < 100t` maturity, forcing true within-lifetime adaptation over fixed weights!), paired with silent sunlit pelagic prey (`96 ATP` day), silent laminar daytime ambush sharks, `1.35×` cooperative armed megapod leverage, and selective bioacoustics (`0.048 ATP`, `5t` refractory, `0.75×` predator eavesdropping).
+- **Pure-Physics & Uniform Cellular Building-Block Upgrades (`AGENTS.md` 100% Compliant, `0 B` Spill Across ALL 12 SM 12.0 Kernels):**
+  - **Volume-Transmission Clearance on Anonymous `chem_sig[0..3]` (`src/genesis_brain.cuh`):** Slowed exponential clearance (`0.65 → 0.86`, `~4.6`-tick half-life / `~14`-tick behavioral integration window) on the 4 anonymous diffusible channels secreted strictly by evolved `TK_NEU_MOD` cells — unlocking a **`29×` spontaneous expansion of `TK_NEU_MOD` secretory neurons (`1.2 → 34.63`/organism)**, a **`2.5×` leap in lifetime synaptic learning dependence (`Frozen -17.9%` energy!)**, and clean causal **`No-Internal-Sig` (`-0.7%` E, `-37.3%` weight edits)** at full `1024×1024`.
+  - **Coherent Anatomical Vocal Cavity Zones (`src/genesis_brain.cuh`):** Replaced the 1-cell `(ux + uy) % 3` gland checkerboard with contiguous anterior/mid/posterior acoustic cavity zones (`v0 / v2 / v1`, pure physical geometry with zero vocal semantics), driving **`2.6×` higher `1024×1024` vocal MI (`0.0018` bits; `0.0304` bits in the held-out 600t agency probe — `43×` v63!)** and up to **`0.0566` bits (`81×` v63!)** in `512×512` A/B trials.
+  - **Chromatic-Toxin Optics, Acoustic-Stealth Daylight Wildlife & Reflected-Sunlight Reefs (`src/genesis_world.cuh`, `src/genesis_brain.cuh`):** Added optical `chem_d` toxin reflection (`ch 2`) + overlapping predator/prey optical channels (`ch 1/3`), water-matched acoustic impedance for sunlit daytime `OBJ_PREY` (`115 ATP` day vs `72 ATP` night) and `OBJ_APEX`, real reflected-sunlight warm reefs (zero artificial midnight glow), tightened `85`-tick opposing hemispheric seasonal flips (`< 100t` maturity), and lean `0.0105` passive shelves with `0.420` corrosive mimic decoy reefs.
 - **Native Blackwell SM 12.0 Hardware Roofline (`0 B` Local Spill Verified Across ALL 12 GPU Kernels):**
-  - `snn_inference`: **210.53 GSynOps/s** (`13.158 Gneuron-ticks/s`, `60 regs`, `0 B` spill, `4 B/synapse`)
-  - `snn_plastic`: **152.72 GSynOps/s** (`64 regs`, `0 B` spill — all-time record!)
-  - `world_physics`: **`24.50 µs` (`2,675 Mcells/s`) @ `256×256`**, **`74.31 µs` (`3,528 Mcells/s`) @ `512×512`**, **`574.65 µs` (`1,825 Mcells/s`) @ `1024×1024`** (`64 regs`, `0 B` spill)
-  - `ca_morphogenesis` (`1,024` creatures): **`8.63 µs/org` (`8.84 ms`) fresh**, **`20.73 µs/org` (`21.23 ms`) evolved `v62` (`8.5×` speedup!)** (`64 regs`, `0 B` spill)
-  - `coupled_alife` (Full Coupled Physics + Spiking Brains + Live Plasticity + Ecology):
-    - Default `256×256` (`1,024` minds): **`3,022.1 ticks/s` (`3.095 Mcreature-ticks/s`, `3.69×` v62!)**; `tests/genesis.py`: **`6,135.3 ticks/s` (`3.08×` v62!)**
-    - Real evolved `v62` colonies: **`2,179.9 ticks/s` @ `256×256` (`9.30×`!)**, **`1,242.2 ticks/s` @ `512×512` (`13.29×`!)**, **`525.4 ticks/s` @ `1024×1024` (`7.57×`!)**
-    - Real deep 10-layer `v63` colonies (`7,754` active layers @ 1024!): **`1,042.1 ticks/s` @ `512×512` (`4,059` layers)**, **`510.8 ticks/s` @ `1024×1024` (`7,754` layers = `134 ns/layer`!)**, and **`430.8 ticks/s` sustained over 220,000 ticks with live NVENC AV1 video recording!**
-- **All-Time Deep-Time Pure-Emergence Records (`Gen 1 → Gen 1,173`, `1,115,152` Total Births, `ZERO` E2 Rescues):**
-  - **10-Layer Cortical Depth, Record 62-Rule Genomes & 100% Bilateral Symmetry (`alive = 1,018/1,024`, `194` species, `344` lineages):** Mean brain depth more than doubled to **`9.66` cortical layers (`max 15` peaked / `13` final)** with **`mean_rules = 56.8` (`max 62 / 64` — shattered v62's 43.5/51 record!)**, **`mean_fanin = 152.3` (`max 192`)**, **`100%` population bilateral symmetry**, all 7 organs & all 4 cortical cell classes co-evolved (`ear = 6.51`, `muscle = 8.14`, `grasp = 3.15`, `gland = 2.92`, `struct = 4.23`, `eye = 0.05`, `chem = 0.04`; **`67.9` avg neurons = `37.0 PYR / 10.5 PV / 19.1 SST / 1.2 MOD` — textbook `55% E / 45% I` cortical balance!**), and a **`100%` bilateral `10`-layer, `57`-rule, `86`-neuron, `7,569`-synapse champion (`Gen 1,166`, `4,452` basal + `3,117` apical, `5,683` WM syn, `91,060` lifetime weight edits)**!
-  - **Shattered Every Material Culture, Hunting, Cooperation & Bioacoustic Record (`220,000`-tick E2 Crucible):** **`112,520` live fleeing prey hunted (`125,178` total — `7.7×` v62!)**, **`1,627` hard megapods cracked (`511` tool-cracked `3.5×`, `321` cooperative!)**, **`3,491` apex predators slain (`3,812` total — `3.5×` v62!)**, **`68,959` stones quarried**, **`43,023` tempered tools**, **`38,471` bound composite spears (`3.8×`)**, **`20,486` mechanical snare traps (`3.8×`)**, **`18,665` etched tribal beacons (`3.5×`)**, **`1,925` nocturnal shelters**, **`2,187,488` polymer walls built**, **`489` cached feasts**, **`83` thermal kiln smelts (`3.1×`)**, **`20,187` kin energy shares (`10.8×` v62!)**, **`109.61 MILLION` echolocation hits**, **`20.07M` vocals (`4.97M` acoustic listener turns `12.1×`, `7.05M` vocal replies, `1.11M` vocal mimics `4.4×`)**, **`20.72 BILLION` spikes**, and **`71.23 BILLION` live local plasticity weight edits**!
-- **Honest `1024×1024` Held-Out Physical Ablations (`1,200` ticks, Challenge 2 — Record `-99.6%` Deaf Collapse & First Clean `-7.1%` Frozen Energy Drop at 1024!):**
-  - **`Intact` (`449,206.3 ATP`, `alive = 1,018`, `5,406` births, `1,473` prey, `509` built)** vs:
-    - **`Deaf` (Ears OFF):** **`1,729.5 ATP (-99.6% ENERGY COLLAPSE!)`**, **`alive 1,018 → 3 (-99.7%)`**, **`births -99.3%`**, **`prey 1,473 → 8 (-99.5%)`**, **`built -100%`** — all-time `1024×1024` sensory ablation record!
-    - **`Zero-Delay` (3D Axon Delays Flat):** **`399,777.0 ATP (-11.0%)`**, **`prey -16.2%` (`1,235`)**, **`bites -54.4%`**!
-    - **`Frozen` (Plasticity LUTs OFF):** **`417,206.1 ATP (-7.1% ENERGY DROP!)`**, **`prey -4.3%`**, **`built -20.6%`**, `0` edits!
-    - **`No-Apical` (Apical Dendrites OFF):** **`437,808.5 ATP (-2.5%)`**, **`built -44.6%`**, **`dug -32.3%`**!
-    - **`Blind` (Eyes OFF):** `455,288.4 ATP (+1.4%` — nocturnal sonar lineage has `eye=0.05` vs `ear=6.51`, yet vision still causally drove **`-54.2%` built** and **`-41.9%` dug**!).
-    - **`No-Internal-Sig` (`chem_sig[0..3]` OFF):** `458,254.3 ATP (+2.0%` E, `-3.6%` births, **`-28.2%` plasticity edits**: `246.96M → 177.32M`).
-    - **`Drift` (Unselected Genetic Drift):** **`964.5 ATP (-99.8% COLLAPSE!)`**, `alive 1,018 → 14`, `1.52` layers vs `9.48` layers!
-- **All-Time Cognitive Probe Breakthroughs (`./axion genesis probe --load examples/genesis-v63.gen`):**
-  - `reversal_learning`: **`+17.3%` STDP live-plasticity gain (`187,032.6` Intact vs `159,393.3` Frozen — `24.7×` v62!)** + **`+0.7%` apical BAC gain**!
-  - `working_memory` (`60t` pitch darkness): **`698.1×` sustained dark working-memory persistence** (`0.0 → 171.4 → 698.1 spk/t` across **`9.87` layers** — **`39×` v62!**) + `+1.22` tiles East dark drift!
-  - `episodic_delayed_recall` (`24t` dark delay): **`3.75×` cue SNR (`2.1×` v62!)**; `laminar_snr`: spontaneous 4-layer cortical hierarchy (**`L1 2.14× → L2 2.86× → L3 1.99× → L4 1.45×`**)!
-  - `grounded_3concept_naming`: **`0.128 → 0.161` (`+26%`)**; `compositional_2syl_syntax`: **`0.062 → 0.095` (`+53%`, `syl1 0.418 / syl2 0.433`)**; `compositional_generalization`: **`voc_hit 0.359 → 0.397`, `joint_hit 0.031 → 0.063` (`2×`)**; `episodic_distractor_reasoning`: **`0.422 → 0.460` (`epA 0.52 / epB 0.40`)**; `relational_transitive_inference`: **`pre_trans 0.508 / post_trans 0.414` (`ca 0.44`)**; `cultural_peer_teaching`: **`8×` student separation (`0.001 → 0.008`, `8,208` replies)**; `td_multistep_planning`: `td_sep = 0.017` vs `0.000` unmodulated!
+  - `snn_inference`: **210.60 GSynOps/s** (`13.162 Gneuron-ticks/s`, `60 regs`, `0 B` spill, `4 B/synapse`)
+  - `snn_plastic`: **152.18 GSynOps/s** (`64 regs`, `0 B` spill)
+  - `world_physics`: **`24.55 µs` (`2,669 Mcells/s`) @ `256×256`**, **`75.41 µs` (`3,476 Mcells/s`) @ `512×512`**, **`574.75 µs` (`1,824 Mcells/s`) @ `1024×1024`** (`64 regs`, `0 B` spill)
+  - `coupled_alife`: **`2,989.2 ticks/s`** default `256×256` (`5,916.3 ticks/s` in `tests/genesis.py`), **`732.5 ticks/s`** on `114`-neuron evolved `v64` @ `512×512` (`3,049` active layers), **`380.5 ticks/s`** on `114`-neuron evolved `v64` @ `1024×1024` (`5,833` active layers), and **`386.1 ticks/s` sustained over 220,000 ticks with live NVENC AV1 video recording!**
+- **All-Time Pure-Emergence Brain, Plasticity & Material-Culture Records (`Gen 1 → Gen 974`, `966,812` Total Births, `ZERO` Rescues From Tick 0):**
+  - **114-Neuron Cortices, Record 72-Rule Genomes & 29× Internal Neuromodulatory Cortex (`alive = 1,019/1,024`, `232` species, `337` lineages):** Mean active brain size jumped **`+68%`** over `v63` to **`114.0` neurons** (`43.1 PYR / 1.1 PV / 35.2 SST / 34.6 MOD`, `7.02` avg / `11` max layers, `mean_rules = 61.8` / **`max 72 / 96` all-time record!**, `143.5` avg / `192` max fan-in, **`98%` population bilateral symmetry**), crowned by a **`100%` bilateral `9`-layer, `56`-rule, `217`-neuron, `9,486`-synapse (`4,563` exc / `4,923` inh, `6,745` WM, `5,194` apical) champion (`248` cells, `129,045` lifetime weight edits)**!
+  - **Shattered Every Toolmaking, Shelter, Granary, Kiln & Predation Record (`220,000`-tick E2 Crucible):** **`128,872` live fleeing prey hunted (`142,275` total)**, **`7,264` hard megapods cracked (`4.5×` v63!: `2,860` tool-cracked `5.6×`, `753` cooperative `2.3×`)**, **`5,965` apex predators slain (`1.7×` v63!)**, **`12,422` polymer shelters (`6.5×` v63!)**, **`7,736` cached feasts & `1,236` insulated granary caches (`15.8×` v63!)**, **`157` thermal kiln smelts (`1.9×`)**, **`78,374` stones quarried**, **`45,938` tempered tools**, **`37,094` composite spears**, **`34,581` mechanical snare traps (`1.7×`)**, **`12,831` etched beacons**, **`3,488,588` polymer walls built**, **`8.88M` echo hits**, **`7.99M` vocals (`1.01M` replies, `506,943` mimics, `vocal_mi_bits = 0.0018` `2.6×` v63)**, **`19.78B` spikes**, and **`60.34 BILLION` live local plasticity weight edits**!
+- **Honest `1024×1024` Held-Out Physical Ablations (`1,200` ticks, Challenge 2 — Record `-17.9%` Frozen Learning & Clean `-0.7%` / `-37.3%` Edits `No-Internal-Sig`!):**
+  - **`Intact` (`355,726.3 ATP`, `alive = 1,021`, `4,853` births, `829` prey, `10,348` built, `988` bites, `371.93M` edits)** vs:
+    - **`Deaf` (Ears OFF):** **`16,316.6 ATP (-95.4% ENERGY COLLAPSE!)`**, **`alive 1,021 → 169 (-83.4%)`**, **`prey 829 → 25 (-97.0%)`**, **`built -99.0%`**!
+    - **`Frozen` (Plasticity LUTs OFF):** **`291,912.9 ATP (-17.9% ENERGY DROP — 2.5× v63!)`**, **`prey -55.4%` (`370`)**, **`built -57.6%` (`4,388`)**, **`bites -57.6%` (`419`)**, `0` edits!
+    - **`Zero-Delay` (3D Axon Delays Flat):** **`302,460.3 ATP (-15.0%)`**, **`prey -46.2%` (`446`)**, **`pods -83.3%`**, **`bites -50.9%` (`485`)**, **`built -44.7%`**!
+    - **`No-Internal-Sig` (`chem_sig[0..3]` OFF):** **`353,301.0 ATP (-0.7% E)`**, **`prey -4.9%`**, **`bites -17.2%`**, **`built -7.3%`**, **`edits -37.3%` (`371.93M → 233.03M`)**!
+    - **`No-Apical` (Apical Dendrites OFF):** `363,699.8 ATP (+2.2% E)`, while causally dropping **`bites -13.8%`**, **`built -8.5%`**, **`edits -10.6%`**, **`rewires -9.2%`**!
+    - **`Blind` (Eyes OFF):** `358,742.3 ATP (+0.8% E` — acoustic-dominant lineage has `eye=0.03` vs `ear=5.68`), while causally dropping **`prey -4.8%`** and **`bites -13.5%`** (and `512×512` multimodal A/B seeds hit **ALL `7/7` ablations negative** with `Blind -4.5%` to `-9.3%`, `Deaf -5.5%` to `-99.1%`, `MI` up to **`0.0566` bits**!).
+    - **`Drift` (Unselected Genetic Drift):** **`0.0 ATP (-100.0% TOTAL COLLAPSE!)`**, `alive 1,021 → 4`, `1.27` layers vs `7.14` layers!
+- **Cognitive Probe Highlights (`./axion genesis probe --load examples/genesis-v64.gen`):**
+  - `reversal_learning`: **`+15.7%` STDP live-plasticity gain (`140,225.8` Intact vs `121,181.9` Frozen)**!
+  - `working_memory` (`60t` pitch darkness): **`1,316.0×` sustained dark working-memory persistence (`1.9×` v63!)** (`0.0 → 566.2 → 1,316.0 spk/t`, **`+4.09` tiles East dark drift**)!
+  - `agency_language` (`600t` held-out): **`vocal_mi_bits = 0.0304` bits (`43×` v63!)**, `2,804` calls, `2,248` replies, `1,249` mimics, `115` prey, `11` pods, `65` tempered, `25` shelters, `7` apex kills!
+  - `laminar_snr`: spontaneous **5-layer** cortical hierarchy (`L1 1.65× → L2 1.51×` cue; **`L1 1.30× → L3 1.13× → L4 1.55× → L5 1.17×` deep dark persistence**!), `episodic_delayed_recall` `1.43×` dark / `1.49×` cue SNR, `predictive_mmn` `+2.5%` oddball / `+5.5%` omission, `compositional_generalization` `joint_hit 0.016 → 0.062` (`3.9×`), `episodic_distractor_reasoning` `0.039 → 0.070` (`+79%`), `relational_transitive_inference` `0.148 → 0.159` (`ac 0.32`).
 
 ### Published Visual Infographic & Evolution Video
 
-- [Consolidated Run Infographic (`journal/runs/00000006-genesis/infographic.webp`)](journal/runs/00000006-genesis/infographic.webp) — single self-explanatory sheet with living `1024×1024` world, seed-to-creature growth, 10-layer 3D brain render, and honest feature-off ablations
-- [Hardware-Encoded NVENC AV1 Evolution Video (`journal/genesis-v63.mp4`)](journal/genesis-v63.mp4) (`40.19s`, `1280×768`, `av1` `yuv420p`)
+- [Consolidated Run Infographic (`journal/runs/00000007-genesis/infographic.webp`)](journal/runs/00000007-genesis/infographic.webp) — single self-explanatory sheet with living `1024×1024` world, seed-to-creature growth, 9-layer 217-neuron 3D brain render, and honest feature-off ablations
+- [Hardware-Encoded NVENC AV1 Evolution Video (`journal/genesis-v64.mp4`)](journal/genesis-v64.mp4) (`40.19s`, `1280×768`, `av1` `yuv420p`)
 - [First-Principles Engineering Constitution (`AGENTS.md`)](AGENTS.md)
 - [Detailed Architecture, Biophysics & Pure-Emergence Roadmap (`docs/genesis.md`)](docs/genesis.md)
 
@@ -86,13 +82,13 @@ python3 tools/genesis_ab.py --load fresh --seeds 901,902 --ticks 8000 --challeng
 # Run 12-kernel Blackwell SM 12.0 hardware roofline benchmark
 ./axion genesis bench --pop 1024 --substeps 256 --repeats 7
 
-# Audit the evolved pure-emergence v63 colony (Gen 1,173)
-./axion genesis probe --load examples/genesis-v63.gen
-./axion genesis inspect --load examples/genesis-v63.gen
+# Audit the evolved pure-emergence v64 colony (Gen 974, zero rescues)
+./axion genesis probe --load examples/genesis-v64.gen
+./axion genesis inspect --load examples/genesis-v64.gen
 
-# Evolve a fresh 1024x1024 1,000+-generation pure-emergence population from 1 minimal seed cell
-./axion genesis evolve --pop 1024 --world 1024 --ticks 30000 --seed 6303 --challenge 1 --save e1.gen
-./axion genesis evolve --pop 1024 --world 1024 --max-areas 32768 --max-syn-slabs 196608 --ticks 220000 --seed 6304 --challenge 2 --load e1.gen --controls --save evolved.gen
+# Evolve a fresh 1024x1024 ~1,000-generation pure-emergence population from 1 minimal seed cell
+./axion genesis evolve --pop 1024 --world 1024 --max-areas 32768 --max-syn-slabs 262144 --ticks 30000 --seed 6411 --challenge 2 --save e1.gen
+./axion genesis evolve --pop 1024 --world 1024 --max-areas 32768 --max-syn-slabs 262144 --ticks 220000 --seed 6430 --challenge 2 --load e1.gen --controls --save evolved.gen
 ```
 
 ---
@@ -104,5 +100,5 @@ python3 tools/genesis_ab.py --load fresh --seeds 901,902 --ticks 8000 --challeng
 - `src/main.cpp`, `src/journal.cpp`, `src/cuda_driver.hpp`, `src/life_runtime.hpp`, `tools/assemble.cpp` — Minimal CLI, zero-dependency CUDA driver loader, native cubin assembler, and embedded journal launcher.
 - `tools/genesis_journal.py`, `tools/journal.py`, `tools/genesis_ab.py` — Unified `2400×1480` plain-English visual infographic renderer (`runs/<run>/infographic.webp`), `JOURNAL.md` publisher, and fast `512×512` multi-seed A/B harness.
 - `tests/genesis.py` — Automated GPU verification, `0 B` spill checks, single-infographic assertions, and regression tests.
-- `examples/genesis-v63.gen` (plus `v58`–`v62`) — Official pure-emergence checkpoints (`AXGEN016`, tracked via Git LFS).
+- `examples/genesis-v64.gen` (plus `v58`–`v63`) — Official pure-emergence checkpoints (`AXGEN016`, tracked via Git LFS).
 - `docs/genesis.md` — Detailed technical architecture, biophysics, world laws, and future environmental research roadmap.

@@ -302,17 +302,20 @@ AX_FN i32 eval_sensor_current(const GenesisDNA &dna, const BodyPhenotype &bp, co
                     cv = vl * (0.20f + ld_nc_f32(wb.chem_c + wi) * 1.5f + ld_nc_f32(wb.chem_b + wi) * 0.6f + obj_r);
                 } else if (ch == 1u) {
                     float tw = ld_nc_f32(wb.temp + wi);
-                    float wh = (has_obj && okind == OBJ_PREY && (wb.objects[oid - 1u].flags & 8u) == 0u) ? 2.6f : 0.0f;
-                    cv = clampf(vl * (clampf(tw - 0.42f, 0.0f, 1.0f) * 2.4f + (wb.material[wi] == MAT_VENT ? 1.1f : 0.0f) + wh), 0.0f, 3.0f);
+                    float wh = (has_obj && okind == OBJ_PREY && (wb.objects[oid - 1u].flags & 8u) == 0u) ? 2.8f : 0.0f;
+                    float apx = (has_obj && okind == OBJ_APEX) ? 2.0f : 0.0f;
+                    cv = clampf(vl * (clampf(tw - 0.42f, 0.0f, 1.0f) * 2.4f + (wb.material[wi] == MAT_VENT ? 1.1f : 0.0f) + wh + apx), 0.0f, 3.0f);
                 } else if (ch == 2u) {
                     float chue = (has_obj && ((okind == OBJ_PREY && (wb.objects[oid - 1u].flags & 8u) != 0u) ||
-                                              okind == OBJ_STONE || okind == OBJ_SHARD || okind == OBJ_COMPOSITE)) ? 2.6f : 0.0f;
-                    cv = clampf(vl * (ld_nc_f32(wb.chem_a + wi) * 1.5f + (wb.material[wi] == MAT_ORE ? 0.9f : 0.0f) + chue), 0.0f, 3.0f);
+                                              okind == OBJ_STONE || okind == OBJ_SHARD || okind == OBJ_COMPOSITE)) ? 2.8f : 0.0f;
+                    float tox_v = ld_nc_f32(wb.chem_d + wi) * 2.4f;
+                    cv = clampf(vl * (ld_nc_f32(wb.chem_a + wi) * 1.5f + (wb.material[wi] == MAT_ORE ? 0.9f : 0.0f) + chue + tox_v), 0.0f, 3.0f);
                 } else {
-                    float apex_r = (has_obj && okind == OBJ_APEX) ? 3.2f : 0.0f;
+                    float apex_r = (has_obj && okind == OBJ_APEX) ? 3.4f : 0.0f;
+                    float prey_r = (has_obj && okind == OBJ_PREY) ? 1.8f : 0.0f;
                     float wall_r = (ld_nc_f32(wb.terrain + wi) > 3.5f || wb.material[wi] == MAT_POLYMER) ? 1.2f : 0.0f;
                     u32 occ_c = wb.cell_occ[wi] + wb.cell_occ[wL] + wb.cell_occ[wR];
-                    cv = clampf(vl * (float(occ_c) + apex_r + wall_r), 0.0f, 3.0f);
+                    cv = clampf(vl * (float(occ_c) + apex_r + prey_r + wall_r), 0.0f, 3.0f);
                 }
                 v += cv * wt;
             }
@@ -1021,7 +1024,8 @@ AX_FN void brain_step_warp(const GenesisDNA *dnas, const BodyPhenotype *bodies, 
             u32 n_spk = popc_u32(ring & 0x0fu);
             float m_act = float(n_spk) * 0.25f;
             if (tk == TK_GLAND) {
-                u32 band = (ux + uy) % 3u;
+                // Coherent anatomical vocal cavity zones along the A-P axis (anterior=v0, mid=v2, posterior=v1)
+                u32 band = (uy < 7u) ? 0u : ((uy > 9u) ? 1u : 2u);
                 atomic_add_gen_u32(&s_eff[wid][10u + band], 1u);
                 if (m_act > 0.0f) {
                     u32 v_amp = u32(m_act * 100.0f);
@@ -1809,7 +1813,8 @@ AX_FN void brain_step_block(const GenesisDNA *dnas, const BodyPhenotype *bodies,
             u32 n_spk = popc_u32(ring & 0x0fu);
             float m_act = float(n_spk) * 0.25f;
             if (tk == TK_GLAND) {
-                u32 band = (ux + uy) % 3u;
+                // Coherent anatomical vocal cavity zones along the A-P axis (anterior=v0, mid=v2, posterior=v1)
+                u32 band = (uy < 7u) ? 0u : ((uy > 9u) ? 1u : 2u);
                 atomic_add_gen_u32(reinterpret_cast<u32 *>(&s_eff[10u + band]), 1u);
                 if (m_act > 0.0f) {
                     u32 v_amp = u32(m_act * 100.0f);
@@ -2148,15 +2153,15 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                     u32 want_n = u32(OBJ_NONE) | (u32(INVALID_OBJ) << 16);
                     if (can_catch && atomic_cas_u32(reinterpret_cast<u32 *>(&ob.kind), expect, want_n) == expect) {
                         // Hemispheric seasonal edible vs lethal neurotoxic daytime prey morphs (same hemisphere phase as reefs!)
-                        // Sunlit pelagic prey carry richer solar-chain calories (96 ATP) vs nocturnal deep-water prey (64 ATP)!
-                        u32 p_season = (abl.challenge_tier >= 2u) ? (tick / 95u) : (tick / 160u);
+                        // Sunlit pelagic prey carry rich solar-chain calories (115 ATP) vs nocturnal deep-water prey (72 ATP)!
+                        u32 p_season = (abl.challenge_tier >= 2u) ? (tick / 85u) : (tick / 160u);
                         u32 p_hemi = (abl.challenge_tier >= 2u) ? (((u32(ix) >> (SY - 1u)) ^ (u32(iy) >> (SY - 1u))) & 1u) : 0u;
                         u32 bloom_phase = (p_season ^ p_hemi ^ abl.shift_chemistry) & 1u;
                         bool prey_is_warm = ((ob.flags & 8u) == 0u);
                         bool dark_hunt = (wb.light[idx] < 0.14f);
                         bool prey_edible = (abl.challenge_tier == 0u) || dark_hunt || (prey_is_warm == (bloom_phase == 0u));
                         if (prey_edible) {
-                            float raw_e = dark_hunt ? 64.0f : ((wb.light[idx] >= 0.24f) ? 96.0f : ob.energy);
+                            float raw_e = dark_hunt ? 72.0f : ((wb.light[idx] >= 0.24f) ? 115.0f : ob.energy);
                             float gain = raw_e * digest_mul;
                             cr.atp += gain; cr.energy_gained += gain;
                             ++cr.food_events;
@@ -2552,7 +2557,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
     cr.prev_hp = cr.hp;
     #pragma unroll
     for (u32 c = 0; c < 4u; ++c) {
-        cr.chem_sig[c] = abl.silence_neuromod ? 0.0f : clampf(cr.chem_sig[c] * 0.65f, -1.0f, 1.0f);
+        cr.chem_sig[c] = abl.silence_neuromod ? 0.0f : clampf(cr.chem_sig[c] * 0.86f, -1.0f, 1.0f);
     }
 
     ++cr.age;
