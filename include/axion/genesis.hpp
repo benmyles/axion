@@ -330,15 +330,15 @@ struct AblationFlags {
 };
 
 // ---------------------------------------------------------------------------
-// 256x256 World Device Buffer Views (SoA for Coalesced Blackwell L2/GDDR7)
+// Runtime-Scalable World Device Buffer Views (Packed fp16 Acoustics/Flow/Light
+// + Exact fp32 Closed-Mass Chemistry & Hydrodynamics for Blackwell L2/GDDR7!)
 // ---------------------------------------------------------------------------
 struct WorldBuffers {
     float *terrain;
     u8 *material;
     float *water;
     float *water_next;
-    float *vx;
-    float *vy;
+    u32 *flow;             // Packed 2x fp16 fluid velocity: [vx, vy] (bits 0..15, 16..31)
     float *temp;
     float *temp_next;
     float *chem_a;
@@ -349,22 +349,13 @@ struct WorldBuffers {
     float *chem_c_next;
     float *chem_d;
     float *chem_d_next;
-    float *acoust_p;       // Physical wave (storms, wakes, anvil strikes, bites)
-    float *acoust_prev;
-    float *acoust_next;
-    float *acoust_v0;      // Biological vocalization Band 0 (low formant)
-    float *acoust_v0_prev;
-    float *acoust_v0_next;
-    float *acoust_v1;      // Biological vocalization Band 1 (high formant sonar/alarm)
-    float *acoust_v1_prev;
-    float *acoust_v1_next;
-    float *acoust_v2;      // Biological vocalization Band 2 (mid harmonic social/compositional channel!)
-    float *acoust_v2_prev;
-    float *acoust_v2_next;
-    float *light;
+    u64 *acoust;           // Packed 4x fp16 2D wavefields: [p, v0, v1, v2] (lanes 0..3)
+    u64 *acoust_prev;      // Packed 4x fp16 previous tick wavefields
+    u64 *acoust_next;      // Packed 4x fp16 next tick wavefields
+    u16 *light;            // fp16 optical irradiance field
     u32 *cell_occ;
-    u32 *tile_occ_id;
-    u32 *tile_obj_id;
+    u16 *tile_occ_id;      // Creature ID + 1 (0 = empty, supports up to 65,534 creatures)
+    u16 *tile_obj_id;      // WorldObject ID + 1 (0 = empty, supports up to 65,534 objects)
     WorldObject *objects;
     u32 max_objects;
     u32 w;          // Runtime world width (256, 512, or 1024 — power of two!)

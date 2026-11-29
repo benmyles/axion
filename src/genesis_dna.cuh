@@ -90,9 +90,48 @@ AX_FN void ld_syn_quad(const SynQuad *ptr, u32 &x, u32 &y, u32 &z, u32 &w) {
     asm("ld.global.L1::evict_normal.v4.u32 {%0, %1, %2, %3}, [%4];"
         : "=r"(x), "=r"(y), "=r"(z), "=r"(w) : "l"(ptr));
 }
+AX_FN void ld_syn_quad_ext(const SynQuad *ptr, u32 &x, u32 &y, u32 &z, u32 &w) {
+    asm("ld.global.L1::evict_first.v4.u32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(x), "=r"(y), "=r"(z), "=r"(w) : "l"(ptr));
+}
+AX_FN void ld_syn_quad_loc(const SynQuad *ptr, u32 &x, u32 &y, u32 &z, u32 &w) {
+    asm("ld.global.L1::evict_last.v4.u32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(x), "=r"(y), "=r"(z), "=r"(w) : "l"(ptr));
+}
 AX_FN void st_syn_quad(SynQuad *ptr, u32 x, u32 y, u32 z, u32 w) {
     asm volatile("st.global.wb.v4.u32 [%0], {%1, %2, %3, %4};"
                  :: "l"(ptr), "r"(x), "r"(y), "r"(z), "r"(w));
+}
+// Native Blackwell SM 12.0 IEEE-754 fp16 pack/unpack & hardware red.global.add.noftz.f16 atomics!
+AX_FN u16 f32_to_f16(float x) {
+    u16 h;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(x));
+    return h;
+}
+AX_FN float f16_to_f32(u16 h) {
+    float x;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(x) : "h"(h));
+    return x;
+}
+AX_FN u32 pack_h2(float a, float b) {
+    return u32(f32_to_f16(a)) | (u32(f32_to_f16(b)) << 16);
+}
+AX_FN void unpack_h2(u32 v, float &a, float &b) {
+    a = f16_to_f32(u16(v & 0xffffu));
+    b = f16_to_f32(u16(v >> 16));
+}
+AX_FN u64 pack_h4(float a, float b, float c, float d) {
+    return u64(pack_h2(a, b)) | (u64(pack_h2(c, d)) << 32);
+}
+AX_FN float h4_lane(u64 v, u32 lane) {
+    return f16_to_f32(u16((v >> (lane << 4)) & 0xffffu));
+}
+AX_FN void atomic_add_f16(u16 *addr, float val) {
+    u16 h = f32_to_f16(val);
+    asm volatile("red.global.add.noftz.f16 [%0], %1;" :: "l"(addr), "h"(h) : "memory");
+}
+AX_FN void atomic_add_acoust(u64 *ac, u32 idx, u32 lane, float val) {
+    atomic_add_f16(reinterpret_cast<u16 *>(ac + idx) + lane, val);
 }
 AX_FN u64 ld_l2_u64(const u64 *ptr) {
     u64 v;
@@ -123,6 +162,15 @@ AX_FN u64 ld_nc_u64(const u64 *ptr) {
     u64 v;
     asm("ld.global.nc.L1::evict_last.u64 %0, [%1];" : "=l"(v) : "l"(ptr));
     return v;
+}
+AX_FN float ld_nc_f16(const u16 *ptr) {
+    return f16_to_f32(ld_nc_u16(ptr));
+}
+AX_FN float ld_acoust_lane(const u64 *ac, u32 idx, u32 lane) {
+    return ld_nc_f16(reinterpret_cast<const u16 *>(ac + idx) + lane);
+}
+AX_FN void ld_flow(const u32 *flow, u32 idx, float &vx, float &vy) {
+    unpack_h2(ld_nc_u32(flow + idx), vx, vy);
 }
 
 AX_FN u32 atomic_add_u32(u32 *addr, u32 val) {

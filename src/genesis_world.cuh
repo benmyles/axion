@@ -58,8 +58,7 @@ AX_FN void world_init_cell(WorldBuffers wb, u32 x, u32 y, u32 seed, u32 shift_ch
     wb.material[idx] = mat;
     wb.water[idx] = water;
     wb.water_next[idx] = water;
-    wb.vx[idx] = 0.0f;
-    wb.vy[idx] = 0.0f;
+    wb.flow[idx] = 0u;
     wb.temp[idx] = temp;
     wb.temp_next[idx] = temp;
     wb.chem_a[idx] = ca;
@@ -70,19 +69,10 @@ AX_FN void world_init_cell(WorldBuffers wb, u32 x, u32 y, u32 seed, u32 shift_ch
     wb.chem_c_next[idx] = cc;
     wb.chem_d[idx] = 0.0f;
     wb.chem_d_next[idx] = 0.0f;
-    wb.acoust_p[idx] = 0.0f;
-    wb.acoust_prev[idx] = 0.0f;
-    wb.acoust_next[idx] = 0.0f;
-    wb.acoust_v0[idx] = 0.0f;
-    wb.acoust_v0_prev[idx] = 0.0f;
-    wb.acoust_v0_next[idx] = 0.0f;
-    wb.acoust_v1[idx] = 0.0f;
-    wb.acoust_v1_prev[idx] = 0.0f;
-    wb.acoust_v1_next[idx] = 0.0f;
-    wb.acoust_v2[idx] = 0.0f;
-    wb.acoust_v2_prev[idx] = 0.0f;
-    wb.acoust_v2_next[idx] = 0.0f;
-    wb.light[idx] = 0.8f;
+    wb.acoust[idx] = 0ull;
+    wb.acoust_prev[idx] = 0ull;
+    wb.acoust_next[idx] = 0ull;
+    wb.light[idx] = f32_to_f16(0.8f);
     wb.cell_occ[idx] = 0u;
     wb.tile_occ_id[idx] = 0u;
     wb.tile_obj_id[idx] = 0u;
@@ -105,10 +95,7 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
     __attribute__((shared)) float s_cb[18][18];
     __attribute__((shared)) float s_cc[18][18];
     __attribute__((shared)) float s_cd[18][18];
-    __attribute__((shared)) float s_ap[18][18];
-    __attribute__((shared)) float s_av0[18][18];
-    __attribute__((shared)) float s_av1[18][18];
-    __attribute__((shared)) float s_av2[18][18];
+    __attribute__((shared)) u64 s_ac[18][18]; // Packed 4x fp16 [p, v0, v1, v2] (half shmem & 1 coalesced 64-bit load!)
     __attribute__((shared)) float s_ter[18][18];
     __attribute__((shared)) u8 s_mat[18][18];
     __attribute__((shared)) u32 s_reef[128]; // Compact tile-overlapping nomadic reefs (CTA-culled from 128 -> ~0-1 per tile!)
@@ -186,10 +173,7 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
         s_cb[sy][sx] = ld_nc_f32(wb.chem_b + widx);
         s_cc[sy][sx] = ld_nc_f32(wb.chem_c + widx);
         s_cd[sy][sx] = ld_nc_f32(wb.chem_d + widx);
-        s_ap[sy][sx] = ld_nc_f32(wb.acoust_p + widx);
-        s_av0[sy][sx] = ld_nc_f32(wb.acoust_v0 + widx);
-        s_av1[sy][sx] = ld_nc_f32(wb.acoust_v1 + widx);
-        s_av2[sy][sx] = ld_nc_f32(wb.acoust_v2 + widx);
+        s_ac[sy][sx] = ld_nc_u64(wb.acoust + widx);
         s_mat[sy][sx] = ld_nc_u8(wb.material + widx);
     }
     sync_block();
@@ -218,13 +202,14 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
     float tidal_p = fast_cos(float(tick) * 0.0045f);
     float gyre_x = (w > 0.55f && !is_wall) ? (0.018f * fast_sin(gy_rad * 2.0f) * (0.65f + 0.35f * tidal_p)) : 0.0f;
     float gyre_y = (w > 0.55f && !is_wall) ? (0.018f * fast_cos(gx_rad * 2.0f) * (0.65f + 0.35f * tidal_p)) : 0.0f;
-    float vx = wb.vx[idx] * 0.88f - 0.16f * dHdx + gyre_x;
-    float vy = wb.vy[idx] * 0.88f - 0.16f * dHdy + gyre_y;
+    float vx_old = 0.0f, vy_old = 0.0f;
+    ld_flow(wb.flow, idx, vx_old, vy_old);
+    float vx = vx_old * 0.88f - 0.16f * dHdx + gyre_x;
+    float vy = vy_old * 0.88f - 0.16f * dHdy + gyre_y;
     if (is_wall) { vx *= 0.12f; vy *= 0.12f; }
     vx = clampf(vx, -0.65f, 0.65f);
     vy = clampf(vy, -0.65f, 0.65f);
-    wb.vx[idx] = vx;
-    wb.vy[idx] = vy;
+    wb.flow[idx] = pack_h2(vx, vy);
 
     float lap_H = (s_H[sy][sx - 1u] + s_H[sy][sx + 1u] + s_H[sy - 1u][sx] + s_H[sy + 1u][sx] - 4.0f * h_surf);
     float w_new = w + 0.12f * lap_H;
@@ -276,10 +261,9 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
     float east_h = s_ter[sy][sx + 1u];
     float shadow = clampf((east_h - ter) * 0.45f, 0.0f, 0.70f);
     float water_atten = abyss_tile ? 0.04f : clampf(1.0f - 0.16f * w, 0.40f, 1.0f);
-    float prev_bio = clampf(wb.light[idx] - sun_phase, 0.0f, 1.2f) * (abyss_tile ? 0.25f : 0.45f);
+    float prev_bio = clampf(ld_nc_f16(wb.light + idx) - sun_phase, 0.0f, 1.2f) * (abyss_tile ? 0.25f : 0.45f);
     float beacon_glow = (mat == MAT_CATALYST) ? ((sun_phase < 0.12f) ? 0.08f : 0.26f) : 0.0f;
     float light_val = clampf(sun_phase * (1.0f - shadow) * water_atten + prev_bio + beacon_glow, 0.02f, 2.0f);
-    wb.light[idx] = light_val;
 
     // 3. Thermal Conduction + Multi-Tile Functional Thermal Kilns, Solar Collectors & Polymer Insulation!
     // - MAT_ORE conducts heat fast (0.22f); MAT_POLYMER insulates (0.03f); MAT_CATALYST absorbs solar flux!
@@ -348,7 +332,7 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
         if (in_warm_reef && reef_beacon) {
             // Pure reflected sunlight off warm shoal reefs (no artificial night glow — eyes truly go blind in pitch-black night!)
             if (sun_phase >= 0.12f) {
-                wb.light[idx] = clampf(wb.light[idx] + 0.90f * clampf(sun_phase * 1.15f, 0.0f, 1.0f), 0.05f, 2.0f);
+                light_val = clampf(light_val + 0.90f * clampf(sun_phase * 1.15f, 0.0f, 1.0f), 0.05f, 2.0f);
             }
             wb.temp_next[idx] = clampf(wb.temp_next[idx] + 0.075f, 0.05f, 1.25f);
         }
@@ -360,6 +344,7 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
         // Dormant polar winter: reefs go dim & drop to low geothermal trickle (keeps active deep-cortex swimmers alive while rewarding nocturnal prey/pod hunters!)
         reef_beacon = false;
     }
+    wb.light[idx] = f32_to_f16(light_val);
 
     // Oligotrophic Open Ocean + Nomadic Reef Oases + Cryo-Drought Famine Cycles:
     // - Passive coastal shelves stay truly oligotrophic (0.0105 in C2) so blind/deaf chem grazers CANNOT saturate pop slots!
@@ -432,49 +417,40 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
     wb.chem_c_next[idx] = cc;
     wb.chem_d_next[idx] = cd;
 
-    // 6. Pure Physical 2D Damped Acoustic Wave Equations (4 Wavefields: p, v0, v1, v2 — ZERO Semantic Scripts!)
-    float ap = s_ap[sy][sx];
-    float ap_prev = ld_nc_f32(wb.acoust_prev + idx);
-    float ap_next = 0.0f;
-    float av0 = s_av0[sy][sx];
-    float av0_prev = ld_nc_f32(wb.acoust_v0_prev + idx);
-    float av0_next = 0.0f;
-    float av1 = s_av1[sy][sx];
-    float av1_prev = ld_nc_f32(wb.acoust_v1_prev + idx);
-    float av1_next = 0.0f;
-    float av2 = s_av2[sy][sx];
-    float av2_prev = ld_nc_f32(wb.acoust_v2_prev + idx);
-    float av2_next = 0.0f;
+    // 6. Pure Physical 2D Damped Acoustic Wave Equations (4 Packed fp16 Wavefields: p, v0, v1, v2 — ZERO Semantic Scripts!)
+    u64 ac_next = 0ull;
     if (!is_wall) {
         bool wL = (s_ter[sy][sx - 1u] > 3.6f || s_mat[sy][sx - 1u] == MAT_POLYMER);
         bool wR = (s_ter[sy][sx + 1u] > 3.6f || s_mat[sy][sx + 1u] == MAT_POLYMER);
         bool wU = (s_ter[sy - 1u][sx] > 3.6f || s_mat[sy - 1u][sx] == MAT_POLYMER);
         bool wD = (s_ter[sy + 1u][sx] > 3.6f || s_mat[sy + 1u][sx] == MAT_POLYMER);
-        float lap_p = (wL ? ap : s_ap[sy][sx - 1u]) + (wR ? ap : s_ap[sy][sx + 1u]) +
-                      (wU ? ap : s_ap[sy - 1u][sx]) + (wD ? ap : s_ap[sy + 1u][sx]) - 4.0f * ap;
-        ap_next = clampf((1.915f * ap - 0.930f * ap_prev) + 0.36f * lap_p + storm_acoust + tri_precursor_p, -2.5f, 2.5f);
-
-        float lap_v0 = (wL ? av0 : s_av0[sy][sx - 1u]) + (wR ? av0 : s_av0[sy][sx + 1u]) +
-                       (wU ? av0 : s_av0[sy - 1u][sx]) + (wD ? av0 : s_av0[sy + 1u][sx]) - 4.0f * av0;
-        av0_next = clampf((1.950f * av0 - 0.958f * av0_prev) + 0.42f * lap_v0, -2.5f, 2.5f);
-
-        float lap_v1 = (wL ? av1 : s_av1[sy][sx - 1u]) + (wR ? av1 : s_av1[sy][sx + 1u]) +
-                       (wU ? av1 : s_av1[sy - 1u][sx]) + (wD ? av1 : s_av1[sy + 1u][sx]) - 4.0f * av1;
-        av1_next = clampf((1.900f * av1 - 0.918f * av1_prev) + 0.35f * lap_v1, -2.5f, 2.5f);
-
-        float lap_v2 = (wL ? av2 : s_av2[sy][sx - 1u]) + (wR ? av2 : s_av2[sy][sx + 1u]) +
-                       (wU ? av2 : s_av2[sy - 1u][sx]) + (wD ? av2 : s_av2[sy + 1u][sx]) - 4.0f * av2;
-        av2_next = clampf((1.925f * av2 - 0.938f * av2_prev) + 0.38f * lap_v2, -2.5f, 2.5f);
+        u64 ac_c = s_ac[sy][sx];
+        u64 ac_p = ld_nc_u64(wb.acoust_prev + idx);
+        auto step_band = [&](u32 lane, float c1, float c2, float cl, float src_add, float &c0_out) __attribute__((always_inline)) -> float {
+            float c0 = h4_lane(ac_c, lane);
+            c0_out = c0;
+            float cp = h4_lane(ac_p, lane);
+            float lap = (wL ? c0 : h4_lane(s_ac[sy][sx - 1u], lane)) +
+                        (wR ? c0 : h4_lane(s_ac[sy][sx + 1u], lane)) +
+                        (wU ? c0 : h4_lane(s_ac[sy - 1u][sx], lane)) +
+                        (wD ? c0 : h4_lane(s_ac[sy + 1u][sx], lane)) - 4.0f * c0;
+            return clampf((c1 * c0 - c2 * cp) + cl * lap + src_add, -2.5f, 2.5f);
+        };
+        // Thorp/Stokes frequency-dependent SOFAR ocean wave propagation (alpha ~ f^2, ZERO semantic scripts!):
+        // Low-freq v0 propagates long-range (~35-45t across 1024x1024), mid-freq v2 medium-range (~25t), high-freq v1 crisp local sonar (~14t)!
+        float ap0, av00, av10, av20;
+        float ap_next  = step_band(0u, 1.930f, 0.942f, 0.38f, storm_acoust + tri_precursor_p, ap0);
+        float av0_next = step_band(1u, 1.976f, 0.980f, 0.44f, 0.0f, av00);
+        float av1_next = step_band(2u, 1.922f, 0.934f, 0.36f, 0.0f, av10);
+        float av2_next = step_band(3u, 1.958f, 0.964f, 0.40f, 0.0f, av20);
         if (wL || wR || wU || wD) {
             // Pure wavelength-dependent wall scattering: short-wave v1 & mid-wave v2 reflect off cliffs/walls into pressure p!
-            if (fabsf_dev(av1) > 0.06f) ap_next = clampf(ap_next + av1 * 0.48f, -2.5f, 2.5f);
-            if (fabsf_dev(av2) > 0.08f) ap_next = clampf(ap_next + av2 * 0.30f, -2.5f, 2.5f);
+            if (fabsf_dev(av10) > 0.06f) ap_next = clampf(ap_next + av10 * 0.48f, -2.5f, 2.5f);
+            if (fabsf_dev(av20) > 0.08f) ap_next = clampf(ap_next + av20 * 0.30f, -2.5f, 2.5f);
         }
+        ac_next = pack_h4(ap_next, av0_next, av1_next, av2_next);
     }
-    wb.acoust_next[idx] = ap_next;
-    wb.acoust_v0_next[idx] = av0_next;
-    wb.acoust_v1_next[idx] = av1_next;
-    wb.acoust_v2_next[idx] = av2_next;
+    wb.acoust_next[idx] = ac_next;
 
     // Natural hydrological weathering of unmaintained polymer walls & transplanted catalyst silt!
     if (mat == MAT_POLYMER && ((tick + idx) & 255u) == 0u) {
@@ -557,12 +533,12 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
                 ob.x = float(px) + 0.5f; ob.y = float(py) + 0.5f;
                 ob.vx = 0.0f; ob.vy = 0.0f;
                 ob.kind = OBJ_MEGAPOD;
-                ob.energy = (wb.terrain[pidx] < 0.90f) ? 340.0f : 240.0f; // Rich calcified vaults reward tools, kilns & coop!
-                ob.integrity = 2.80f;
+                ob.energy = (wb.terrain[pidx] < 0.90f) ? 400.0f : 300.0f; // Rich calcified monolithic vaults reward tools, kilns & cooperative counter-force!
+                ob.integrity = 3.60f;
                 ob.carrier_id = INVALID_OBJ;
                 ob.age = 0u;
                 ob.flags = u16((((oid % 3u) & 3u) << 4) | ((oid & 1u) << 6));
-                ob.hardness = 200u; ob.thermal_cond = 80u; ob.buoyancy = 40u; ob.sharpness = 0u;
+                ob.hardness = 220u; ob.thermal_cond = 80u; ob.buoyancy = 40u; ob.sharpness = 0u;
                 ob.bond_count = 0u; ob.trigger_mode = 0u; ob.signal_band = u8(oid % 3u); ob.creator_lin = 0u;
             }
         } else if (oid >= s_mega && oid < s_prey && ((tick + oid * 23u) & 31u) == 0u) {
@@ -640,7 +616,7 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
         u32 idx = (u32(iy) << SY) | u32(ix);
         float fx_ev = 0.0f, fy_ev = 0.0f;
         auto threat_at = [&](u32 wi) -> float {
-            return float(ld_nc_u32(wb.cell_occ + wi)) + fabsf_dev(ld_nc_f32(wb.acoust_p + wi)) * 3.0f;
+            return float(ld_nc_u32(wb.cell_occ + wi)) + fabsf_dev(ld_acoust_lane(wb.acoust, wi, 0u)) * 3.0f;
         };
         #pragma unroll
         for (i32 d = 1; d <= 4; ++d) {
@@ -671,14 +647,17 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
         u32 rr = mix(seed ^ (tick * 31337u) ^ (oid * 997u));
         fx += (float(i32(rr & 255u) - 128) * 0.0014f);
         fy += (float(i32((rr >> 8) & 255u) - 128) * 0.0014f);
-        ob.vx = clampf(ob.vx * 0.72f + fx + ld_nc_f32(wb.vx + idx) * 0.12f, -1.95f, 1.95f);
-        ob.vy = clampf(ob.vy * 0.72f + fy + ld_nc_f32(wb.vy + idx) * 0.12f, -1.95f, 1.95f);
+        float cur_vx = 0.0f, cur_vy = 0.0f;
+        ld_flow(wb.flow, idx, cur_vx, cur_vy);
+        ob.vx = clampf(ob.vx * 0.72f + fx + cur_vx * 0.12f, -1.95f, 1.95f);
+        ob.vy = clampf(ob.vy * 0.72f + fy + cur_vy * 0.12f, -1.95f, 1.95f);
         // Pure physical swimming wake: 100% silent laminar gliding in bright daylight (visual hunting by day!)
         // vs turbulent loud thrashing in pitch-black darkness (acoustic + v1 sonar hunting by night!)
-        bool dark_now = (wb.light[idx] < 0.14f);
+        float l_here = ld_nc_f16(wb.light + idx);
+        bool dark_now = (l_here < 0.14f);
         if ((dark_now || (tick & 1u) == 0u) && (fabsf_dev(ob.vx) + fabsf_dev(ob.vy)) > 0.10f) {
-            float wake_amp = dark_now ? 0.75f : ((wb.light[idx] >= 0.24f) ? 0.0f : 0.25f);
-            if (wake_amp > 0.0f) atomic_add_f32(&wb.acoust_p[idx], wake_amp);
+            float wake_amp = dark_now ? 0.75f : ((l_here >= 0.24f) ? 0.0f : 0.25f);
+            if (wake_amp > 0.0f) atomic_add_acoust(wb.acoust, idx, 0u, wake_amp);
         }
         float nx = ob.x + ob.vx;
         float ny = ob.y + ob.vy;
@@ -700,9 +679,10 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
         float px_tr = 0.0f, py_tr = 0.0f;
         u32 crowd = ld_nc_u32(wb.cell_occ + idx);
         auto sig_at = [&](u32 wi) -> float {
-            return fabsf_dev(ld_nc_f32(wb.acoust_p + wi)) * 0.55f +
-                   (fabsf_dev(ld_nc_f32(wb.acoust_v0 + wi)) + fabsf_dev(ld_nc_f32(wb.acoust_v1 + wi)) +
-                    fabsf_dev(ld_nc_f32(wb.acoust_v2 + wi))) * 0.75f; // Predator eavesdropping prunes meaningless vocal chatter!
+            u64 ac = ld_nc_u64(wb.acoust + wi);
+            return fabsf_dev(h4_lane(ac, 0u)) * 0.55f +
+                   (fabsf_dev(h4_lane(ac, 1u)) + fabsf_dev(h4_lane(ac, 2u)) +
+                    fabsf_dev(h4_lane(ac, 3u))) * 0.75f; // Predator eavesdropping prunes meaningless vocal chatter!
         };
         #pragma unroll
         for (i32 d = 1; d <= 6; ++d) {
@@ -740,12 +720,13 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
         // Symmetric Day/Night Ambush Duality:
         // - By day (light >= 0.24): silent laminar visual ambush shark (0.0 wake, fast 1.24, spotted 26 tiles out ONLY by TK_EYE!)
         // - By night / Midnight Zone: invisible in pitch darkness, faster (1.55) & heavy loud footsteps (1.25 -> detected by TK_EAR!)
-        bool dark_now = (wb.light[idx] < 0.16f);
+        float l_here = ld_nc_f16(wb.light + idx);
+        bool dark_now = (l_here < 0.16f);
         float apex_cap = dark_now ? 1.55f : 1.24f;
         ob.vx = clampf(ob.vx * 0.80f + fx, -apex_cap, apex_cap);
         ob.vy = clampf(ob.vy * 0.80f + fy, -apex_cap, apex_cap);
-        if (dark_now) atomic_add_f32(&wb.acoust_p[idx], 1.25f);
-        else if (wb.light[idx] < 0.24f && (tick & 3u) == 0u) atomic_add_f32(&wb.acoust_p[idx], 0.12f);
+        if (dark_now) atomic_add_acoust(wb.acoust, idx, 0u, 1.25f);
+        else if (l_here < 0.24f && (tick & 3u) == 0u) atomic_add_acoust(wb.acoust, idx, 0u, 0.12f);
         float nx = ob.x + ob.vx;
         float ny = ob.y + ob.vy;
         if (nx < 0.0f) nx += WF;
@@ -764,19 +745,19 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
         u32 idx = (u32(iy) << SY) | u32(ix);
         float b_drift = (ob.buoyancy > 0u) ? (float(ob.buoyancy) * (0.22f / 255.0f)) : 0.12f;
         if (ob.kind == OBJ_TRAP || ob.kind == OBJ_CACHE) b_drift = 0.0f;
-        ob.vx = ob.vx * 0.75f + ld_nc_f32(wb.vx + idx) * b_drift;
-        ob.vy = ob.vy * 0.75f + ld_nc_f32(wb.vy + idx) * b_drift;
+        float cur_vx = 0.0f, cur_vy = 0.0f;
+        ld_flow(wb.flow, idx, cur_vx, cur_vy);
+        ob.vx = ob.vx * 0.75f + cur_vx * b_drift;
+        ob.vy = ob.vy * 0.75f + cur_vy * b_drift;
         if (ob.kind == OBJ_BEACON && ob.trigger_mode == 1u) {
             // Persistent Etched Tribal Landmark Beacon: emits gentle light + etched formant pulse across generations!
-            atomic_add_f32(&wb.light[idx], 0.55f);
+            atomic_add_f16(&wb.light[idx], 0.55f);
             if (((tick + oid) & 7u) == 0u) {
                 u32 sb = ob.signal_band % 3u;
-                if (sb == 0u) atomic_add_f32(&wb.acoust_v0[idx], 0.42f);
-                else if (sb == 1u) atomic_add_f32(&wb.acoust_v1[idx], 0.42f);
-                else atomic_add_f32(&wb.acoust_v2[idx], 0.42f);
+                atomic_add_acoust(wb.acoust, idx, sb + 1u, 0.42f);
             }
         } else if (ob.kind == OBJ_CACHE && ob.energy > 0.5f) {
-            atomic_add_f32(&wb.light[idx], 0.22f); // Faint bioluminescent pantry marker
+            atomic_add_f16(&wb.light[idx], 0.22f); // Faint bioluminescent pantry marker
         } else if (ob.kind == OBJ_TRAP && ob.trigger_mode == 2u && (ob.flags & 128u) != 0u) {
             // Armed Mechanical Pressure Snare: physically springs on any passing OBJ_PREY or OBJ_APEX within 2 tiles!
             bool sprung = false;
@@ -784,7 +765,7 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
                 u32 ty_t = u32((iy + dy_t + i32(H)) & i32(MY));
                 for (i32 dx_t = -2; dx_t <= 2 && !sprung; ++dx_t) {
                     u32 ti = (ty_t << SY) | u32((ix + dx_t + i32(W)) & i32(MX));
-                    u32 tid_o = wb.tile_obj_id[ti];
+                    u32 tid_o = u32(wb.tile_obj_id[ti]);
                     if (tid_o != 0u && (tid_o - 1u) != oid && (tid_o - 1u) < wb.max_objects) {
                         WorldObject &tgt = wb.objects[tid_o - 1u];
                         if ((tgt.kind == OBJ_PREY || tgt.kind == OBJ_APEX) && tgt.carrier_id == INVALID_OBJ) {
@@ -797,8 +778,8 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
                             }
                             ob.flags &= u16(~128u);
                             ob.integrity -= 0.45f;
-                            atomic_add_f32(&wb.acoust_p[idx], 1.45f); // Crisp audible trap-snap ping alerting trapper!
-                            atomic_add_f32(&wb.light[idx], 0.85f);
+                            atomic_add_acoust(wb.acoust, idx, 0u, 1.45f); // Crisp audible trap-snap ping alerting trapper!
+                            atomic_add_f16(&wb.light[idx], 0.85f);
                             if (ctr) atomic_add_u32(&ctr->total_traps_sprung, 1u);
                             sprung = true;
                         }
@@ -827,9 +808,9 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
             ob.kind = OBJ_FUEL;
             ob.integrity = 0.0f;
             ob.age = 0u;
-            atomic_add_f32(&wb.light[idx], 0.90f);
-            atomic_add_f32(&wb.acoust_p[idx], was_mega ? 1.60f : 0.65f);
-            if (was_mega) atomic_add_f32(&wb.chem_c[idx], 0.75f); // Rich cracked-vault nutrient burst for nearby allies!
+            atomic_add_f16(&wb.light[idx], 0.90f);
+            atomic_add_acoust(wb.acoust, idx, 0u, was_mega ? 1.60f : 0.65f);
+            if (was_mega) atomic_add_f32(&wb.chem_c[idx], 0.95f); // Rich cracked-vault communal nutrient burst for cooperating allies!
             if (ctr && (ob.flags & 1u)) atomic_add_u32(&ctr->total_pods_cracked, 1u);
         }
     }
@@ -839,8 +820,8 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
         ob.kind = OBJ_FUEL;
         ob.integrity = 0.0f;
         ob.age = 0u;
-        atomic_add_f32(&wb.light[idx], 1.15f);
-        atomic_add_f32(&wb.acoust_p[idx], 0.90f);
+        atomic_add_f16(&wb.light[idx], 1.15f);
+        atomic_add_acoust(wb.acoust, idx, 0u, 0.90f);
         if (ctr) atomic_add_u32(&ctr->total_apex_kills, 1u);
     }
 
@@ -857,8 +838,8 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
             ob.flags |= 2u;
             ob.hardness = u8(min_u32(255u, u32(ob.hardness) + (kiln_hot ? 80u : 65u)));
             ob.sharpness = u8(min_u32(255u, u32(ob.sharpness) + (kiln_hot ? 95u : 80u)));
-            atomic_add_f32(&wb.light[idx], 0.95f);
-            atomic_add_f32(&wb.acoust_p[idx], 0.50f);
+            atomic_add_f16(&wb.light[idx], 0.95f);
+            atomic_add_acoust(wb.acoust, idx, 0u, 0.50f);
             if (ctr) {
                 atomic_add_u32(&ctr->total_tempered_tools, 1u);
                 if (kiln_hot) atomic_add_u32(&ctr->total_kiln_smelts, 1u);
@@ -895,21 +876,25 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
     }
 
     if (ob.carrier_id == INVALID_OBJ) {
-        wb.tile_obj_id[idx] = oid + 1u;
+        wb.tile_obj_id[idx] = u16(oid + 1u);
         // Real Physical Object Echolocation: high-freq v1 sonar chirps reflect crisply off solid objects & nocturnal wildlife!
         // Translucent sunlit pelagic prey & daytime reef sharks have water-matched acoustic impedance (visual-only by day, sonar by night!)
-        float v1_hit = fabsf_dev(ld_nc_f32(wb.acoust_v1 + idx));
-        bool stealth_day_soft = ((ob.kind == OBJ_PREY || ob.kind == OBJ_APEX) && wb.light[idx] >= 0.22f);
+        float l_obj = ld_nc_f16(wb.light + idx);
+        float v1_hit = fabsf_dev(ld_acoust_lane(wb.acoust, idx, 2u));
+        bool stealth_day_soft = ((ob.kind == OBJ_PREY || ob.kind == OBJ_APEX) && l_obj >= 0.22f);
         if (v1_hit > 0.03f && !stealth_day_soft) {
-            atomic_add_f32(&wb.acoust_p[idx], 1.80f * v1_hit);
+            atomic_add_acoust(wb.acoust, idx, 0u, 1.80f * v1_hit);
             if (ctr) atomic_add_u32(&ctr->total_echo_hits, 1u);
         }
         // Objects reflect ambient sunlight by day (virtually invisible in pitch-black night so EARS + v1 sonar own night!)
-        float day_scale = (wb.light[idx] < 0.12f) ? 0.0f : clampf(wb.light[idx] * 0.9f, 0.0f, 1.0f);
-        if (ob.kind == OBJ_FUEL) wb.light[idx] = clampf(wb.light[idx] + 0.34f * day_scale, 0.05f, 2.0f);
-        else if (ob.kind == OBJ_PREY) wb.light[idx] = clampf(wb.light[idx] + 0.85f * day_scale, 0.05f, 2.0f);
-        else if (ob.kind == OBJ_MEGAPOD) wb.light[idx] = clampf(wb.light[idx] + 0.44f * day_scale, 0.05f, 2.0f);
-        else if (ob.kind == OBJ_STONE && (ob.flags & 2u)) wb.light[idx] = clampf(wb.light[idx] + 0.22f * day_scale, 0.05f, 2.0f);
+        float day_scale = (l_obj < 0.12f) ? 0.0f : clampf(l_obj * 0.9f, 0.0f, 1.0f);
+        if (day_scale > 0.0f) {
+            float l_add = (ob.kind == OBJ_FUEL) ? 0.34f
+                        : (ob.kind == OBJ_PREY ? 0.85f
+                        : (ob.kind == OBJ_MEGAPOD ? 0.44f
+                        : ((ob.kind == OBJ_STONE && (ob.flags & 2u)) ? 0.22f : 0.0f)));
+            if (l_add > 0.0f) wb.light[idx] = f32_to_f16(clampf(l_obj + l_add * day_scale, 0.05f, 2.0f));
+        }
     }
 }
 

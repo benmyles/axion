@@ -39,6 +39,47 @@ char hex_tk(u32 v) {
     return H[v & 15u];
 }
 
+inline u16 host_f32_to_f16(float f) {
+    u32 x = 0u;
+    std::memcpy(&x, &f, 4);
+    u32 sign = (x >> 16) & 0x8000u;
+    i32 exp = i32((x >> 23) & 0xffu) - 127 + 15;
+    u32 mant = x & 0x7fffffu;
+    if (exp <= 0) {
+        if (exp < -10) return u16(sign);
+        mant |= 0x800000u;
+        u32 sh = u32(14 - exp);
+        u32 r = (mant >> sh) + ((mant >> (sh - 1u)) & 1u);
+        return u16(sign | r);
+    }
+    if (exp >= 31) return u16(sign | 0x7bffu);
+    u32 r = (mant + 0x00000fffu + ((mant >> 13) & 1u)) >> 13;
+    if (r == 0x400u) { r = 0u; ++exp; if (exp >= 31) return u16(sign | 0x7bffu); }
+    return u16(sign | (u32(exp) << 10) | r);
+}
+
+inline float host_f16_to_f32(u16 h) {
+    u32 sign = (u32(h & 0x8000u)) << 16;
+    u32 exp = (h >> 10) & 0x1fu;
+    u32 mant = h & 0x3ffu;
+    u32 out = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) out = sign;
+        else {
+            i32 e = 127 - 14;
+            while ((mant & 0x400u) == 0u) { mant <<= 1; --e; }
+            out = sign | (u32(e) << 23) | ((mant & 0x3ffu) << 13);
+        }
+    } else if (exp == 31u) {
+        out = sign | 0x7f800000u | (mant << 13);
+    } else {
+        out = sign | ((exp + 127u - 15u) << 23) | (mant << 13);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &out, 4);
+    return f;
+}
+
 struct GenesisGpu {
     Session &s;
     u32 pop_n;
@@ -53,12 +94,12 @@ struct GenesisGpu {
     Function fn_build_wl{}, fn_brain_step_warp{}, fn_brain_step_64{}, fn_brain_step{}, fn_body_eco{}, fn_check_extinct{};
     Function fn_snn_bench_infer{}, fn_snn_bench_plastic{};
 
-    // Runtime-Scalable (256/512/1024) World SoA GPU buffers + 3-Band Acoustics + Persistent WorldObjects & Evasive Prey
+    // Runtime-Scalable (256/512/1024) World GPU buffers (Packed fp16 Acoustics/Flow/Light + fp32 Closed-Mass Chemistry!)
     Temporary d_terrain, d_material;
-    Temporary d_water, d_water_next, d_vx, d_vy;
+    Temporary d_water, d_water_next, d_flow;
     Temporary d_temp, d_temp_next;
     Temporary d_ca, d_ca_next, d_cb, d_cb_next, d_cc, d_cc_next, d_cd, d_cd_next;
-    Temporary d_ap, d_ap_prev, d_ap_next, d_av0, d_av0_prev, d_av0_next, d_av1, d_av1_prev, d_av1_next, d_av2, d_av2_prev, d_av2_next;
+    Temporary d_acoust, d_acoust_prev, d_acoust_next;
     Temporary d_light, d_occ, d_occ_id, d_obj_id, d_objects, d_eco_state;
 
     // Population & Unified 3D Tissue + Variable Fan-In Synapse Slab Pool
@@ -105,8 +146,7 @@ struct GenesisGpu {
           d_material(s.d, size_t(world_cells) * sizeof(u8)),
           d_water(s.d, size_t(world_cells) * sizeof(float)),
           d_water_next(s.d, size_t(world_cells) * sizeof(float)),
-          d_vx(s.d, size_t(world_cells) * sizeof(float)),
-          d_vy(s.d, size_t(world_cells) * sizeof(float)),
+          d_flow(s.d, size_t(world_cells) * sizeof(u32)),
           d_temp(s.d, size_t(world_cells) * sizeof(float)),
           d_temp_next(s.d, size_t(world_cells) * sizeof(float)),
           d_ca(s.d, size_t(world_cells) * sizeof(float)),
@@ -117,22 +157,13 @@ struct GenesisGpu {
           d_cc_next(s.d, size_t(world_cells) * sizeof(float)),
           d_cd(s.d, size_t(world_cells) * sizeof(float)),
           d_cd_next(s.d, size_t(world_cells) * sizeof(float)),
-          d_ap(s.d, size_t(world_cells) * sizeof(float)),
-          d_ap_prev(s.d, size_t(world_cells) * sizeof(float)),
-          d_ap_next(s.d, size_t(world_cells) * sizeof(float)),
-          d_av0(s.d, size_t(world_cells) * sizeof(float)),
-          d_av0_prev(s.d, size_t(world_cells) * sizeof(float)),
-          d_av0_next(s.d, size_t(world_cells) * sizeof(float)),
-          d_av1(s.d, size_t(world_cells) * sizeof(float)),
-          d_av1_prev(s.d, size_t(world_cells) * sizeof(float)),
-          d_av1_next(s.d, size_t(world_cells) * sizeof(float)),
-          d_av2(s.d, size_t(world_cells) * sizeof(float)),
-          d_av2_prev(s.d, size_t(world_cells) * sizeof(float)),
-          d_av2_next(s.d, size_t(world_cells) * sizeof(float)),
-          d_light(s.d, size_t(world_cells) * sizeof(float)),
+          d_acoust(s.d, size_t(world_cells) * sizeof(u64)),
+          d_acoust_prev(s.d, size_t(world_cells) * sizeof(u64)),
+          d_acoust_next(s.d, size_t(world_cells) * sizeof(u64)),
+          d_light(s.d, size_t(world_cells) * sizeof(u16)),
           d_occ(s.d, size_t(world_cells) * sizeof(u32)),
-          d_occ_id(s.d, size_t(world_cells) * sizeof(u32)),
-          d_obj_id(s.d, size_t(world_cells) * sizeof(u32)),
+          d_occ_id(s.d, size_t(world_cells) * sizeof(u16)),
+          d_obj_id(s.d, size_t(world_cells) * sizeof(u16)),
           d_objects(s.d, size_t(max_objects) * sizeof(WorldObject)),
           d_eco_state(s.d, 16u * sizeof(float)),
           d_dnas(s.d, size_t(pop_n) * sizeof(GenesisDNA)),
@@ -185,8 +216,7 @@ struct GenesisGpu {
         wb.material = reinterpret_cast<u8 *>(d_material.ptr);
         wb.water = reinterpret_cast<float *>(d_water.ptr);
         wb.water_next = reinterpret_cast<float *>(d_water_next.ptr);
-        wb.vx = reinterpret_cast<float *>(d_vx.ptr);
-        wb.vy = reinterpret_cast<float *>(d_vy.ptr);
+        wb.flow = reinterpret_cast<u32 *>(d_flow.ptr);
         wb.temp = reinterpret_cast<float *>(d_temp.ptr);
         wb.temp_next = reinterpret_cast<float *>(d_temp_next.ptr);
         wb.chem_a = reinterpret_cast<float *>(d_ca.ptr);
@@ -197,22 +227,13 @@ struct GenesisGpu {
         wb.chem_c_next = reinterpret_cast<float *>(d_cc_next.ptr);
         wb.chem_d = reinterpret_cast<float *>(d_cd.ptr);
         wb.chem_d_next = reinterpret_cast<float *>(d_cd_next.ptr);
-        wb.acoust_p = reinterpret_cast<float *>(d_ap.ptr);
-        wb.acoust_prev = reinterpret_cast<float *>(d_ap_prev.ptr);
-        wb.acoust_next = reinterpret_cast<float *>(d_ap_next.ptr);
-        wb.acoust_v0 = reinterpret_cast<float *>(d_av0.ptr);
-        wb.acoust_v0_prev = reinterpret_cast<float *>(d_av0_prev.ptr);
-        wb.acoust_v0_next = reinterpret_cast<float *>(d_av0_next.ptr);
-        wb.acoust_v1 = reinterpret_cast<float *>(d_av1.ptr);
-        wb.acoust_v1_prev = reinterpret_cast<float *>(d_av1_prev.ptr);
-        wb.acoust_v1_next = reinterpret_cast<float *>(d_av1_next.ptr);
-        wb.acoust_v2 = reinterpret_cast<float *>(d_av2.ptr);
-        wb.acoust_v2_prev = reinterpret_cast<float *>(d_av2_prev.ptr);
-        wb.acoust_v2_next = reinterpret_cast<float *>(d_av2_next.ptr);
-        wb.light = reinterpret_cast<float *>(d_light.ptr);
+        wb.acoust = reinterpret_cast<u64 *>(d_acoust.ptr);
+        wb.acoust_prev = reinterpret_cast<u64 *>(d_acoust_prev.ptr);
+        wb.acoust_next = reinterpret_cast<u64 *>(d_acoust_next.ptr);
+        wb.light = reinterpret_cast<u16 *>(d_light.ptr);
         wb.cell_occ = reinterpret_cast<u32 *>(d_occ.ptr);
-        wb.tile_occ_id = reinterpret_cast<u32 *>(d_occ_id.ptr);
-        wb.tile_obj_id = reinterpret_cast<u32 *>(d_obj_id.ptr);
+        wb.tile_occ_id = reinterpret_cast<u16 *>(d_occ_id.ptr);
+        wb.tile_obj_id = reinterpret_cast<u16 *>(d_obj_id.ptr);
         wb.objects = reinterpret_cast<WorldObject *>(d_objects.ptr);
         wb.max_objects = max_objects;
         wb.w = world_w;
@@ -355,6 +376,64 @@ struct GenesisGpu {
         maybe_sync("sync dev_finish");
     }
 
+    void upload_light(const float *src, u32 n = 0u) {
+        u32 cnt = n ? n : world_cells;
+        std::vector<u16> h(cnt);
+        for (u32 i = 0; i < cnt; ++i) h[i] = host_f32_to_f16(src[i]);
+        s.d.check(s.d.upload(DevicePtr(wb.light), h.data(), size_t(cnt) * sizeof(u16)), "up lgt");
+    }
+    void upload_light_const(float val) {
+        std::vector<u16> h(world_cells, host_f32_to_f16(val));
+        s.d.check(s.d.upload(DevicePtr(wb.light), h.data(), size_t(world_cells) * sizeof(u16)), "up lgtc");
+    }
+    void download_light(std::vector<float> &dst) {
+        std::vector<u16> h(world_cells);
+        s.d.check(s.d.download(h.data(), DevicePtr(wb.light), size_t(world_cells) * sizeof(u16)), "dl lgt");
+        dst.resize(world_cells);
+        for (u32 i = 0; i < world_cells; ++i) dst[i] = host_f16_to_f32(h[i]);
+    }
+    void zero_acoust_all() {
+        s.d.check(s.d.zero(DevicePtr(wb.acoust), 0, size_t(world_cells) * sizeof(u64)), "z ac");
+        s.d.check(s.d.zero(DevicePtr(wb.acoust_prev), 0, size_t(world_cells) * sizeof(u64)), "z acp");
+        s.d.check(s.d.zero(DevicePtr(wb.acoust_next), 0, size_t(world_cells) * sizeof(u64)), "z acn");
+    }
+    void upload_acoust_band(u32 lane, const float *src, bool prev = false) {
+        u64 *ptr = prev ? wb.acoust_prev : wb.acoust;
+        std::vector<u64> buf(world_cells);
+        s.d.check(s.d.download(buf.data(), DevicePtr(ptr), size_t(world_cells) * sizeof(u64)), "dl acb");
+        u32 sh = lane << 4;
+        u64 keep = ~(0xffffull << sh);
+        if (src) {
+            for (u32 i = 0; i < world_cells; ++i)
+                buf[i] = (buf[i] & keep) | (u64(host_f32_to_f16(src[i])) << sh);
+        } else {
+            for (u32 i = 0; i < world_cells; ++i) buf[i] &= keep;
+        }
+        s.d.check(s.d.upload(DevicePtr(ptr), buf.data(), size_t(world_cells) * sizeof(u64)), "up acb");
+    }
+    void upload_acoust_band_const(u32 lane, float val, bool prev = false) {
+        u64 *ptr = prev ? wb.acoust_prev : wb.acoust;
+        std::vector<u64> buf(world_cells);
+        s.d.check(s.d.download(buf.data(), DevicePtr(ptr), size_t(world_cells) * sizeof(u64)), "dl acc");
+        u32 sh = lane << 4;
+        u64 keep = ~(0xffffull << sh);
+        u64 hv = u64(host_f32_to_f16(val)) << sh;
+        for (u32 i = 0; i < world_cells; ++i) buf[i] = (buf[i] & keep) | hv;
+        s.d.check(s.d.upload(DevicePtr(ptr), buf.data(), size_t(world_cells) * sizeof(u64)), "up acc");
+    }
+    void download_acoust(std::vector<float> &p, std::vector<float> &v0, std::vector<float> &v1, std::vector<float> &v2) {
+        std::vector<u64> buf(world_cells);
+        s.d.check(s.d.download(buf.data(), DevicePtr(wb.acoust), size_t(world_cells) * sizeof(u64)), "dl ac4");
+        p.resize(world_cells); v0.resize(world_cells); v1.resize(world_cells); v2.resize(world_cells);
+        for (u32 i = 0; i < world_cells; ++i) {
+            u64 v = buf[i];
+            p[i]  = host_f16_to_f32(u16(v & 0xffffu));
+            v0[i] = host_f16_to_f32(u16((v >> 16) & 0xffffu));
+            v1[i] = host_f16_to_f32(u16((v >> 32) & 0xffffu));
+            v2[i] = host_f16_to_f32(u16((v >> 48) & 0xffffu));
+        }
+    }
+
     void step_world(u32 tick, u32 shift_chem, u32 challenge_tier, u32 seed) {
         void *args[]{&wb, &tick, &shift_chem, &challenge_tier, &seed};
         s.d.check(s.d.launch(fn_world_step, world_w / 16u, world_h / 16u, 1, 16, 16, 1, 0, nullptr, args, nullptr),
@@ -366,10 +445,7 @@ struct GenesisGpu {
         std::swap(wb.chem_b, wb.chem_b_next);
         std::swap(wb.chem_c, wb.chem_c_next);
         std::swap(wb.chem_d, wb.chem_d_next);
-        float *old_prev = wb.acoust_prev; wb.acoust_prev = wb.acoust_p; wb.acoust_p = wb.acoust_next; wb.acoust_next = old_prev;
-        float *old_v0p = wb.acoust_v0_prev; wb.acoust_v0_prev = wb.acoust_v0; wb.acoust_v0 = wb.acoust_v0_next; wb.acoust_v0_next = old_v0p;
-        float *old_v1p = wb.acoust_v1_prev; wb.acoust_v1_prev = wb.acoust_v1; wb.acoust_v1 = wb.acoust_v1_next; wb.acoust_v1_next = old_v1p;
-        float *old_v2p = wb.acoust_v2_prev; wb.acoust_v2_prev = wb.acoust_v2; wb.acoust_v2 = wb.acoust_v2_next; wb.acoust_v2_next = old_v2p;
+        u64 *old_prev = wb.acoust_prev; wb.acoust_prev = wb.acoust; wb.acoust = wb.acoust_next; wb.acoust_next = old_prev;
 
         u32 ob_blocks = (max_objects + 127u) / 128u;
         void *ob_args[]{&wb, &d_creatures.ptr, &d_counters.ptr, &pop_n, &tick, &seed, &shift_chem};
@@ -614,10 +690,7 @@ void emit_visual_snapshot(GenesisGpu &gpu, const std::vector<GenesisDNA> &dnas,
     gpu.s.d.check(gpu.s.d.download(wat.data(), DevicePtr(gpu.wb.water), wc * sizeof(float)), "dl wat");
     gpu.s.d.check(gpu.s.d.download(cb.data(), DevicePtr(gpu.wb.chem_b), wc * sizeof(float)), "dl cb");
     gpu.s.d.check(gpu.s.d.download(cc.data(), DevicePtr(gpu.wb.chem_c), wc * sizeof(float)), "dl cc");
-    gpu.s.d.check(gpu.s.d.download(ap.data(), DevicePtr(gpu.wb.acoust_p), wc * sizeof(float)), "dl ap");
-    gpu.s.d.check(gpu.s.d.download(av0.data(), DevicePtr(gpu.wb.acoust_v0), wc * sizeof(float)), "dl av0");
-    gpu.s.d.check(gpu.s.d.download(av1.data(), DevicePtr(gpu.wb.acoust_v1), wc * sizeof(float)), "dl av1");
-    gpu.s.d.check(gpu.s.d.download(av2.data(), DevicePtr(gpu.wb.acoust_v2), wc * sizeof(float)), "dl av2");
+    gpu.download_acoust(ap, av0, av1, av2);
     gpu.s.d.check(gpu.s.d.download(mat.data(), DevicePtr(gpu.wb.material), wc * sizeof(u8)), "dl mat");
     gpu.s.d.check(gpu.s.d.download(objs.data(), DevicePtr(gpu.wb.objects), mo * sizeof(WorldObject)), "dl obj");
 
@@ -1188,10 +1261,7 @@ int run_bench(Session &s, u32 pop_n, u32 substeps, u32 repeats, u32 world_size =
                 std::swap(gpu.wb.chem_b, gpu.wb.chem_b_next);
                 std::swap(gpu.wb.chem_c, gpu.wb.chem_c_next);
                 std::swap(gpu.wb.chem_d, gpu.wb.chem_d_next);
-                float *op = gpu.wb.acoust_prev; gpu.wb.acoust_prev = gpu.wb.acoust_p; gpu.wb.acoust_p = gpu.wb.acoust_next; gpu.wb.acoust_next = op;
-                float *o0 = gpu.wb.acoust_v0_prev; gpu.wb.acoust_v0_prev = gpu.wb.acoust_v0; gpu.wb.acoust_v0 = gpu.wb.acoust_v0_next; gpu.wb.acoust_v0_next = o0;
-                float *o1 = gpu.wb.acoust_v1_prev; gpu.wb.acoust_v1_prev = gpu.wb.acoust_v1; gpu.wb.acoust_v1 = gpu.wb.acoust_v1_next; gpu.wb.acoust_v1_next = o1;
-                float *o2 = gpu.wb.acoust_v2_prev; gpu.wb.acoust_v2_prev = gpu.wb.acoust_v2; gpu.wb.acoust_v2 = gpu.wb.acoust_v2_next; gpu.wb.acoust_v2_next = o2;
+                u64 *oac = gpu.wb.acoust_prev; gpu.wb.acoust_prev = gpu.wb.acoust; gpu.wb.acoust = gpu.wb.acoust_next; gpu.wb.acoust_next = oac;
                 s.d.check(s.d.record(s2, nullptr), "k2");
                 u32 ob_blocks = (gpu.max_objects + 127u) / 128u;
                 void *ob_args[]{&gpu.wb, &gpu.d_creatures.ptr, &gpu.d_counters.ptr, &gpu.pop_n, &wtick, &sd, &sh};
@@ -1278,7 +1348,8 @@ int run_bench(Session &s, u32 pop_n, u32 substeps, u32 repeats, u32 world_size =
 
     u32 bytes_per_layer = TISSUE_CELLS * (2u * sizeof(u64) + 2u * sizeof(u8)) + LAYER_SYN_QUADS * sizeof(SynQuad) + 256u;
     u32 bytes_per_creature = sizeof(GenesisDNA) + sizeof(BodyPhenotype) + sizeof(CreatureState) + bytes_per_layer;
-    u32 world_kib = (gpu.world_cells * (28u * sizeof(float) + sizeof(u8) + 3u * sizeof(u32)) +
+    u32 world_kib = (gpu.world_cells * (13u * sizeof(float) + sizeof(u8) + sizeof(u32) + 3u * sizeof(u64) +
+                                        sizeof(u16) + sizeof(u32) + 2u * sizeof(u16)) +
                      gpu.max_objects * sizeof(WorldObject)) / 1024u;
 
     std::cout << "genesis_bench=snn_inference  device=\"" << s.name << "\"  creatures=" << pop_n
@@ -1461,11 +1532,8 @@ int run_evolve(Session &s, u32 pop_n, u32 max_layers, u32 ticks, u32 seed, u32 c
                     s.d.check(s.d.download(vf_cb.data(), DevicePtr(gpu.wb.chem_b), gpu.world_cells * sizeof(float)), "vid cb");
                     s.d.check(s.d.download(vf_cc.data(), DevicePtr(gpu.wb.chem_c), gpu.world_cells * sizeof(float)), "vid cc");
                     s.d.check(s.d.download(vf_cd.data(), DevicePtr(gpu.wb.chem_d), gpu.world_cells * sizeof(float)), "vid cd");
-                    s.d.check(s.d.download(vf_lgt.data(), DevicePtr(gpu.wb.light), gpu.world_cells * sizeof(float)), "vid lgt");
-                    s.d.check(s.d.download(vf_ap.data(), DevicePtr(gpu.wb.acoust_p), gpu.world_cells * sizeof(float)), "vid ap");
-                    s.d.check(s.d.download(vf_v0.data(), DevicePtr(gpu.wb.acoust_v0), gpu.world_cells * sizeof(float)), "vid v0");
-                    s.d.check(s.d.download(vf_v1.data(), DevicePtr(gpu.wb.acoust_v1), gpu.world_cells * sizeof(float)), "vid v1");
-                    s.d.check(s.d.download(vf_v2.data(), DevicePtr(gpu.wb.acoust_v2), gpu.world_cells * sizeof(float)), "vid v2");
+                    gpu.download_light(vf_lgt);
+                    gpu.download_acoust(vf_ap, vf_v0, vf_v1, vf_v2);
                     s.d.check(s.d.download(v_objs.data(), DevicePtr(gpu.wb.objects), gpu.max_objects * sizeof(WorldObject)), "vid obj");
                     GenesisVideoRecorder::TelemetryPoint tp{};
                     tp.tick = t + 1u; tp.alive = ps.alive; tp.species = ps.species; tp.max_gen = ps.max_gen;
@@ -1846,9 +1914,9 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                 }
         }
         // Baseline dark activity (15 ticks — calm dark water, zero acoustic waves)
-        s.d.check(s.d.upload(DevicePtr(gpu.wb.light), light_dark.data(), WORLD_CELLS * sizeof(float)), "wm dark");
-        s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v0), 0, WORLD_CELLS * sizeof(float)), "wm dz0");
-        s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v0_prev), 0, WORLD_CELLS * sizeof(float)), "wm dz0p");
+        gpu.upload_light(light_dark.data());
+        gpu.upload_acoust_band(1u, nullptr, false);
+        gpu.upload_acoust_band(1u, nullptr, true);
         u64 spk_base0 = gpu.read_counters().total_spikes;
         for (u32 t = 0; t < 15u; ++t) { gpu.step_brains(t, abl); gpu.step_bodies(t, seed, abl); }
         u64 spk_base = gpu.read_counters().total_spikes - spk_base0;
@@ -1856,19 +1924,19 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
         // Cue ON phase (30 ticks): real physical optical lighthouse 10t East + propagating 2D acoustic wave from East!
         u64 spk_cue0 = gpu.read_counters().total_spikes;
         for (u32 t = 15u; t < 45u; ++t) {
-            s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v0), av0_cue.data(), WORLD_CELLS * sizeof(float)), "wm cue v");
+            gpu.upload_acoust_band(1u, av0_cue.data(), false);
             gpu.step_world(t, 0u, 0u, seed); // Propagates real 2D acoustic wave from East beacon -> ears!
-            s.d.check(s.d.upload(DevicePtr(gpu.wb.light), light_cue.data(), WORLD_CELLS * sizeof(float)), "wm cue l");
+            gpu.upload_light(light_cue.data());
             gpu.step_brains(t, abl); gpu.step_bodies(t, seed, abl);
         }
         u64 spk_cue = gpu.read_counters().total_spikes - spk_cue0;
 
         // Cue OFF retention delay (60 ticks — pure pitch-black silence, ZERO optical or acoustic input!)
-        s.d.check(s.d.upload(DevicePtr(gpu.wb.light), light_dark.data(), WORLD_CELLS * sizeof(float)), "wm off l");
-        s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v0), zero_f.data(), WORLD_CELLS * sizeof(float)), "wm off v");
-        s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v0_prev), zero_f.data(), WORLD_CELLS * sizeof(float)), "wm off vp");
-        s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_p), zero_f.data(), WORLD_CELLS * sizeof(float)), "wm off p");
-        s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_prev), zero_f.data(), WORLD_CELLS * sizeof(float)), "wm off pp");
+        gpu.upload_light(light_dark.data());
+        gpu.upload_acoust_band(1u, zero_f.data(), false);
+        gpu.upload_acoust_band(1u, zero_f.data(), true);
+        gpu.upload_acoust_band(0u, zero_f.data(), false);
+        gpu.upload_acoust_band(0u, zero_f.data(), true);
         std::vector<CreatureState> cs_mid(64u);
         s.d.check(s.d.download(cs_mid.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "wm dl mid");
         u64 spk_del0 = gpu.read_counters().total_spikes;
@@ -1970,8 +2038,8 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
         auto measure_cue = [&](bool is_v0) -> std::pair<double, double> {
             s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "ac m dl");
             auto pf = make_pulse(1.5f);
-            s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v0), is_v0 ? pf.data() : zero_f.data(), WORLD_CELLS * sizeof(float)), "ac mv0");
-            s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v1), is_v0 ? zero_f.data() : pf.data(), WORLD_CELLS * sizeof(float)), "ac mv1");
+            gpu.upload_acoust_band(1u, is_v0 ? pf.data() : zero_f.data(), false);
+            gpu.upload_acoust_band(2u, is_v0 ? zero_f.data() : pf.data(), false);
             s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_c), zero_f.data(), WORLD_CELLS * sizeof(float)), "ac mc");
             s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_d), zero_f.data(), WORLD_CELLS * sizeof(float)), "ac md");
             u64 s0 = gpu.read_counters().total_spikes;
@@ -1995,8 +2063,8 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             }
             s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "ac tr0u");
             auto p0 = make_pulse(1.6f), pfood = make_pulse(1.4f);
-            s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v0), p0.data(), WORLD_CELLS * sizeof(float)), "ac t0");
-            s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v1), zero_f.data(), WORLD_CELLS * sizeof(float)), "ac t0z");
+            gpu.upload_acoust_band(1u, p0.data(), false);
+            gpu.upload_acoust_band(2u, zero_f.data(), false);
             s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_c), pfood.data(), WORLD_CELLS * sizeof(float)), "ac t0f");
             s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_d), zero_f.data(), WORLD_CELLS * sizeof(float)), "ac t0d");
             for (u32 k = 0; k < 10u; ++k, ++sim_t) {
@@ -2014,8 +2082,8 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             }
             s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "ac tr1u");
             auto p1 = make_pulse(1.6f), ptox = make_pulse(0.35f); // Non-lethal aversive bitter cue -> crisp -TD!
-            s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v0), zero_f.data(), WORLD_CELLS * sizeof(float)), "ac t1z");
-            s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v1), p1.data(), WORLD_CELLS * sizeof(float)), "ac t1");
+            gpu.upload_acoust_band(1u, zero_f.data(), false);
+            gpu.upload_acoust_band(2u, p1.data(), false);
             s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_c), zero_f.data(), WORLD_CELLS * sizeof(float)), "ac t1f");
             s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_d), ptox.data(), WORLD_CELLS * sizeof(float)), "ac t1d");
             for (u32 k = 0; k < 8u; ++k, ++sim_t) {
@@ -2081,10 +2149,10 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_c), zero_f.data(), WORLD_CELLS * sizeof(float)), "sq s1c");
             s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_d), zero_f.data(), WORLD_CELLS * sizeof(float)), "sq s1d");
             for (u32 k = 0; k < 4u; ++k, ++sim_t) {
-                s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v0), order_01 ? pf.data() : zero_f.data(), WORLD_CELLS * sizeof(float)), "sq s1v0");
-                s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v1), order_01 ? zero_f.data() : pf.data(), WORLD_CELLS * sizeof(float)), "sq s1v1");
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v2), 0, WORLD_CELLS * sizeof(float)), "sq s1v2");
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_p), 0, WORLD_CELLS * sizeof(float)), "sq s1p");
+                gpu.upload_acoust_band(1u, order_01 ? pf.data() : zero_f.data(), false);
+                gpu.upload_acoust_band(2u, order_01 ? zero_f.data() : pf.data(), false);
+                gpu.upload_acoust_band(3u, nullptr, false);
+                gpu.upload_acoust_band(0u, nullptr, false);
                 gpu.step_brains(sim_t, abl); gpu.step_bodies(sim_t, seed, abl);
             }
             // Syllable 2 + optional reinforcement (8 ticks — measured strictly on the post-second-syllable window!)
@@ -2097,10 +2165,10 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             u64 s0 = gpu.read_counters().total_spikes;
             double mot_sum = 0.0, voc_sum = 0.0; u32 sample_n = 0u;
             for (u32 k = 0; k < 8u; ++k, ++sim_t) {
-                s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v0), order_01 ? zero_f.data() : pf2.data(), WORLD_CELLS * sizeof(float)), "sq s2v0");
-                s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v1), order_01 ? pf2.data() : zero_f.data(), WORLD_CELLS * sizeof(float)), "sq s2v1");
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v2), 0, WORLD_CELLS * sizeof(float)), "sq s2v2");
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_p), 0, WORLD_CELLS * sizeof(float)), "sq s2p");
+                gpu.upload_acoust_band(1u, order_01 ? zero_f.data() : pf2.data(), false);
+                gpu.upload_acoust_band(2u, order_01 ? pf2.data() : zero_f.data(), false);
+                gpu.upload_acoust_band(3u, nullptr, false);
+                gpu.upload_acoust_band(0u, nullptr, false);
                 if (k == 2u && (food_v > 0.0f || tox_v > 0.0f)) {
                     s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "sq rf d");
                     for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u) {
@@ -2124,10 +2192,10 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_c), zero_f.data(), WORLD_CELLS * sizeof(float)), "sq wzc");
             s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_d), zero_f.data(), WORLD_CELLS * sizeof(float)), "sq wzd");
             for (u32 k = 0; k < 4u; ++k, ++sim_t) {
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v0), 0, WORLD_CELLS * sizeof(float)), "sq wz0");
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v1), 0, WORLD_CELLS * sizeof(float)), "sq wz1");
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v2), 0, WORLD_CELLS * sizeof(float)), "sq wz2");
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_p), 0, WORLD_CELLS * sizeof(float)), "sq wzp");
+                gpu.upload_acoust_band(1u, nullptr, false);
+                gpu.upload_acoust_band(2u, nullptr, false);
+                gpu.upload_acoust_band(3u, nullptr, false);
+                gpu.upload_acoust_band(0u, nullptr, false);
                 gpu.step_brains(sim_t, abl); gpu.step_bodies(sim_t, seed, abl);
             }
             return {double(dspk) / 8.0, sample_n ? (mot_sum / double(sample_n)) : 0.0, sample_n ? (voc_sum / double(sample_n)) : 0.0};
@@ -2195,20 +2263,20 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_c), zero_f.data(), WORLD_CELLS * sizeof(float)), "s3 1c");
             s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_d), zero_f.data(), WORLD_CELLS * sizeof(float)), "s3 1d");
             for (u32 k = 0; k < 3u; ++k, ++sim_t) {
-                s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v0), fwd_012 ? pf.data() : zero_f.data(), WORLD_CELLS * sizeof(float)), "s3 1v0");
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v1), 0, WORLD_CELLS * sizeof(float)), "s3 1v1");
-                s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v2), fwd_012 ? zero_f.data() : pf.data(), WORLD_CELLS * sizeof(float)), "s3 1v2");
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_p), 0, WORLD_CELLS * sizeof(float)), "s3 1p");
+                gpu.upload_acoust_band(1u, fwd_012 ? pf.data() : zero_f.data(), false);
+                gpu.upload_acoust_band(2u, nullptr, false);
+                gpu.upload_acoust_band(3u, fwd_012 ? zero_f.data() : pf.data(), false);
+                gpu.upload_acoust_band(0u, nullptr, false);
                 gpu.step_brains(sim_t, abl); gpu.step_bodies(sim_t, seed, abl);
             }
             // Syllable 2 (3 ticks): v1 (common pivot syllable!)
             s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "s3 r2");
             auto pf2 = make_pulse(1.6f);
             for (u32 k = 0; k < 3u; ++k, ++sim_t) {
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v0), 0, WORLD_CELLS * sizeof(float)), "s3 2v0");
-                s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v1), pf2.data(), WORLD_CELLS * sizeof(float)), "s3 2v1");
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v2), 0, WORLD_CELLS * sizeof(float)), "s3 2v2");
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_p), 0, WORLD_CELLS * sizeof(float)), "s3 2p");
+                gpu.upload_acoust_band(1u, nullptr, false);
+                gpu.upload_acoust_band(2u, pf2.data(), false);
+                gpu.upload_acoust_band(3u, nullptr, false);
+                gpu.upload_acoust_band(0u, nullptr, false);
                 gpu.step_brains(sim_t, abl); gpu.step_bodies(sim_t, seed, abl);
             }
             // Syllable 3 + reinforcement (8 ticks): v2 if fwd else v0
@@ -2221,10 +2289,10 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             u64 s0 = gpu.read_counters().total_spikes;
             double mot_sum = 0.0, voc_sum = 0.0; u32 sn = 0u;
             for (u32 k = 0; k < 8u; ++k, ++sim_t) {
-                s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v0), fwd_012 ? zero_f.data() : pf3.data(), WORLD_CELLS * sizeof(float)), "s3 3v0");
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v1), 0, WORLD_CELLS * sizeof(float)), "s3 3v1");
-                s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v2), fwd_012 ? pf3.data() : zero_f.data(), WORLD_CELLS * sizeof(float)), "s3 3v2");
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_p), 0, WORLD_CELLS * sizeof(float)), "s3 3p");
+                gpu.upload_acoust_band(1u, fwd_012 ? zero_f.data() : pf3.data(), false);
+                gpu.upload_acoust_band(2u, nullptr, false);
+                gpu.upload_acoust_band(3u, fwd_012 ? pf3.data() : zero_f.data(), false);
+                gpu.upload_acoust_band(0u, nullptr, false);
                 if (k == 2u && (food_v > 0.0f || tox_v > 0.0f)) {
                     s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "s3 rf d");
                     for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u) {
@@ -2247,10 +2315,10 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_c), zero_f.data(), WORLD_CELLS * sizeof(float)), "s3 wzc");
             s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_d), zero_f.data(), WORLD_CELLS * sizeof(float)), "s3 wzd");
             for (u32 k = 0; k < 4u; ++k, ++sim_t) {
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v0), 0, WORLD_CELLS * sizeof(float)), "s3 wz0");
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v1), 0, WORLD_CELLS * sizeof(float)), "s3 wz1");
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v2), 0, WORLD_CELLS * sizeof(float)), "s3 wz2");
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_p), 0, WORLD_CELLS * sizeof(float)), "s3 wzp");
+                gpu.upload_acoust_band(1u, nullptr, false);
+                gpu.upload_acoust_band(2u, nullptr, false);
+                gpu.upload_acoust_band(3u, nullptr, false);
+                gpu.upload_acoust_band(0u, nullptr, false);
                 gpu.step_brains(sim_t, abl); gpu.step_bodies(sim_t, seed, abl);
             }
             return {double(dspk) / 8.0, sn ? (mot_sum / double(sn)) : 0.0, sn ? (voc_sum / double(sn)) : 0.0};
@@ -2319,20 +2387,20 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                 auto pf = make_pulse(1.6f);
                 // Syllable 1: v0 (3t) — anechoic per-tick wave dissipation (zero self-echo pileup!)
                 for (u32 k = 0; k < 3u; ++k, ++sim_t) {
-                    s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v0), pf.data(), WORLD_CELLS * sizeof(float)), "mmn 1v0");
-                    s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v1), 0, WORLD_CELLS * sizeof(float)), "mmn 1v1");
-                    s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v2), 0, WORLD_CELLS * sizeof(float)), "mmn 1v2");
-                    s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_p), 0, WORLD_CELLS * sizeof(float)), "mmn 1p");
+                    gpu.upload_acoust_band(1u, pf.data(), false);
+                    gpu.upload_acoust_band(2u, nullptr, false);
+                    gpu.upload_acoust_band(3u, nullptr, false);
+                    gpu.upload_acoust_band(0u, nullptr, false);
                     gpu.step_brains(sim_t, abl); gpu.step_bodies(sim_t, seed, abl);
                 }
                 // Syllable 2: v1 (3t)
                 s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "mmn r2");
                 auto pf2 = make_pulse(1.6f);
                 for (u32 k = 0; k < 3u; ++k, ++sim_t) {
-                    s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v0), 0, WORLD_CELLS * sizeof(float)), "mmn 2v0");
-                    s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v1), pf2.data(), WORLD_CELLS * sizeof(float)), "mmn 2v1");
-                    s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v2), 0, WORLD_CELLS * sizeof(float)), "mmn 2v2");
-                    s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_p), 0, WORLD_CELLS * sizeof(float)), "mmn 2p");
+                    gpu.upload_acoust_band(1u, nullptr, false);
+                    gpu.upload_acoust_band(2u, pf2.data(), false);
+                    gpu.upload_acoust_band(3u, nullptr, false);
+                    gpu.upload_acoust_band(0u, nullptr, false);
                     gpu.step_brains(sim_t, abl); gpu.step_bodies(sim_t, seed, abl);
                 }
                 // Syllable 3 (6t window): Expected v2, Oddball v0, or TRUE ANECHOIC Omission silence!
@@ -2340,21 +2408,21 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                 auto pf3 = make_pulse(1.6f);
                 u64 s0 = gpu.read_counters().total_spikes;
                 for (u32 k = 0; k < 6u; ++k, ++sim_t) {
-                    if (mode == 1) s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v0), pf3.data(), WORLD_CELLS * sizeof(float)), "mmn 3v0");
-                    else s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v0), 0, WORLD_CELLS * sizeof(float)), "mmn 3v0z");
-                    s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v1), 0, WORLD_CELLS * sizeof(float)), "mmn 3v1");
-                    if (mode == 0) s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v2), pf3.data(), WORLD_CELLS * sizeof(float)), "mmn 3v2");
-                    else s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v2), 0, WORLD_CELLS * sizeof(float)), "mmn 3v2z");
-                    s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_p), 0, WORLD_CELLS * sizeof(float)), "mmn 3p");
+                    if (mode == 1) gpu.upload_acoust_band(1u, pf3.data(), false);
+                    else gpu.upload_acoust_band(1u, nullptr, false);
+                    gpu.upload_acoust_band(2u, nullptr, false);
+                    if (mode == 0) gpu.upload_acoust_band(3u, pf3.data(), false);
+                    else gpu.upload_acoust_band(3u, nullptr, false);
+                    gpu.upload_acoust_band(0u, nullptr, false);
                     gpu.step_brains(sim_t, abl); gpu.step_bodies(sim_t, seed, abl);
                 }
                 u64 dspk = gpu.read_counters().total_spikes - s0;
                 // Quiet inter-cycle washout (3t — truly anechoic silence!)
                 for (u32 k = 0; k < 3u; ++k, ++sim_t) {
-                    s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v0), 0, WORLD_CELLS * sizeof(float)), "mmn w0");
-                    s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v1), 0, WORLD_CELLS * sizeof(float)), "mmn w1");
-                    s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v2), 0, WORLD_CELLS * sizeof(float)), "mmn w2");
-                    s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_p), 0, WORLD_CELLS * sizeof(float)), "mmn wp");
+                    gpu.upload_acoust_band(1u, nullptr, false);
+                    gpu.upload_acoust_band(2u, nullptr, false);
+                    gpu.upload_acoust_band(3u, nullptr, false);
+                    gpu.upload_acoust_band(0u, nullptr, false);
                     gpu.step_brains(sim_t, abl); gpu.step_bodies(sim_t, seed, abl);
                 }
                 return double(dspk) / 6.0;
@@ -2418,10 +2486,10 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_c), zero_f.data(), WORLD_CELLS * sizeof(float)), "zs 1c");
             s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_d), zero_f.data(), WORLD_CELLS * sizeof(float)), "zs 1d");
             for (u32 k = 0; k < 4u; ++k, ++sim_t) {
-                s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v0), is_02 ? pf1.data() : zero_f.data(), WORLD_CELLS * sizeof(float)), "zs 1v0");
-                s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v1), is_02 ? zero_f.data() : pf1.data(), WORLD_CELLS * sizeof(float)), "zs 1v1");
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v2), 0, WORLD_CELLS * sizeof(float)), "zs 1v2");
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_p), 0, WORLD_CELLS * sizeof(float)), "zs 1p");
+                gpu.upload_acoust_band(1u, is_02 ? pf1.data() : zero_f.data(), false);
+                gpu.upload_acoust_band(2u, is_02 ? zero_f.data() : pf1.data(), false);
+                gpu.upload_acoust_band(3u, nullptr, false);
+                gpu.upload_acoust_band(0u, nullptr, false);
                 gpu.step_brains(sim_t, abl); gpu.step_bodies(sim_t, seed, abl);
             }
             s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "zs c2");
@@ -2429,10 +2497,10 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             u64 s0 = gpu.read_counters().total_spikes;
             double mot_sum = 0.0, voc_sum = 0.0; u32 sn = 0u;
             for (u32 k = 0; k < 8u; ++k, ++sim_t) {
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v0), 0, WORLD_CELLS * sizeof(float)), "zs 2v0");
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v1), 0, WORLD_CELLS * sizeof(float)), "zs 2v1");
-                s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v2), pf2.data(), WORLD_CELLS * sizeof(float)), "zs 2v2");
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_p), 0, WORLD_CELLS * sizeof(float)), "zs 2p");
+                gpu.upload_acoust_band(1u, nullptr, false);
+                gpu.upload_acoust_band(2u, nullptr, false);
+                gpu.upload_acoust_band(3u, pf2.data(), false);
+                gpu.upload_acoust_band(0u, nullptr, false);
                 gpu.step_brains(sim_t, abl); gpu.step_bodies(sim_t, seed, abl);
                 if (k >= 2u) {
                     s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "zs m");
@@ -2445,10 +2513,10 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             }
             u64 dspk = gpu.read_counters().total_spikes - s0;
             for (u32 k = 0; k < 4u; ++k, ++sim_t) {
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v0), 0, WORLD_CELLS * sizeof(float)), "zs w0");
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v1), 0, WORLD_CELLS * sizeof(float)), "zs w1");
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v2), 0, WORLD_CELLS * sizeof(float)), "zs w2");
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_p), 0, WORLD_CELLS * sizeof(float)), "zs wp");
+                gpu.upload_acoust_band(1u, nullptr, false);
+                gpu.upload_acoust_band(2u, nullptr, false);
+                gpu.upload_acoust_band(3u, nullptr, false);
+                gpu.upload_acoust_band(0u, nullptr, false);
                 gpu.step_brains(sim_t, abl); gpu.step_bodies(sim_t, seed, abl);
             }
             return {double(dspk) / 8.0, sn ? (mot_sum / double(sn)) : 0.0, sn ? (voc_sum / double(sn)) : 0.0};
@@ -2465,9 +2533,9 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u) { cs[i].hp = 100.0f; if (cs[i].atp < 22.0f) { cs[i].atp = 22.0f; cs[i].prev_atp = 22.0f; } }
             s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "zs t0u");
             auto p0 = make_pulse(1.6f), pf = make_pulse(1.4f);
-            s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v0), p0.data(), WORLD_CELLS * sizeof(float)), "zs t0v0");
-            s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v1), zero_f.data(), WORLD_CELLS * sizeof(float)), "zs t0v1");
-            s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v2), zero_f.data(), WORLD_CELLS * sizeof(float)), "zs t0v2");
+            gpu.upload_acoust_band(1u, p0.data(), false);
+            gpu.upload_acoust_band(2u, zero_f.data(), false);
+            gpu.upload_acoust_band(3u, zero_f.data(), false);
             s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_c), pf.data(), WORLD_CELLS * sizeof(float)), "zs t0c");
             s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_d), zero_f.data(), WORLD_CELLS * sizeof(float)), "zs t0d");
             for (u32 k = 0; k < 8u; ++k, ++sim_t) {
@@ -2481,8 +2549,8 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             // Atomic v1 -> Toxin (-DA)
             s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "zs t1");
             auto p1 = make_pulse(1.6f), pt = make_pulse(0.32f);
-            s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v0), zero_f.data(), WORLD_CELLS * sizeof(float)), "zs t1v0");
-            s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v1), p1.data(), WORLD_CELLS * sizeof(float)), "zs t1v1");
+            gpu.upload_acoust_band(1u, zero_f.data(), false);
+            gpu.upload_acoust_band(2u, p1.data(), false);
             s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_c), zero_f.data(), WORLD_CELLS * sizeof(float)), "zs t1c");
             s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_d), pt.data(), WORLD_CELLS * sizeof(float)), "zs t1d");
             for (u32 k = 0; k < 8u; ++k, ++sim_t) {
@@ -2496,8 +2564,8 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             // Atomic v2 -> Neutral Social Cue
             s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "zs t2");
             auto p2 = make_pulse(1.6f);
-            s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v1), zero_f.data(), WORLD_CELLS * sizeof(float)), "zs t2v1");
-            s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v2), p2.data(), WORLD_CELLS * sizeof(float)), "zs t2v2");
+            gpu.upload_acoust_band(2u, zero_f.data(), false);
+            gpu.upload_acoust_band(3u, p2.data(), false);
             s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_d), zero_f.data(), WORLD_CELLS * sizeof(float)), "zs t2d");
             for (u32 k = 0; k < 6u; ++k, ++sim_t) { gpu.step_brains(sim_t, abl); gpu.step_bodies(sim_t, seed, abl); }
         }
@@ -2560,7 +2628,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
         std::vector<float> flat_t(WORLD_CELLS, 0.50f), flat_l(WORLD_CELLS, 0.70f), flat_w(WORLD_CELLS, 1.0f);
         std::vector<float> flat_ter(WORLD_CELLS, 1.1f), zero_f(WORLD_CELLS, 0.0f), flat_p(WORLD_CELLS, 1.6f);
         s.d.check(s.d.upload(DevicePtr(gpu.wb.temp), flat_t.data(), WORLD_CELLS * sizeof(float)), "qa t");
-        s.d.check(s.d.upload(DevicePtr(gpu.wb.light), flat_l.data(), WORLD_CELLS * sizeof(float)), "qa l");
+        gpu.upload_light(flat_l.data());
         s.d.check(s.d.upload(DevicePtr(gpu.wb.water), flat_w.data(), WORLD_CELLS * sizeof(float)), "qa w");
         s.d.check(s.d.upload(DevicePtr(gpu.wb.terrain), flat_ter.data(), WORLD_CELLS * sizeof(float)), "qa ter");
         s.d.check(s.d.zero(DevicePtr(gpu.wb.chem_b), 0, WORLD_CELLS * sizeof(float)), "qa cb");
@@ -2586,12 +2654,12 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "qa r ul");
             // Uniform anechoic acoustic room broadcast (zero undecayed self-echo pileup!)
             auto set_qa_aud = [&](int band) {
-                if (band == 0) s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v0), flat_p.data(), WORLD_CELLS * sizeof(float)), "qa v0");
-                else s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v0), 0, WORLD_CELLS * sizeof(float)), "qa v0z");
-                if (band == 1) s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v1), flat_p.data(), WORLD_CELLS * sizeof(float)), "qa v1");
-                else s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v1), 0, WORLD_CELLS * sizeof(float)), "qa v1z");
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v2), 0, WORLD_CELLS * sizeof(float)), "qa v2z");
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_p), 0, WORLD_CELLS * sizeof(float)), "qa pz");
+                if (band == 0) gpu.upload_acoust_band(1u, flat_p.data(), false);
+                else gpu.upload_acoust_band(1u, nullptr, false);
+                if (band == 1) gpu.upload_acoust_band(2u, flat_p.data(), false);
+                else gpu.upload_acoust_band(2u, nullptr, false);
+                gpu.upload_acoust_band(3u, nullptr, false);
+                gpu.upload_acoust_band(0u, nullptr, false);
             };
             for (u32 k = 0; k < 4u; ++k, ++sim_t) { set_qa_aud(is_q1 ? 0 : 1); gpu.step_brains(sim_t, abl); gpu.step_bodies(sim_t, seed, abl); }
 
@@ -2695,7 +2763,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
         std::vector<float> flat_ter(WORLD_CELLS, 1.1f), zero_f(WORLD_CELLS, 0.0f), flat_p(WORLD_CELLS, 1.6f);
         std::vector<u8> flat_mat(WORLD_CELLS, MAT_LOAM);
         s.d.check(s.d.upload(DevicePtr(gpu.wb.temp), flat_t.data(), WORLD_CELLS * sizeof(float)), "pt t");
-        s.d.check(s.d.upload(DevicePtr(gpu.wb.light), flat_l.data(), WORLD_CELLS * sizeof(float)), "pt l");
+        gpu.upload_light(flat_l.data());
         s.d.check(s.d.upload(DevicePtr(gpu.wb.water), flat_w.data(), WORLD_CELLS * sizeof(float)), "pt w");
         s.d.check(s.d.upload(DevicePtr(gpu.wb.terrain), flat_ter.data(), WORLD_CELLS * sizeof(float)), "pt ter");
         s.d.check(s.d.upload(DevicePtr(gpu.wb.material), flat_mat.data(), WORLD_CELLS * sizeof(u8)), "pt mat");
@@ -2703,7 +2771,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
         s.d.check(s.d.zero(DevicePtr(gpu.wb.chem_b), 0, WORLD_CELLS * sizeof(float)), "pt cb");
         s.d.check(s.d.zero(DevicePtr(gpu.wb.chem_c), 0, WORLD_CELLS * sizeof(float)), "pt cc");
         s.d.check(s.d.zero(DevicePtr(gpu.wb.chem_d), 0, WORLD_CELLS * sizeof(float)), "pt cd");
-        s.d.check(s.d.zero(DevicePtr(gpu.wb.tile_obj_id), 0, WORLD_CELLS * sizeof(u32)), "pt oid");
+        s.d.check(s.d.zero(DevicePtr(gpu.wb.tile_obj_id), 0, WORLD_CELLS * sizeof(u16)), "pt oid");
 
         std::vector<CreatureState> cs(64u);
         s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "pt dl");
@@ -2741,18 +2809,18 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             }
             s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "pt r ul");
             s.d.check(s.d.upload(DevicePtr(gpu.wb.temp), flat_t.data(), WORLD_CELLS * sizeof(float)), "pt rt");
-            s.d.check(s.d.upload(DevicePtr(gpu.wb.light), flat_l.data(), WORLD_CELLS * sizeof(float)), "pt rl");
+            gpu.upload_light(flat_l.data());
             auto set_pt_plane = [&](int band) {
                 const float *v0d = (band == 0) ? flat_p.data() : zero_f.data();
                 const float *v1d = (band == 1) ? flat_p.data() : zero_f.data();
-                s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v0), v0d, WORLD_CELLS * sizeof(float)), "pt v0");
-                s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v0_prev), v0d, WORLD_CELLS * sizeof(float)), "pt v0p");
-                s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v1), v1d, WORLD_CELLS * sizeof(float)), "pt v1");
-                s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v1_prev), v1d, WORLD_CELLS * sizeof(float)), "pt v1p");
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v2), 0, WORLD_CELLS * sizeof(float)), "pt v2");
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v2_prev), 0, WORLD_CELLS * sizeof(float)), "pt v2p");
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_p), 0, WORLD_CELLS * sizeof(float)), "pt p");
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_prev), 0, WORLD_CELLS * sizeof(float)), "pt pp");
+                gpu.upload_acoust_band(1u, v0d, false);
+                gpu.upload_acoust_band(1u, v0d, true);
+                gpu.upload_acoust_band(2u, v1d, false);
+                gpu.upload_acoust_band(2u, v1d, true);
+                gpu.upload_acoust_band(3u, nullptr, false);
+                gpu.upload_acoust_band(3u, nullptr, true);
+                gpu.upload_acoust_band(0u, nullptr, false);
+                gpu.upload_acoust_band(0u, nullptr, true);
             };
             // Phase 1 (4 ticks): Uniform plane wave (lap==0 -> zero box diffraction!) initializes Syl 1 ONCE, then propagates live!
             set_pt_plane(is_q1 ? 0 : 1);
@@ -2871,7 +2939,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
         std::vector<float> flat_t(WORLD_CELLS, 0.50f), flat_l(WORLD_CELLS, 0.70f), dark_l(WORLD_CELLS, 0.04f);
         std::vector<float> flat_w(WORLD_CELLS, 1.0f), flat_ter(WORLD_CELLS, 1.1f), zero_f(WORLD_CELLS, 0.0f), flat_p(WORLD_CELLS, 1.6f);
         s.d.check(s.d.upload(DevicePtr(gpu.wb.temp), flat_t.data(), WORLD_CELLS * sizeof(float)), "dm t");
-        s.d.check(s.d.upload(DevicePtr(gpu.wb.light), flat_l.data(), WORLD_CELLS * sizeof(float)), "dm l");
+        gpu.upload_light(flat_l.data());
         s.d.check(s.d.upload(DevicePtr(gpu.wb.water), flat_w.data(), WORLD_CELLS * sizeof(float)), "dm w");
         s.d.check(s.d.upload(DevicePtr(gpu.wb.terrain), flat_ter.data(), WORLD_CELLS * sizeof(float)), "dm ter");
         s.d.check(s.d.zero(DevicePtr(gpu.wb.chem_b), 0, WORLD_CELLS * sizeof(float)), "dm cb");
@@ -2889,12 +2957,12 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
 
         u32 sim_t = 0u;
         auto set_dm_aud = [&](int band) {
-            if (band == 0) s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v0), flat_p.data(), WORLD_CELLS * sizeof(float)), "dm v0");
-            else s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v0), 0, WORLD_CELLS * sizeof(float)), "dm v0z");
-            if (band == 1) s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v1), flat_p.data(), WORLD_CELLS * sizeof(float)), "dm v1");
-            else s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v1), 0, WORLD_CELLS * sizeof(float)), "dm v1z");
-            s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v2), 0, WORLD_CELLS * sizeof(float)), "dm v2z");
-            s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_p), 0, WORLD_CELLS * sizeof(float)), "dm pz");
+            if (band == 0) gpu.upload_acoust_band(1u, flat_p.data(), false);
+            else gpu.upload_acoust_band(1u, nullptr, false);
+            if (band == 1) gpu.upload_acoust_band(2u, flat_p.data(), false);
+            else gpu.upload_acoust_band(2u, nullptr, false);
+            gpu.upload_acoust_band(3u, nullptr, false);
+            gpu.upload_acoust_band(0u, nullptr, false);
         };
         // 6 live operant training trials teaching Q1=(v0->v1)->v2, Q2=(v1->v0)->v0
         for (u32 tr = 0; tr < 12u; ++tr) {
@@ -2935,7 +3003,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
         std::vector<u8> all_rings(size_t(gpu.max_layers) * TISSUE_CELLS);
         auto eval_dark_delay = [&](bool is_q1, std::vector<float> &cue_vec, std::vector<float> &pop_vec) -> std::tuple<double, double, double, double> {
             // 10-tick truly anechoic silent washout so trials start from identical quiet baseline
-            s.d.check(s.d.upload(DevicePtr(gpu.wb.light), dark_l.data(), WORLD_CELLS * sizeof(float)), "dm dlgt");
+            gpu.upload_light(dark_l.data());
             for (u32 k = 0; k < 10u; ++k, ++sim_t) { set_dm_aud(-1); gpu.step_brains(sim_t, abl); gpu.step_bodies(sim_t, seed, abl); }
             s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "dm ed dl");
             for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u) {
@@ -3133,21 +3201,21 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             }
             s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "cx r ul");
             auto set_cx_aud = [&](int band, bool with_p) {
-                if (band == 0) s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v0), flat_p.data(), WORLD_CELLS * sizeof(float)), "cx v0");
-                else s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v0), 0, WORLD_CELLS * sizeof(float)), "cx v0z");
-                if (band == 1) s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v1), flat_p.data(), WORLD_CELLS * sizeof(float)), "cx v1");
-                else s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v1), 0, WORLD_CELLS * sizeof(float)), "cx v1z");
-                if (band == 2) s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v2), flat_p.data(), WORLD_CELLS * sizeof(float)), "cx v2");
-                else s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v2), 0, WORLD_CELLS * sizeof(float)), "cx v2z");
-                if (with_p) s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_p), flat_p.data(), WORLD_CELLS * sizeof(float)), "cx p");
-                else s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_p), 0, WORLD_CELLS * sizeof(float)), "cx pz");
+                if (band == 0) gpu.upload_acoust_band(1u, flat_p.data(), false);
+                else gpu.upload_acoust_band(1u, nullptr, false);
+                if (band == 1) gpu.upload_acoust_band(2u, flat_p.data(), false);
+                else gpu.upload_acoust_band(2u, nullptr, false);
+                if (band == 2) gpu.upload_acoust_band(3u, flat_p.data(), false);
+                else gpu.upload_acoust_band(3u, nullptr, false);
+                if (with_p) gpu.upload_acoust_band(0u, flat_p.data(), false);
+                else gpu.upload_acoust_band(0u, nullptr, false);
             };
             // Turn 1: Context A (sunlit bright + v0) vs Context B (dark + predator rumble acoust_p + v2) for 5 ticks!
-            s.d.check(s.d.upload(DevicePtr(gpu.wb.light), is_ctx_a ? bright_l.data() : dark_l.data(), WORLD_CELLS * sizeof(float)), "cx 1l");
+            gpu.upload_light(is_ctx_a ? bright_l.data() : dark_l.data());
             for (u32 k = 0; k < 5u; ++k, ++sim_t) { set_cx_aud(is_ctx_a ? 0 : 2, !is_ctx_a); gpu.step_brains(sim_t, abl); gpu.step_bodies(sim_t, seed, abl); }
 
             // Pitch-black TRUE ANECHOIC silent working-memory delay (10 ticks — ALL cues extinguished!)
-            s.d.check(s.d.upload(DevicePtr(gpu.wb.light), dark_l.data(), WORLD_CELLS * sizeof(float)), "cx dl");
+            gpu.upload_light(dark_l.data());
             for (u32 k = 0; k < CTX_DELAY; ++k, ++sim_t) { set_cx_aud(-1, false); gpu.step_brains(sim_t, abl); gpu.step_bodies(sim_t, seed, abl); }
 
             // Turn 2: IDENTICAL acoustic question `v1` in BOTH contexts! (Ctx A -> Left syrinx v0, Ctx B -> Right syrinx v2)
@@ -3274,16 +3342,16 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             }
             s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "nm r ul");
             auto set_nm_aud = [&](int band, bool with_p) {
-                if (band == 0) s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v0), flat_p.data(), WORLD_CELLS * sizeof(float)), "nm v0");
-                else s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v0), 0, WORLD_CELLS * sizeof(float)), "nm v0z");
-                if (band == 1) s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v1), flat_p.data(), WORLD_CELLS * sizeof(float)), "nm v1");
-                else s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v1), 0, WORLD_CELLS * sizeof(float)), "nm v1z");
-                if (band == 2) s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v2), flat_p.data(), WORLD_CELLS * sizeof(float)), "nm v2");
-                else s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v2), 0, WORLD_CELLS * sizeof(float)), "nm v2z");
-                if (with_p) s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_p), flat_p.data(), WORLD_CELLS * sizeof(float)), "nm ap");
-                else s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_p), 0, WORLD_CELLS * sizeof(float)), "nm apz");
+                if (band == 0) gpu.upload_acoust_band(1u, flat_p.data(), false);
+                else gpu.upload_acoust_band(1u, nullptr, false);
+                if (band == 1) gpu.upload_acoust_band(2u, flat_p.data(), false);
+                else gpu.upload_acoust_band(2u, nullptr, false);
+                if (band == 2) gpu.upload_acoust_band(3u, flat_p.data(), false);
+                else gpu.upload_acoust_band(3u, nullptr, false);
+                if (with_p) gpu.upload_acoust_band(0u, flat_p.data(), false);
+                else gpu.upload_acoust_band(0u, nullptr, false);
             };
-            s.d.check(s.d.upload(DevicePtr(gpu.wb.light), (cid_c == 0u ? l_hi : (cid_c == 1u ? l_dark : l_mid)).data(), WORLD_CELLS * sizeof(float)), "nm l");
+            gpu.upload_light((cid_c == 0u ? l_hi : (cid_c == 1u ? l_dark : l_mid)).data());
             s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_c), (cid_c == 0u ? c_hi : zero_f).data(), WORLD_CELLS * sizeof(float)), "nm cc");
             s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_a), (cid_c == 2u ? c_hi : zero_f).data(), WORLD_CELLS * sizeof(float)), "nm ca");
             u32 sn = 0u, hits = 0u;
@@ -3410,17 +3478,17 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             std::vector<int> w1_v(64u, -1), w2_v(64u, -1);
 
             auto set_p2_aud = [&](int band, bool with_p) {
-                if (band == 0) s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v0), flat_p.data(), WORLD_CELLS * sizeof(float)), "p2 v0");
-                else s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v0), 0, WORLD_CELLS * sizeof(float)), "p2 v0z");
-                if (band == 1) s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v1), flat_p.data(), WORLD_CELLS * sizeof(float)), "p2 v1");
-                else s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v1), 0, WORLD_CELLS * sizeof(float)), "p2 v1z");
-                if (band == 2) s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v2), flat_p.data(), WORLD_CELLS * sizeof(float)), "p2 v2");
-                else s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v2), 0, WORLD_CELLS * sizeof(float)), "p2 v2z");
-                if (with_p) s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_p), flat_p.data(), WORLD_CELLS * sizeof(float)), "p2 p");
-                else s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_p), 0, WORLD_CELLS * sizeof(float)), "p2 pz");
+                if (band == 0) gpu.upload_acoust_band(1u, flat_p.data(), false);
+                else gpu.upload_acoust_band(1u, nullptr, false);
+                if (band == 1) gpu.upload_acoust_band(2u, flat_p.data(), false);
+                else gpu.upload_acoust_band(2u, nullptr, false);
+                if (band == 2) gpu.upload_acoust_band(3u, flat_p.data(), false);
+                else gpu.upload_acoust_band(3u, nullptr, false);
+                if (with_p) gpu.upload_acoust_band(0u, flat_p.data(), false);
+                else gpu.upload_acoust_band(0u, nullptr, false);
             };
             // Window 1 (ticks 0..4): Grounded Concept Context (A = Sunlit Food + v0, B = Dark Rumble + v2) -> produce Syl 1!
-            s.d.check(s.d.upload(DevicePtr(gpu.wb.light), (is_a ? l_hi : l_dark).data(), WORLD_CELLS * sizeof(float)), "p2 1l");
+            gpu.upload_light((is_a ? l_hi : l_dark).data());
             s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_c), (is_a ? c_hi : zero_f).data(), WORLD_CELLS * sizeof(float)), "p2 1c");
             for (u32 k = 0; k < 5u; ++k, ++sim_t) {
                 set_p2_aud(is_a ? 0 : 2, !is_a);
@@ -3451,7 +3519,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                 cs[i].atp = 24.0f; cs[i].prev_atp = 24.0f; cs[i].last_d_atp = 0.0f;
             }
             s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "p2 2ul");
-            s.d.check(s.d.upload(DevicePtr(gpu.wb.light), l_dark.data(), WORLD_CELLS * sizeof(float)), "p2 2l");
+            gpu.upload_light(l_dark.data());
             s.d.check(s.d.zero(DevicePtr(gpu.wb.chem_c), 0, WORLD_CELLS * sizeof(float)), "p2 2c");
             for (u32 k = 0; k < 5u; ++k, ++sim_t) {
                 set_p2_aud(1, false);
@@ -3551,12 +3619,12 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
         s.d.check(s.d.upload(DevicePtr(gpu.wb.temp), flat_t.data(), WORLD_CELLS * sizeof(float)), "ic t");
         s.d.check(s.d.upload(DevicePtr(gpu.wb.water), flat_w.data(), WORLD_CELLS * sizeof(float)), "ic w");
         s.d.check(s.d.upload(DevicePtr(gpu.wb.terrain), flat_ter.data(), WORLD_CELLS * sizeof(float)), "ic ter");
-        s.d.check(s.d.upload(DevicePtr(gpu.wb.light), flat_l.data(), WORLD_CELLS * sizeof(float)), "ic l");
+        gpu.upload_light(flat_l.data());
         s.d.check(s.d.zero(DevicePtr(gpu.wb.chem_b), 0, WORLD_CELLS * sizeof(float)), "ic cb");
         s.d.check(s.d.zero(DevicePtr(gpu.wb.chem_c), 0, WORLD_CELLS * sizeof(float)), "ic cc");
         s.d.check(s.d.zero(DevicePtr(gpu.wb.chem_d), 0, WORLD_CELLS * sizeof(float)), "ic cd");
-        s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_p), 0, WORLD_CELLS * sizeof(float)), "ic ap");
-        s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v1), 0, WORLD_CELLS * sizeof(float)), "ic v1");
+        gpu.upload_acoust_band(0u, nullptr, false);
+        gpu.upload_acoust_band(2u, nullptr, false);
 
         std::vector<CreatureState> cs(64u);
         s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "ic dl");
@@ -3584,13 +3652,13 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "ic r ul");
 
             auto set_ic_aud = [&](int band) {
-                if (band == 0) s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v0), flat_p.data(), WORLD_CELLS * sizeof(float)), "ic v0");
-                else s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v0), 0, WORLD_CELLS * sizeof(float)), "ic v0z");
-                if (band == 1) s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v1), flat_p.data(), WORLD_CELLS * sizeof(float)), "ic v1");
-                else s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v1), 0, WORLD_CELLS * sizeof(float)), "ic v1z");
-                if (band == 2) s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v2), flat_p.data(), WORLD_CELLS * sizeof(float)), "ic v2");
-                else s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v2), 0, WORLD_CELLS * sizeof(float)), "ic v2z");
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_p), 0, WORLD_CELLS * sizeof(float)), "ic pz");
+                if (band == 0) gpu.upload_acoust_band(1u, flat_p.data(), false);
+                else gpu.upload_acoust_band(1u, nullptr, false);
+                if (band == 1) gpu.upload_acoust_band(2u, flat_p.data(), false);
+                else gpu.upload_acoust_band(2u, nullptr, false);
+                if (band == 2) gpu.upload_acoust_band(3u, flat_p.data(), false);
+                else gpu.upload_acoust_band(3u, nullptr, false);
+                gpu.upload_acoust_band(0u, nullptr, false);
             };
             // Syllable 1 (4 ticks): v0 for GO, v2 for HALT
             for (u32 k = 0; k < 4u; ++k, ++sim_t) { set_ic_aud(is_go ? 0 : 2); gpu.step_brains(sim_t, abl); gpu.step_bodies(sim_t, seed, abl); }
@@ -3726,15 +3794,15 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                 for (u32 i = 0; i < 64u; ++i) wv[wi][i] = -1;
 
             auto set_p3_aud = [&](int band, float p_amp) {
-                if (band == 0) s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v0), flat_p.data(), WORLD_CELLS * sizeof(float)), "p3 v0");
-                else s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v0), 0, WORLD_CELLS * sizeof(float)), "p3 v0z");
-                if (band == 1) s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v1), flat_p.data(), WORLD_CELLS * sizeof(float)), "p3 v1");
-                else s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v1), 0, WORLD_CELLS * sizeof(float)), "p3 v1z");
-                if (band == 2) s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v2), flat_p.data(), WORLD_CELLS * sizeof(float)), "p3 v2");
-                else s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v2), 0, WORLD_CELLS * sizeof(float)), "p3 v2z");
-                if (p_amp > 1.2f) s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_p), flat_p.data(), WORLD_CELLS * sizeof(float)), "p3 p");
-                else if (p_amp > 0.2f) s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_p), flat_p_soft.data(), WORLD_CELLS * sizeof(float)), "p3 ps");
-                else s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_p), 0, WORLD_CELLS * sizeof(float)), "p3 pz");
+                if (band == 0) gpu.upload_acoust_band(1u, flat_p.data(), false);
+                else gpu.upload_acoust_band(1u, nullptr, false);
+                if (band == 1) gpu.upload_acoust_band(2u, flat_p.data(), false);
+                else gpu.upload_acoust_band(2u, nullptr, false);
+                if (band == 2) gpu.upload_acoust_band(3u, flat_p.data(), false);
+                else gpu.upload_acoust_band(3u, nullptr, false);
+                if (p_amp > 1.2f) gpu.upload_acoust_band(0u, flat_p.data(), false);
+                else if (p_amp > 0.2f) gpu.upload_acoust_band(0u, flat_p_soft.data(), false);
+                else gpu.upload_acoust_band(0u, nullptr, false);
             };
 
             for (int wi = 0; wi < 3; ++wi) {
@@ -3745,10 +3813,10 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                 }
                 s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "p3 wul");
                 if (wi == 0) {
-                    s.d.check(s.d.upload(DevicePtr(gpu.wb.light), (is_x ? l_hi : l_dark).data(), WORLD_CELLS * sizeof(float)), "p3 1l");
+                    gpu.upload_light((is_x ? l_hi : l_dark).data());
                     s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_c), (is_x ? c_hi : zero_f).data(), WORLD_CELLS * sizeof(float)), "p3 1c");
                 } else {
-                    s.d.check(s.d.upload(DevicePtr(gpu.wb.light), l_dark.data(), WORLD_CELLS * sizeof(float)), "p3 dl");
+                    gpu.upload_light(l_dark.data());
                     s.d.check(s.d.zero(DevicePtr(gpu.wb.chem_c), 0, WORLD_CELLS * sizeof(float)), "p3 dc");
                 }
                 for (u32 k = 0; k < 5u; ++k, ++sim_t) {
@@ -3875,14 +3943,14 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
         u32 sim_t = 0u;
         std::vector<double> base_act(64u, 0.14);
         auto set_g18_aud = [&](int band, bool with_p) {
-            if (band == 0) s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v0), flat_p.data(), WORLD_CELLS * sizeof(float)), "g18 v0");
-            else s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v0), 0, WORLD_CELLS * sizeof(float)), "g18 v0z");
-            if (band == 1) s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v1), flat_p.data(), WORLD_CELLS * sizeof(float)), "g18 v1");
-            else s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v1), 0, WORLD_CELLS * sizeof(float)), "g18 v1z");
-            if (band == 2) s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v2), flat_p.data(), WORLD_CELLS * sizeof(float)), "g18 v2");
-            else s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v2), 0, WORLD_CELLS * sizeof(float)), "g18 v2z");
-            if (with_p) s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_p), flat_p.data(), WORLD_CELLS * sizeof(float)), "g18 ap");
-            else s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_p), 0, WORLD_CELLS * sizeof(float)), "g18 apz");
+            if (band == 0) gpu.upload_acoust_band(1u, flat_p.data(), false);
+            else gpu.upload_acoust_band(1u, nullptr, false);
+            if (band == 1) gpu.upload_acoust_band(2u, flat_p.data(), false);
+            else gpu.upload_acoust_band(2u, nullptr, false);
+            if (band == 2) gpu.upload_acoust_band(3u, flat_p.data(), false);
+            else gpu.upload_acoust_band(3u, nullptr, false);
+            if (with_p) gpu.upload_acoust_band(0u, flat_p.data(), false);
+            else gpu.upload_acoust_band(0u, nullptr, false);
         };
 
         auto run_g18 = [&](bool is_food, bool with_v_audio, u32 dark_delay, bool tutor_da,
@@ -3897,7 +3965,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "g18 rul");
 
             // Phase 1: Concept presentation (training uses multimodal audio+sensory; zero-shot test uses ZERO v0/v2 audio!)
-            s.d.check(s.d.upload(DevicePtr(gpu.wb.light), (is_food ? l_hi : l_dark).data(), WORLD_CELLS * sizeof(float)), "g18 l1");
+            gpu.upload_light((is_food ? l_hi : l_dark).data());
             s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_c), (is_food ? c_hi : zero_f).data(), WORLD_CELLS * sizeof(float)), "g18 c1");
             for (u32 k = 0; k < 5u; ++k, ++sim_t) {
                 set_g18_aud(with_v_audio ? (is_food ? 0 : 2) : -1, !is_food);
@@ -3905,7 +3973,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             }
 
             // Phase 2: Held-out pitch-black silent working-memory delay (0t in training, 8t in unseen zero-shot test!)
-            s.d.check(s.d.upload(DevicePtr(gpu.wb.light), l_dark.data(), WORLD_CELLS * sizeof(float)), "g18 ld");
+            gpu.upload_light(l_dark.data());
             s.d.check(s.d.zero(DevicePtr(gpu.wb.chem_c), 0, WORLD_CELLS * sizeof(float)), "g18 cdz");
             for (u32 k = 0; k < dark_delay; ++k, ++sim_t) {
                 set_g18_aud(-1, false);
@@ -4044,15 +4112,15 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
         u32 sim_t = 0u;
         std::vector<u8> all_rings(size_t(gpu.max_layers) * TISSUE_CELLS);
         auto set_e19_aud = [&](int band, float p_amp) {
-            if (band == 0) s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v0), flat_p.data(), WORLD_CELLS * sizeof(float)), "e19 v0");
-            else s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v0), 0, WORLD_CELLS * sizeof(float)), "e19 v0z");
-            if (band == 1) s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v1), flat_p.data(), WORLD_CELLS * sizeof(float)), "e19 v1");
-            else s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v1), 0, WORLD_CELLS * sizeof(float)), "e19 v1z");
-            if (band == 2) s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v2), flat_p.data(), WORLD_CELLS * sizeof(float)), "e19 v2");
-            else s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v2), 0, WORLD_CELLS * sizeof(float)), "e19 v2z");
-            if (p_amp > 1.2f) s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_p), flat_p.data(), WORLD_CELLS * sizeof(float)), "e19 p");
-            else if (p_amp > 0.2f) s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_p), dist_p.data(), WORLD_CELLS * sizeof(float)), "e19 pd");
-            else s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_p), 0, WORLD_CELLS * sizeof(float)), "e19 pz");
+            if (band == 0) gpu.upload_acoust_band(1u, flat_p.data(), false);
+            else gpu.upload_acoust_band(1u, nullptr, false);
+            if (band == 1) gpu.upload_acoust_band(2u, flat_p.data(), false);
+            else gpu.upload_acoust_band(2u, nullptr, false);
+            if (band == 2) gpu.upload_acoust_band(3u, flat_p.data(), false);
+            else gpu.upload_acoust_band(3u, nullptr, false);
+            if (p_amp > 1.2f) gpu.upload_acoust_band(0u, flat_p.data(), false);
+            else if (p_amp > 0.2f) gpu.upload_acoust_band(0u, dist_p.data(), false);
+            else gpu.upload_acoust_band(0u, nullptr, false);
         };
 
         auto run_e19 = [&](bool is_a, bool tutor_da, std::vector<float> *pop_vec) -> double {
@@ -4064,7 +4132,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "e19 rul");
 
             // Phase 1 (4t): Episode Encoding (A = Sunlit Food + v0, B = Dark Rumble + v2)
-            s.d.check(s.d.upload(DevicePtr(gpu.wb.light), (is_a ? l_hi : l_dark).data(), WORLD_CELLS * sizeof(float)), "e19 l1");
+            gpu.upload_light((is_a ? l_hi : l_dark).data());
             s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_c), (is_a ? c_hi : zero_f).data(), WORLD_CELLS * sizeof(float)), "e19 c1");
             for (u32 k = 0; k < 4u; ++k, ++sim_t) {
                 set_e19_aud(is_a ? 0 : 2, is_a ? 0.0f : 1.6f);
@@ -4072,7 +4140,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             }
 
             // Phase 2 (8t): IDENTICAL ACTIVE SENSORY DISTRACTOR (mid-light + v1 chatter + rumble — tests PFC interference resistance!)
-            s.d.check(s.d.upload(DevicePtr(gpu.wb.light), l_mid.data(), WORLD_CELLS * sizeof(float)), "e19 lm");
+            gpu.upload_light(l_mid.data());
             s.d.check(s.d.zero(DevicePtr(gpu.wb.chem_c), 0, WORLD_CELLS * sizeof(float)), "e19 cmz");
             if (pop_vec) pop_vec->assign(64u * 4u * TISSUE_CELLS, 0.0f);
             for (u32 k = 0; k < 8u; ++k, ++sim_t) {
@@ -4094,7 +4162,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             }
 
             // Phase 3 (6t): IDENTICAL Dark Query `v1` -> Recall Episode A (`v0`) vs Episode B (`v2`)!
-            s.d.check(s.d.upload(DevicePtr(gpu.wb.light), l_dark.data(), WORLD_CELLS * sizeof(float)), "e19 ld");
+            gpu.upload_light(l_dark.data());
             u32 want_b = is_a ? 0u : 2u;
             std::vector<u8> rew(64u, 0u);
             std::vector<int> out_v(64u, -1);
@@ -4227,19 +4295,19 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             // Item 0 (A = High): bright sun + chem_c + v0
             // Item 1 (B = Mid):  warm mid-light + chem_a + v1
             // Item 2 (C = Low):  dark + predator rumble + v2
-            s.d.check(s.d.upload(DevicePtr(gpu.wb.light), (item == 0 ? l_hi : (item == 1 ? l_mid : l_dark)).data(), WORLD_CELLS * sizeof(float)), "t20 l");
+            gpu.upload_light((item == 0 ? l_hi : (item == 1 ? l_mid : l_dark)).data());
             s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_c), (item == 0 ? c_hi : zero_f).data(), WORLD_CELLS * sizeof(float)), "t20 cc");
             s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_a), (item == 1 ? a_hi : zero_f).data(), WORLD_CELLS * sizeof(float)), "t20 ca");
-            if (item == 0) s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v0), flat_p.data(), WORLD_CELLS * sizeof(float)), "t20 v0");
-            else s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v0), 0, WORLD_CELLS * sizeof(float)), "t20 v0z");
-            if (item == 1) s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v1), flat_p.data(), WORLD_CELLS * sizeof(float)), "t20 v1");
-            else s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v1), 0, WORLD_CELLS * sizeof(float)), "t20 v1z");
+            if (item == 0) gpu.upload_acoust_band(1u, flat_p.data(), false);
+            else gpu.upload_acoust_band(1u, nullptr, false);
+            if (item == 1) gpu.upload_acoust_band(2u, flat_p.data(), false);
+            else gpu.upload_acoust_band(2u, nullptr, false);
             if (item == 2) {
-                s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v2), flat_p.data(), WORLD_CELLS * sizeof(float)), "t20 v2");
-                s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_p), flat_p.data(), WORLD_CELLS * sizeof(float)), "t20 ap");
+                gpu.upload_acoust_band(3u, flat_p.data(), false);
+                gpu.upload_acoust_band(0u, flat_p.data(), false);
             } else {
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_v2), 0, WORLD_CELLS * sizeof(float)), "t20 v2z");
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.acoust_p), 0, WORLD_CELLS * sizeof(float)), "t20 apz");
+                gpu.upload_acoust_band(3u, nullptr, false);
+                gpu.upload_acoust_band(0u, nullptr, false);
             }
         };
 
@@ -4365,13 +4433,13 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             auto set_cue = [&](int kind) {
                 // 0=neutral corridor, 1=Cue A (subgoal), 2=Cue B (goal), 3=Cue X (distractor)
                 const auto &lf = (kind == 1 || kind == 2) ? l_hi : (kind == 3 ? l_dark : l_mid);
-                s.d.check(s.d.upload(DevicePtr(gpu.wb.light), lf.data(), WORLD_CELLS * sizeof(float)), "t21 l");
+                gpu.upload_light(lf.data());
                 s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_a), (kind == 1 ? a_hi : zero_f).data(), WORLD_CELLS * sizeof(float)), "t21 ca");
                 s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_c), (kind == 2 ? c_hi : zero_f).data(), WORLD_CELLS * sizeof(float)), "t21 cc");
                 s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_d), (kind == 3 ? d_mild : zero_f).data(), WORLD_CELLS * sizeof(float)), "t21 cd");
-                s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v0), (kind == 1 ? v_hi : zero_f).data(), WORLD_CELLS * sizeof(float)), "t21 v0");
-                s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v1), (kind == 2 ? v_hi : zero_f).data(), WORLD_CELLS * sizeof(float)), "t21 v1");
-                s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust_v2), (kind == 3 ? v_hi : zero_f).data(), WORLD_CELLS * sizeof(float)), "t21 v2");
+                gpu.upload_acoust_band(1u, (kind == 1 ? v_hi : zero_f).data(), false);
+                gpu.upload_acoust_band(2u, (kind == 2 ? v_hi : zero_f).data(), false);
+                gpu.upload_acoust_band(3u, (kind == 3 ? v_hi : zero_f).data(), false);
             };
 
             auto eval_cue_v = [&](int cue_kind) -> double {
@@ -4479,7 +4547,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             s.d.check(s.d.upload(DevicePtr(gpu.wb.temp), flat_t.data(), WORLD_CELLS * sizeof(float)), "t22 t");
             s.d.check(s.d.upload(DevicePtr(gpu.wb.water), flat_w.data(), WORLD_CELLS * sizeof(float)), "t22 w");
             s.d.check(s.d.upload(DevicePtr(gpu.wb.terrain), flat_ter.data(), WORLD_CELLS * sizeof(float)), "t22 ter");
-            s.d.check(s.d.upload(DevicePtr(gpu.wb.light), flat_l.data(), WORLD_CELLS * sizeof(float)), "t22 l");
+            gpu.upload_light(flat_l.data());
             s.d.check(s.d.zero(DevicePtr(gpu.wb.chem_b), 0, WORLD_CELLS * sizeof(float)), "t22 cb");
             s.d.check(s.d.zero(DevicePtr(gpu.wb.chem_d), 0, WORLD_CELLS * sizeof(float)), "t22 cd");
 
@@ -4502,7 +4570,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                     cs[tj].carry_soil = 0.80f; cs[tj].carried_obj = INVALID_OBJ;
                 }
                 s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "t22 rul");
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.tile_occ_id), 0, WORLD_CELLS * sizeof(u32)), "t22 zocc");
+                s.d.check(s.d.zero(DevicePtr(gpu.wb.tile_occ_id), 0, WORLD_CELLS * sizeof(u16)), "t22 zocc");
                 // Set distinct environmental context paired with tutor's visible skilled demonstration
                 s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_a), (tutor_act == 1u ? a_hi : zero_f).data(), WORLD_CELLS * sizeof(float)), "t22 ca");
                 s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_c), (tutor_act == 2u ? c_hi : zero_f).data(), WORLD_CELLS * sizeof(float)), "t22 cc");
@@ -4696,13 +4764,13 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
         s.d.check(s.d.upload(DevicePtr(gpu.wb.water_next), flat_w.data(), WORLD_CELLS * sizeof(float)), "conv watn");
         s.d.check(s.d.upload(DevicePtr(gpu.wb.temp), flat_t.data(), WORLD_CELLS * sizeof(float)), "conv tmp");
         s.d.check(s.d.upload(DevicePtr(gpu.wb.temp_next), flat_t.data(), WORLD_CELLS * sizeof(float)), "conv tmpn");
-        s.d.check(s.d.upload(DevicePtr(gpu.wb.light), flat_l.data(), WORLD_CELLS * sizeof(float)), "conv lgt");
+        gpu.upload_light(flat_l.data());
         s.d.check(s.d.zero(DevicePtr(gpu.wb.chem_b), 0, WORLD_CELLS * sizeof(float)), "conv cb");
         s.d.check(s.d.zero(DevicePtr(gpu.wb.chem_c), 0, WORLD_CELLS * sizeof(float)), "conv cc");
         s.d.check(s.d.zero(DevicePtr(gpu.wb.chem_d), 0, WORLD_CELLS * sizeof(float)), "conv cd");
         // Keep the dialogue chamber free of stray wild predators until the user explicitly spawns `apex`/`prey`!
         s.d.check(s.d.zero(DevicePtr(gpu.wb.objects), 0, MAX_OBJECTS * sizeof(WorldObject)), "conv obj z");
-        s.d.check(s.d.zero(DevicePtr(gpu.wb.tile_obj_id), 0, WORLD_CELLS * sizeof(u32)), "conv toid z");
+        s.d.check(s.d.zero(DevicePtr(gpu.wb.tile_obj_id), 0, WORLD_CELLS * sizeof(u16)), "conv toid z");
     }
     gpu.upload_dnas_and_spawn(champ, group_n, ck_seed ^ 0x7777u);
     gpu.step_develop(ck_seed ^ 0x7777u);
@@ -4767,6 +4835,36 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
             }
             s.d.check(s.d.upload(ptr, scratch_f.data(), WORLD_CELLS * sizeof(float)), "conv fa ul");
         };
+        auto pulse_acoust = [&](u32 lane, float val, int rad = 2) {
+            std::vector<u64> buf(WORLD_CELLS);
+            s.d.check(s.d.download(buf.data(), DevicePtr(gpu.wb.acoust), WORLD_CELLS * sizeof(u64)), "conv ac dl");
+            u32 sh = lane << 4;
+            u64 keep = ~(0xffffull << sh);
+            u64 hv = u64(host_f32_to_f16(val)) << sh;
+            for (u32 a = 0; a < group_n; ++a) {
+                u32 ax = u32(i32(cs[a].x + std::cos(cs[a].theta) * 2.0f + 512.0f) & i32(WORLD_MASK));
+                u32 ay = u32(i32(cs[a].y + std::sin(cs[a].theta) * 2.0f + 512.0f) & i32(WORLD_MASK));
+                for (int dy = -rad; dy <= rad; ++dy)
+                    for (int dx = -rad; dx <= rad; ++dx) {
+                        u32 wi = u32((int(ay) + dy) & int(WORLD_MASK)) * WORLD_W + u32((int(ax) + dx) & int(WORLD_MASK));
+                        buf[wi] = (buf[wi] & keep) | hv;
+                    }
+            }
+            s.d.check(s.d.upload(DevicePtr(gpu.wb.acoust), buf.data(), WORLD_CELLS * sizeof(u64)), "conv ac ul");
+        };
+        auto pulse_light = [&](float val, int rad = 2) {
+            std::vector<u16> buf(WORLD_CELLS);
+            s.d.check(s.d.download(buf.data(), DevicePtr(gpu.wb.light), WORLD_CELLS * sizeof(u16)), "conv lg dl");
+            u16 hv = host_f32_to_f16(val);
+            for (u32 a = 0; a < group_n; ++a) {
+                u32 ax = u32(i32(cs[a].x + std::cos(cs[a].theta) * 2.0f + 512.0f) & i32(WORLD_MASK));
+                u32 ay = u32(i32(cs[a].y + std::sin(cs[a].theta) * 2.0f + 512.0f) & i32(WORLD_MASK));
+                for (int dy = -rad; dy <= rad; ++dy)
+                    for (int dx = -rad; dx <= rad; ++dx)
+                        buf[u32((int(ay) + dy) & int(WORLD_MASK)) * WORLD_W + u32((int(ax) + dx) & int(WORLD_MASK))] = hv;
+            }
+            s.d.check(s.d.upload(DevicePtr(gpu.wb.light), buf.data(), WORLD_CELLS * sizeof(u16)), "conv lg ul");
+        };
 
         u32 n_steps = 8u;
         float direct_atp_delta = 0.0f;
@@ -4797,10 +4895,10 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
             pulse_all(DevicePtr(gpu.wb.chem_c), 0.0f, 6);
             pulse_all(DevicePtr(gpu.wb.chem_d), 0.0f, 6);
             std::vector<float> day_l(WORLD_CELLS, (is_dark_wait || cmd == "ctx_danger" || cmd == "ask_ctx" || cmd == "teach_ctx_v0" || cmd == "teach_ctx_v1" || cmd == "teach_ctx_v2" || cmd == "teach_phrase_apex_20" || cmd == "ask_phrase_apex" || cmd == "teach_p3_y" || cmd == "ask_p3_y") ? 0.05f : ((cmd == "ctx_food" || cmd == "teach_phrase_food_02" || cmd == "ask_phrase_food" || cmd == "teach_p3_x" || cmd == "ask_p3_x") ? 1.85f : 0.72f));
-            s.d.check(s.d.upload(DevicePtr(gpu.wb.light), day_l.data(), WORLD_CELLS * sizeof(float)), "conv dlgt");
+            gpu.upload_light(day_l.data());
             if (is_obj_cmd || is_phrase_cmd || is_motor_cmd || is_dark_wait || is_ctx_cmd || is_rel_cmd) {
                 s.d.check(s.d.zero(DevicePtr(gpu.wb.objects), 0, MAX_OBJECTS * sizeof(WorldObject)), "conv obj clr");
-                s.d.check(s.d.zero(DevicePtr(gpu.wb.tile_obj_id), 0, WORLD_CELLS * sizeof(u32)), "conv toid clr");
+                s.d.check(s.d.zero(DevicePtr(gpu.wb.tile_obj_id), 0, WORLD_CELLS * sizeof(u16)), "conv toid clr");
             }
         }
         int operant_target2 = -1;
@@ -4808,8 +4906,8 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
         int motor_target = -1; // 1 = GO/FORAGE, 0 = HALT/HOLD
         if (is_phrase_cmd) {
             bool is_fa = (cmd == "teach_phrase_food_02" || cmd == "ask_phrase_food" || cmd == "teach_p3_x" || cmd == "ask_p3_x");
-            if (is_fa) { pulse_all(DevicePtr(gpu.wb.chem_c), 1.35f, 3); pulse_all(DevicePtr(gpu.wb.acoust_v0), 1.6f); }
-            else { pulse_all(DevicePtr(gpu.wb.acoust_p), 1.6f); pulse_all(DevicePtr(gpu.wb.acoust_v2), 1.6f); }
+            if (is_fa) { pulse_all(DevicePtr(gpu.wb.chem_c), 1.35f, 3); pulse_acoust(1u, 1.6f); }
+            else { pulse_acoust(0u, 1.6f); pulse_acoust(3u, 1.6f); }
             if (cmd == "teach_phrase_food_02") { operant_target = 0; operant_target2 = 2; }
             else if (cmd == "teach_phrase_apex_20") { operant_target = 2; operant_target2 = 0; }
             else if (cmd == "teach_p3_x") { operant_target = 0; operant_target2 = 1; operant_target3 = 2; }
@@ -4817,25 +4915,25 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
             n_steps = is_phrase3_cmd ? 15u : 10u;
         } else if (is_motor_cmd) {
             bool is_go_c = (cmd == "teach_cmd_go" || cmd == "cmd_go");
-            pulse_all(is_go_c ? DevicePtr(gpu.wb.acoust_v0) : DevicePtr(gpu.wb.acoust_v2), 1.6f);
+            pulse_acoust(is_go_c ? 1u : 3u, 1.6f);
             if (cmd == "teach_cmd_go") motor_target = 1;
             else if (cmd == "teach_cmd_halt") motor_target = 0;
             n_steps = 9u;
         } else if (is_dark_wait) {
             if (cmd == "distract") {
                 std::vector<float> mid_l(WORLD_CELLS, 0.65f);
-                s.d.check(s.d.upload(DevicePtr(gpu.wb.light), mid_l.data(), WORLD_CELLS * sizeof(float)), "conv dist l");
-                pulse_all(DevicePtr(gpu.wb.acoust_v1), 1.4f);
-                pulse_all(DevicePtr(gpu.wb.acoust_p), 0.8f);
+                gpu.upload_light(mid_l.data());
+                pulse_acoust(2u, 1.4f);
+                pulse_acoust(0u, 0.8f);
                 n_steps = 8u;
             } else {
                 n_steps = (cmd == "ask_recall") ? 8u : 16u;
             }
         } else if (is_ctx_cmd) {
-            if (cmd == "ctx_food") { pulse_all(DevicePtr(gpu.wb.acoust_v0), 1.6f); n_steps = 6u; }
-            else if (cmd == "ctx_danger") { pulse_all(DevicePtr(gpu.wb.acoust_v2), 1.6f); pulse_all(DevicePtr(gpu.wb.acoust_p), 1.6f); n_steps = 6u; }
+            if (cmd == "ctx_food") { pulse_acoust(1u, 1.6f); n_steps = 6u; }
+            else if (cmd == "ctx_danger") { pulse_acoust(3u, 1.6f); pulse_acoust(0u, 1.6f); n_steps = 6u; }
             else {
-                pulse_all(DevicePtr(gpu.wb.acoust_v1), 1.6f);
+                pulse_acoust(2u, 1.6f);
                 if (cmd == "teach_ctx_v0") operant_target = 0;
                 else if (cmd == "teach_ctx_v1") operant_target = 1;
                 else if (cmd == "teach_ctx_v2") operant_target = 2;
@@ -4859,11 +4957,11 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
                             fc[wi] = 1.25f;
                         }
                 }
-                s.d.check(s.d.upload(DevicePtr(gpu.wb.light), fl.data(), WORLD_CELLS * sizeof(float)), "conv fl");
+                gpu.upload_light(fl.data());
                 s.d.check(s.d.upload(DevicePtr(gpu.wb.chem_c), fc.data(), WORLD_CELLS * sizeof(float)), "conv fc");
             } else {
                 std::vector<WorldObject> objs(MAX_OBJECTS);
-                std::vector<u32> toid(WORLD_CELLS, 0u);
+                std::vector<u16> toid(WORLD_CELLS, 0u);
                 for (u32 a = 0; a < group_n; ++a) {
                     u32 ox = u32(i32(cs[a].x + std::cos(cs[a].theta) * 3.5f + 512.0f) & i32(WORLD_MASK));
                     u32 oy = u32(i32(cs[a].y + std::sin(cs[a].theta) * 3.5f + 512.0f) & i32(WORLD_MASK));
@@ -4873,39 +4971,39 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
                     objs[slot].energy = is_a ? 88.0f : 65.0f;
                     objs[slot].integrity = is_a ? 2.2f : 1.0f;
                     objs[slot].carrier_id = INVALID_OBJ;
-                    toid[oy * WORLD_W + ox] = slot + 1u;
+                    toid[oy * WORLD_W + ox] = u16(slot + 1u);
                 }
                 s.d.check(s.d.upload(DevicePtr(gpu.wb.objects), objs.data(), MAX_OBJECTS * sizeof(WorldObject)), "conv obj pres");
-                s.d.check(s.d.upload(DevicePtr(gpu.wb.tile_obj_id), toid.data(), WORLD_CELLS * sizeof(u32)), "conv toid pres");
-                if (is_a) pulse_all(DevicePtr(gpu.wb.acoust_p), 1.4f, 2);
+                s.d.check(s.d.upload(DevicePtr(gpu.wb.tile_obj_id), toid.data(), WORLD_CELLS * sizeof(u16)), "conv toid pres");
+                if (is_a) pulse_acoust(0u, 1.4f, 2);
             }
             if (cmd == "teach_obj_food_v0" || cmd == "teach_obj_apex_v0") operant_target = 0;
             else if (cmd == "teach_obj_prey_v1") operant_target = 1;
             else if (cmd == "teach_obj_apex_v2" || cmd == "teach_obj_food_v2") operant_target = 2;
             n_steps = 8u;
-        } else if (cmd == "v0" || cmd == "tone_a") { pulse_all(DevicePtr(gpu.wb.acoust_v0), 1.6f); }
-        else if (cmd == "v1" || cmd == "tone_b") { pulse_all(DevicePtr(gpu.wb.acoust_v1), 1.6f); }
-        else if (cmd == "v2" || cmd == "tone_c") { pulse_all(DevicePtr(gpu.wb.acoust_v2), 1.6f); }
-        else if (cmd == "rumble" || cmd == "storm") { pulse_all(DevicePtr(gpu.wb.acoust_p), 2.2f); }
+        } else if (cmd == "v0" || cmd == "tone_a") { pulse_acoust(1u, 1.6f); }
+        else if (cmd == "v1" || cmd == "tone_b") { pulse_acoust(2u, 1.6f); }
+        else if (cmd == "v2" || cmd == "tone_c") { pulse_acoust(3u, 1.6f); }
+        else if (cmd == "rumble" || cmd == "storm") { pulse_acoust(0u, 2.2f); }
         else if (cmd == "food" || cmd == "reward") {
             pulse_all(DevicePtr(gpu.wb.chem_c), 1.3f);
-            pulse_all(DevicePtr(gpu.wb.light), 1.8f);
+            pulse_light(1.8f);
             direct_atp_delta = 2.5f;
         } else if (cmd == "toxin" || cmd == "pain" || cmd == "punish") {
             pulse_all(DevicePtr(gpu.wb.chem_d), 0.28f, 1);
             direct_atp_delta = -2.2f;
         } else if (cmd == "teach_v0_food") {
-            pulse_all(DevicePtr(gpu.wb.acoust_v0), 1.6f);
+            pulse_acoust(1u, 1.6f);
             pulse_all(DevicePtr(gpu.wb.chem_c), 1.4f);
             direct_atp_delta = 2.5f;
             n_steps = 12u;
         } else if (cmd == "teach_v2_food") {
-            pulse_all(DevicePtr(gpu.wb.acoust_v2), 1.6f);
+            pulse_acoust(3u, 1.6f);
             pulse_all(DevicePtr(gpu.wb.chem_c), 1.4f);
             direct_atp_delta = 2.5f;
             n_steps = 12u;
         } else if (cmd == "teach_v1_apex") {
-            pulse_all(DevicePtr(gpu.wb.acoust_v1), 1.6f);
+            pulse_acoust(2u, 1.6f);
             pulse_all(DevicePtr(gpu.wb.chem_d), 0.28f, 1);
             direct_atp_delta = -2.2f;
             n_steps = 12u;
@@ -4940,17 +5038,15 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
             }
         };
         if (is_seq2) {
-            DevicePtr b1 = (cmd == "seq_01" || cmd == "seq_02" || cmd == "teach_seq01_food" ||
-                            cmd == "teach_qa_01_v2" || cmd == "teach_qa_01_v0" || cmd == "ask_01")
-                               ? DevicePtr(gpu.wb.acoust_v0)
-                               : ((cmd == "seq_20" || cmd == "seq_21") ? DevicePtr(gpu.wb.acoust_v2) : DevicePtr(gpu.wb.acoust_v1));
-            DevicePtr b2 = (cmd == "seq_01" || cmd == "seq_21" || cmd == "teach_seq01_food" ||
-                            cmd == "teach_qa_01_v2" || cmd == "teach_qa_01_v0" || cmd == "ask_01")
-                               ? DevicePtr(gpu.wb.acoust_v1)
-                               : ((cmd == "seq_02" || cmd == "seq_12") ? DevicePtr(gpu.wb.acoust_v2) : DevicePtr(gpu.wb.acoust_v0));
-            pulse_all(b1, 1.6f);
+            u32 b1 = (cmd == "seq_01" || cmd == "seq_02" || cmd == "teach_seq01_food" ||
+                      cmd == "teach_qa_01_v2" || cmd == "teach_qa_01_v0" || cmd == "ask_01")
+                         ? 1u : ((cmd == "seq_20" || cmd == "seq_21") ? 3u : 2u);
+            u32 b2 = (cmd == "seq_01" || cmd == "seq_21" || cmd == "teach_seq01_food" ||
+                      cmd == "teach_qa_01_v2" || cmd == "teach_qa_01_v0" || cmd == "ask_01")
+                         ? 2u : ((cmd == "seq_02" || cmd == "seq_12") ? 3u : 1u);
+            pulse_acoust(b1, 1.6f);
             lab_step(4u, 0.0f);
-            pulse_all(b2, 1.6f);
+            pulse_acoust(b2, 1.6f);
             if (cmd == "teach_seq01_food") { pulse_all(DevicePtr(gpu.wb.chem_c), 1.4f); direct_atp_delta = 2.5f; }
             if (cmd == "teach_seq10_toxin") { pulse_all(DevicePtr(gpu.wb.chem_d), 0.28f, 1); direct_atp_delta = -2.2f; }
             if (cmd == "teach_qa_01_v2" || cmd == "teach_qa_10_v2") operant_target = 2;
@@ -4959,8 +5055,8 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
         } else if (is_rel_cmd) {
             auto pres_item = [&](int it) {
                 std::vector<float> rl(WORLD_CELLS, (it == 0) ? 1.85f : ((it == 1) ? 0.72f : 0.05f));
-                s.d.check(s.d.upload(DevicePtr(gpu.wb.light), rl.data(), WORLD_CELLS * sizeof(float)), "conv rel l");
-                pulse_all(DevicePtr((it == 0) ? gpu.wb.acoust_v0 : ((it == 1) ? gpu.wb.acoust_v1 : gpu.wb.acoust_v2)), 1.6f);
+                gpu.upload_light(rl.data());
+                pulse_acoust(u32(it + 1), 1.6f);
             };
             int i1 = (cmd == "teach_rel_ab" || cmd == "ask_rel_ac") ? 0 : ((cmd == "teach_rel_bc" || cmd == "teach_rel_ba") ? 1 : 2);
             int i2 = (cmd == "teach_rel_ba" || cmd == "ask_rel_ca") ? 0 : ((cmd == "teach_rel_ab" || cmd == "teach_rel_cb") ? 1 : 2);
@@ -4971,11 +5067,11 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
             n_steps = 8u;
         } else if (is_seq3) {
             bool fwd = (cmd == "seq_012" || cmd == "teach_seq012_food");
-            pulse_all(DevicePtr(fwd ? gpu.wb.acoust_v0 : gpu.wb.acoust_v2), 1.6f);
+            pulse_acoust(fwd ? 1u : 3u, 1.6f);
             lab_step(3u, 0.0f);
-            pulse_all(DevicePtr(gpu.wb.acoust_v1), 1.6f);
+            pulse_acoust(2u, 1.6f);
             lab_step(3u, 0.0f);
-            pulse_all(DevicePtr(fwd ? gpu.wb.acoust_v2 : gpu.wb.acoust_v0), 1.6f);
+            pulse_acoust(fwd ? 3u : 1u, 1.6f);
             if (cmd == "teach_seq012_food") { pulse_all(DevicePtr(gpu.wb.chem_c), 1.4f); direct_atp_delta = 2.5f; }
             if (cmd == "teach_seq210_toxin") { pulse_all(DevicePtr(gpu.wb.chem_d), 0.28f, 1); direct_atp_delta = -2.2f; }
             n_steps = 8u;
@@ -5031,28 +5127,28 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
         double sum_thr = 0.0, sum_trn = 0.0, sum_eat = 0.0, sum_dig = 0.0, sum_bld = 0.0;
         for (u32 k = 0; k < n_steps; ++k, ++sim_tick) {
             if (is_motor_cmd && k == 4u) {
-                pulse_all(DevicePtr(gpu.wb.acoust_v0), 0.0f, 6);
-                pulse_all(DevicePtr(gpu.wb.acoust_v2), 0.0f, 6);
-                pulse_all(DevicePtr(gpu.wb.acoust_v1), 1.6f); // Identical Syllable 2 execute cue for BOTH GO & HALT!
+                pulse_acoust(1u, 0.0f, 6);
+                pulse_acoust(3u, 0.0f, 6);
+                pulse_acoust(2u, 1.6f); // Identical Syllable 2 execute cue for BOTH GO & HALT!
             }
             if (is_phrase_cmd && k == 5u) {
                 // Transition to Window 2 neutral query `v1` for compositional second syllable!
                 pulse_all(DevicePtr(gpu.wb.chem_c), 0.0f, 6);
-                pulse_all(DevicePtr(gpu.wb.acoust_v0), 0.0f, 6);
-                pulse_all(DevicePtr(gpu.wb.acoust_v2), 0.0f, 6);
-                pulse_all(DevicePtr(gpu.wb.acoust_p), 0.0f, 6);
-                pulse_all(DevicePtr(gpu.wb.acoust_v1), 1.6f);
+                pulse_acoust(1u, 0.0f, 6);
+                pulse_acoust(3u, 0.0f, 6);
+                pulse_acoust(0u, 0.0f, 6);
+                pulse_acoust(2u, 1.6f);
                 std::vector<float> dk(WORLD_CELLS, 0.05f);
-                s.d.check(s.d.upload(DevicePtr(gpu.wb.light), dk.data(), WORLD_CELLS * sizeof(float)), "conv p2l");
+                gpu.upload_light(dk.data());
                 for (u32 a = 0; a < group_n; ++a) if (cs[a].alive == 1u) { cs[a].atp = 24.0f; cs[a].prev_atp = 24.0f; cs[a].last_d_atp = 0.0f; }
                 s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), group_n * sizeof(CreatureState)), "conv p2u");
             }
             if (is_phrase3_cmd && k == 10u) {
                 // Transition to Window 3 identical dark closing prompt (`acoust_p=0.9`) for 3-syllable phrase completion!
-                pulse_all(DevicePtr(gpu.wb.acoust_v0), 0.0f, 6);
-                pulse_all(DevicePtr(gpu.wb.acoust_v1), 0.0f, 6);
-                pulse_all(DevicePtr(gpu.wb.acoust_v2), 0.0f, 6);
-                pulse_all(DevicePtr(gpu.wb.acoust_p), 0.9f);
+                pulse_acoust(1u, 0.0f, 6);
+                pulse_acoust(2u, 0.0f, 6);
+                pulse_acoust(3u, 0.0f, 6);
+                pulse_acoust(0u, 0.9f);
                 for (u32 a = 0; a < group_n; ++a) if (cs[a].alive == 1u) { cs[a].atp = 24.0f; cs[a].prev_atp = 24.0f; cs[a].last_d_atp = 0.0f; }
                 s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), group_n * sizeof(CreatureState)), "conv p3u");
             }
@@ -5206,7 +5302,7 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
 
 int command(int argc, char **argv) {
     if (argc < 3 || std::string_view(argv[2]) == "--help") {
-        std::cout << R"(Axion Genesis v64  |  Blackwell SM 12.0 Pure-Emergence Embodied Artificial Life
+        std::cout << R"(Axion Genesis v65  |  Blackwell SM 12.0 Pure-Emergence Embodied Artificial Life
 
   ./axion genesis bench    [--pop N] [--substeps S] [--repeats R] [--world 256|512|1024]
   ./axion genesis evolve   [--pop N] [--max-areas L] [--max-syn-slabs S] [--world 256|512|1024] [--ticks T] [--seed S] [--challenge 0|1|2] [--controls] [--load FILE] [--save FILE] [--video FILE] [--video-title TITLE]
@@ -5247,7 +5343,7 @@ objects on zero-spill 4 B/synapse Blackwell v4.u32 slabs) in a 256x256 / 512x512
     if (sub == "evolve") {
         u32 pop_n = 512, max_layers = 0, max_syn_slabs = 0, world_size = WORLD_W, ticks = 2000, seed = 42, challenge = 1;
         bool controls = false;
-        std::string load_path, save_path, video_path, video_title = "AXION GENESIS V64";
+        std::string load_path, save_path, video_path, video_title = "AXION GENESIS V65";
         for (int i = 3; i < argc; ++i) {
             std::string_view f = argv[i];
             if (f == "--controls") { controls = true; continue; }
