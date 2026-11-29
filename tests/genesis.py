@@ -2,6 +2,7 @@
 """Automated verification suite for Axion Genesis (Blackwell SM 12.0 embodied ALife & CA-DNA SNN)."""
 import os
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,27 @@ def run_axion(args: list[str], journal_dir: Path) -> str:
     env = dict(os.environ, AXION_JOURNAL_DIR=str(journal_dir))
     proc = subprocess.run([AXION, *args], cwd=ROOT, env=env, capture_output=True, text=True, check=True)
     return proc.stdout
+
+
+def check_somatic_differentiation(checkpoint: Path, workdir: Path) -> None:
+    # Keep the evolved division and budding rules. Make every differentiation rule
+    # produce structural tissue, then redevelop the population through the public CLI.
+    data = bytearray(checkpoint.read_bytes())
+    header = struct.Struct("<8sIII")
+    magic, population, _, _ = header.unpack_from(data)
+    assert magic == b"AXGEN016"
+    genome_bytes, rule_bytes, max_rules = 1568, 16, 96
+    for i in range(population):
+        start = header.size + i * genome_bytes
+        for offset in range(start, start + rule_bytes * max_rules, rule_bytes):
+            if data[offset + 6] == 2:  # CARule.opcode == OP_DIFF
+                data[offset + 8] = 2  # CARule.arg_a = TK_STRUCT
+    fixture = workdir / "structural.gen"
+    fixture.write_bytes(data)
+    output = run_axion(["genesis", "inspect", "--load", str(fixture)], workdir / "structural-journal")
+    row = next(parse_kv(line) for line in output.splitlines() if line.startswith("genesis_inspect="))
+    assert int(row["max_areas"]) > 1, f"interior somatic tissue was discarded: {row}"
+    assert float(row["mean_neurons"]) == 0.0, f"non-neural DNA produced neurons: {row}"
 
 
 def main() -> None:
@@ -72,6 +94,7 @@ def main() -> None:
         assert int(s["species"]) >= 4, f"expected morphological diversity: {s}"
         assert int(s["spikes"]) > 100000, f"expected real spiking activity: {s}"
         assert int(s["edits"]) > 1000, f"expected real within-lifetime STDP edits: {s}"
+        assert int(s["founders"]) + int(s["births"]) + int(s["rescues"]) - int(s["deaths"]) == int(s["alive"]), s
         assert any(l.startswith("genesis_map_row=0") for l in out_evo.splitlines()), "missing world map snapshot"
         assert any(l.startswith("genesis_embryo=step0") for l in out_evo.splitlines()), "missing embryogenesis trace"
         assert any(l.startswith("genesis_brain_nodes=") for l in out_evo.splitlines()), "missing brain architecture trace"
@@ -82,6 +105,7 @@ def main() -> None:
         assert int(ctrl_rows["evolved_frozen"]["edits"]) == 0, f"frozen arm must have 0 plastic edits: {ctrl_rows['evolved_frozen']}"
         assert int(ctrl_rows["evolved_intact"]["edits"]) > 0, f"intact arm must have >0 plastic edits: {ctrl_rows['evolved_intact']}"
         assert ckpt.is_file() and ckpt.stat().st_size > 1024, "checkpoint not written"
+        check_somatic_differentiation(ckpt, tdir)
 
         # 3. Continuous Multi-Epoch --load Resume + Inspect Round-Trip
         ckpt2 = tdir / "colony_epoch2.gen"

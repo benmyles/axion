@@ -16,8 +16,8 @@ KERNEL void genesis_world_init(WorldBuffers wb, u32 seed, u32 shift_chem) {
 }
 
 // 2. Step World Physics + Hydrodynamics + Thermal + 4-Chem + 3-Band Acoustics + Day/Night + Storms
-KERNEL_LB(256, 4) void genesis_world_step(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challenge_tier, u32 seed) {
-    world_step_tile(wb, tick, shift_chem, challenge_tier, seed);
+KERNEL_LB(256, 4) void genesis_world_step(WorldBuffers wb, u32 tick, u32 shift_chem, u32 seed) {
+    world_step_tile(wb, tick, shift_chem, seed);
 }
 
 // 2b. Step Persistent Physical World Objects & Shy Evasive Prey
@@ -190,15 +190,16 @@ KERNEL_LB(256, 2) void genesis_develop_trace(const GenesisDNA *dna, BodyPhenotyp
     develop_organism_block(*dna, *body, *cr, pool, false, snaps, seed, tsm);
 }
 
-// 6. Single-CTA Heavy-First Compact Active Tissue-Layer Worklist (Exact Per-Layer 3-Tier + Dynamic Cursors!)
+// 6. Single-CTA Heavy-First Compact Active Tissue-Layer Worklist (Exact Per-Layer 4-Tier + Dynamic Cursors!)
 KERNEL_LB(256, 1) void genesis_build_worklist(const CreatureState *creatures, TissuePool pool, WorldBuffers wb, u32 pop_n) {
     u32 tid = tid_x();
     __attribute__((shared)) u32 s_total;
+    __attribute__((shared)) u32 s_total_128;
     __attribute__((shared)) u32 s_total_64;
     __attribute__((shared)) u32 s_total_warp;
     __attribute__((shared)) u32 s_alive;
     __attribute__((shared)) u32 s_atp_x100;
-    if (tid == 0u) { s_total = 0u; s_total_64 = 0u; s_total_warp = 0u; s_alive = 0u; s_atp_x100 = 0u; }
+    if (tid == 0u) { s_total = 0u; s_total_128 = 0u; s_total_64 = 0u; s_total_warp = 0u; s_alive = 0u; s_atp_x100 = 0u; }
     sync_block();
 
     // Pass 1: Enqueue Layer 0 (outer body surface: sensors + effectors + highest fan-in) FIRST for LPT work-stealing!
@@ -215,6 +216,9 @@ KERNEL_LB(256, 1) void genesis_build_worklist(const CreatureState *creatures, Ti
             } else if (tier == 1u) {
                 u32 idx = atomic_add_gen_u32(&s_total_64, 1u);
                 if (idx < pool.max_layers) pool.work_list_64[idx] = (cid << 16);
+            } else if (tier == 2u) {
+                u32 idx = atomic_add_gen_u32(&s_total_128, 1u);
+                if (idx < pool.max_layers) pool.work_list_128[idx] = (cid << 16);
             } else {
                 u32 idx = atomic_add_gen_u32(&s_total, 1u);
                 if (idx < pool.max_layers) pool.work_list[idx] = (cid << 16);
@@ -227,14 +231,15 @@ KERNEL_LB(256, 1) void genesis_build_worklist(const CreatureState *creatures, Ti
     for (u32 cid = tid; cid < pop_n; cid += 256u) {
         if (creatures[cid].alive != 1u || creatures[cid].num_layers <= 1u) continue;
         u32 nl = min_u32(u32(creatures[cid].num_layers), MAX_LAYERS_PER_CREATURE);
-        u64 m_w = 0ull, m_64 = 0ull, m_d = 0ull;
-        u32 c_w = 0u, c_64 = 0u, c_d = 0u;
+        u64 m_w = 0ull, m_64 = 0ull, m_128 = 0ull, m_d = 0ull;
+        u32 c_w = 0u, c_64 = 0u, c_128 = 0u, c_d = 0u;
         for (u32 l = 1u; l < nl; ++l) {
             u32 sl = creatures[cid].layer_slabs[l];
             if (sl != INVALID_SLAB && sl < pool.max_layers) {
                 u32 tier = layer_nact_tier(ld_nc_u16(pool.layer_n_act + sl));
                 if (tier == 0u) { m_w |= (1ull << l); ++c_w; }
                 else if (tier == 1u) { m_64 |= (1ull << l); ++c_64; }
+                else if (tier == 2u) { m_128 |= (1ull << l); ++c_128; }
                 else { m_d |= (1ull << l); ++c_d; }
             }
         }
@@ -258,6 +263,16 @@ KERNEL_LB(256, 1) void genesis_build_worklist(const CreatureState *creatures, Ti
                 ++out_k;
             }
         }
+        if (c_128 > 0u) {
+            u32 base = atomic_add_gen_u32(&s_total_128, c_128);
+            u32 out_k = 0u;
+            while (m_128 != 0ull) {
+                u32 l = u32(__builtin_ctzll(m_128));
+                m_128 &= (m_128 - 1ull);
+                if (base + out_k < pool.max_layers) pool.work_list_128[base + out_k] = (cid << 16) | l;
+                ++out_k;
+            }
+        }
         if (c_d > 0u) {
             u32 base = atomic_add_gen_u32(&s_total, c_d);
             u32 out_k = 0u;
@@ -273,6 +288,8 @@ KERNEL_LB(256, 1) void genesis_build_worklist(const CreatureState *creatures, Ti
     if (tid == 0u) {
         pool.work_count[0] = min_u32(s_total, pool.max_layers);
         pool.work_count[1] = 0u;
+        pool.work_count_128[0] = min_u32(s_total_128, pool.max_layers);
+        pool.work_count_128[1] = 0u;
         pool.work_count_64[0] = min_u32(s_total_64, pool.max_layers);
         pool.work_count_64[1] = 0u;
         pool.work_count_warp[0] = min_u32(s_total_warp, pool.max_layers);
@@ -305,7 +322,13 @@ KERNEL_LB(64, 10) void genesis_brain_step_64(const GenesisDNA *dnas, const BodyP
     brain_step_block<64u>(dnas, bodies, creatures, wb, pool, ctr, tick, abl);
 }
 
-// 7c. Full 256-Thread Dense-Layer Blackwell Brain Engine (65..256 cells, TRUE 0 B Spill, up to 16,384 neurons/creature!)
+// 7c. 4-Warp Large-Cortex Blackwell Brain Engine (65..128 cells, src<=256, 5 Layers/SM, TRUE 0 B Spill!)
+KERNEL_LB(128, 5) void genesis_brain_step_128(const GenesisDNA *dnas, const BodyPhenotype *bodies, CreatureState *creatures,
+                                              WorldBuffers wb, TissuePool pool, SimCounters *ctr, u32 tick, AblationFlags abl) {
+    brain_step_block<128u>(dnas, bodies, creatures, wb, pool, ctr, tick, abl);
+}
+
+// 7d. Full 256-Thread Dense-Layer Blackwell Brain Engine (129..256 cells, 2 Layers/SM, TRUE 0 B Spill!)
 KERNEL_LB(256, 2) void genesis_brain_step(const GenesisDNA *dnas, const BodyPhenotype *bodies, CreatureState *creatures,
                                           WorldBuffers wb, TissuePool pool, SimCounters *ctr, u32 tick, AblationFlags abl) {
     brain_step_block<256u>(dnas, bodies, creatures, wb, pool, ctr, tick, abl);
@@ -321,7 +344,8 @@ KERNEL void genesis_body_ecology(GenesisDNA *dnas, const BodyPhenotype *bodies, 
 // 9. True Extinction Guard (SINGLE 256-thread CTA! NEVER triggers unless total living population < min_alive,
 //    and ALWAYS clones from living evolved survivors across ALL pop_n slots — NEVER resets 40k ticks back to Gen 1!)
 KERNEL void genesis_check_extinct(GenesisDNA *dnas, CreatureState *creatures, u8 *needs_dev, TissuePool pool,
-                                  u32 pop_n, u32 min_alive, u32 world_w, u32 world_h, u32 seed, u32 tick) {
+                                  u32 pop_n, u32 min_alive, u32 world_w, u32 world_h, u32 seed, u32 tick,
+                                  SimCounters *ctr) {
     u32 tid = tid_x();
     __attribute__((shared)) u32 s_alive_cnt;
     __attribute__((shared)) u32 s_donor_cnt;
@@ -416,6 +440,7 @@ KERNEL void genesis_check_extinct(GenesisDNA *dnas, CreatureState *creatures, u8
         needs_dev[idx] = 1u;
         membar_gl();
         atomic_exch_u32(&cr.alive, 3u); // Gestate in parallel development wave!
+        atomic_add_u32(&ctr->rescues, 1u);
     }
 }
 

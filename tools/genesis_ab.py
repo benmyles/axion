@@ -54,7 +54,7 @@ def main() -> None:
     seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
     t0 = time.monotonic()
 
-    evo_stats: dict[str, list[float]] = {k: [] for k in ("alive", "births", "species", "mean_areas", "mean_neurons", "prey", "pods", "tools", "tempered", "shelters", "vocal_mi_bits", "composites", "traps", "beacons", "caches", "kilns", "obs_im")}
+    evo_stats: dict[str, list[float]] = {k: [] for k in ("alive", "births", "rescues", "species", "mean_areas", "mean_neurons", "prey", "pods", "tools", "tempered", "shelters", "vocal_mi_bits", "composites", "traps", "beacons", "caches", "kilns", "obs_im")}
     ctrl_gaps: dict[str, list[float]] = {k: [] for k in ("intact_E", "intact_alive", "frozen", "no_apical", "zero_delay", "no_neuromod", "blind", "deaf", "drift")}
     probe_stats: dict[str, list[float]] = {k: [] for k in ("stdp_gain", "bac_gain", "wm_ratio", "qa_hit", "qa_rev", "peer_stu", "ctx13", "c3", "syl2", "cmd16", "syl3", "gen18_v", "gen18_j", "epi19", "trans20", "td_plan", "obs_imit")}
 
@@ -91,7 +91,7 @@ def main() -> None:
 
             ctrl_str = ""
             if "evolved_intact" in c_rows:
-                ie = max(1e-6, float(c_rows["evolved_intact"]["energy"]))
+                ie = float(c_rows["evolved_intact"]["energy"])
                 ctrl_gaps["intact_E"].append(ie)
                 ctrl_gaps["intact_alive"].append(float(c_rows["evolved_intact"]["alive"]))
                 parts = []
@@ -104,14 +104,14 @@ def main() -> None:
                     ("deaf", "evolved_deaf"),
                     ("drift", "drift_unselected"),
                 ]:
-                    if full in c_rows:
+                    if full in c_rows and ie > 0:
                         gap = (float(c_rows[full]["energy"]) - ie) / ie * 100.0
                         ctrl_gaps[short].append(gap)
                         parts.append(f"{short}:{gap:+.1f}%")
-                ctrl_str = " | " + " ".join(parts)
+                ctrl_str = " | " + (" ".join(parts) if ie > 0 else "intact energy=0 ATP, relative gaps undefined")
 
             print(
-                f"[seed {sd} {dt:.1f}s] alive={sr['alive']}/{args.pop} births={sr['births']} "
+                f"[seed {sd} {dt:.1f}s] alive={sr['alive']}/{args.pop} births={sr['births']} rescues={sr.get('rescues', 'n/a')} "
                 f"morphs={sr['species']} L={sr['mean_areas']} neu={sr['mean_neurons']} "
                 f"prey={sr['prey']} pods={sr['pods']} mi={sr['vocal_mi_bits']}{ctrl_str}",
                 flush=True,
@@ -145,7 +145,7 @@ def main() -> None:
     print(f"\n=== Axion Genesis A/B Summary ({len(seeds)} seeds, {args.world}x{args.world}, pop={args.pop}, {wall:.1f}s) ===")
     print(
         f"Ecology: alive={fmt_ms(evo_stats['alive'], prec=0)}/{args.pop}  births={fmt_ms(evo_stats['births'], prec=0)}  "
-        f"morphs={fmt_ms(evo_stats['species'], prec=0)}  L={fmt_ms(evo_stats['mean_areas'], prec=2)}  "
+        f"rescues={fmt_ms(evo_stats['rescues'], prec=0)}  morphs={fmt_ms(evo_stats['species'], prec=0)}  L={fmt_ms(evo_stats['mean_areas'], prec=2)}  "
         f"neu={fmt_ms(evo_stats['mean_neurons'], prec=0)}  prey={fmt_ms(evo_stats['prey'], prec=0)}  "
         f"pods={fmt_ms(evo_stats['pods'], prec=0)}  MI={fmt_ms(evo_stats['vocal_mi_bits'], 'b', 4)}"
     )

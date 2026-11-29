@@ -484,8 +484,8 @@ class GenesisVideoRecorder {
             s3 << "SYNAPSES: " << int(cbp->total_synapses);
             s4 << "PYR:" << cbp->counts[TK_NEU_EXC] << " PV:" << cbp->counts[TK_NEU_PV]
                << " SST:" << cbp->counts[TK_NEU_SST];
-            s5 << "EYE:" << cbp->counts[TK_EYE] << " EAR:" << cbp->counts[TK_EAR]
-               << " GL:" << cbp->counts[TK_GLAND];
+            s5 << "EYE:" << cbp->surface_counts[TK_EYE] << " EAR:" << cbp->surface_counts[TK_EAR]
+               << " GL:" << cbp->surface_counts[TK_GLAND];
             s6 << "ATP:" << int(champ->energy_gained) << " OFF:" << champ->offspring;
             draw_text(ix, 158, s1.str(), 1, 238, 245, 242);
             draw_text(ix, 176, s2.str(), 2, 62, 230, 168);

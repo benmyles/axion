@@ -181,6 +181,7 @@ static_assert(sizeof(GenesisDNA) == 1568);
 struct alignas(16) BodyPhenotype {
     u8 surface[TISSUE_CELLS]; // 256 B: Layer-0 16x16 anatomical body+head tissue map (for fast sensing & visualization!)
     u16 counts[TK_TYPES];     //  26 B: exact cell count of every somatic & neural TissueKind across ALL layers!
+    u16 surface_counts[TK_TYPES]; // Tissue in contact with the external world
     u16 total_cells;          //   2 B: total living cells across all layers
     u16 active_neurons;       //   2 B: total living spiking neurons across all layers
     u16 max_fanin;            //   2 B: peak variable fan-in of any single hub neuron in this organism!
@@ -298,20 +299,22 @@ struct TissuePool {
     SynQuad *syn_slabs;      // [max_syn_slabs * 1024] 16-byte coalesced v4.u32 stripes (EXACT 4 B/synapse!)
     SynQuad *cell_stripe_meta; // [max_layers * 256] 16 B/cell: bytes 0..11 = stripe[0..11] (src_l|F_ELIG|F_DEP), w = cell_stripes!
 
-    // Compact Active-Cell Maps & Silent-Layer Skip Flags (3-Tier Blackwell Engine: 32 / 64 / 256!)
+    // Compact active-cell maps and silent-layer flags for the four execution widths
     u16 *layer_n_act;       // [max_layers] active excitable cell count (0..256)
     u8 *layer_act_pos;      // [max_layers * 256] compact cell c -> 2D tissue pos (uy*16+ux)
     u8 *layer_pos_to_c;     // [max_layers * 256] 2D tissue pos -> compact cell c (valid when tk_is_excitable)
     u8 *layer_active;       // [max_layers] 1 if any cell in slab had ring!=0 last tick, else 0 (skips silent src loads!)
     u8 *layer_active_next;  // [max_layers] current-tick active flag (swapped with layer_active after step_brains!)
 
-    // Compact GPU Active Layer Worklists (1-Warp <=32, 2-Warp 33..64, Full CTA 65..256!)
-    u32 *work_list;       // [max_layers] dense layers (max_nact > 64)
-    u32 *work_count;      // [1] exact live dense layers
-    u32 *work_list_64;    // [max_layers] medium layers (33 <= max_nact <= 64 -> 64-thread CTA, 12/SM!)
-    u32 *work_count_64;   // [1] exact live medium layers
-    u32 *work_list_warp;  // [max_layers] sparse layers (max_nact <= 32 -> 1 warp/layer, 24/SM!)
-    u32 *work_count_warp; // [1] exact live sparse layers
+    // Compact GPU Active Layer Worklists (1-Warp <=32, 2-Warp 33..64, 4-Warp 65..128, Full CTA 129..256!)
+    u32 *work_list;       // [max_layers] dense layers (n_act > 128 -> 256-thread CTA)
+    u32 *work_count;      // [2] exact live dense layers + dynamic cursor
+    u32 *work_list_128;   // [max_layers] large-cortex layers (65 <= n_act <= 128 -> 128-thread CTA, 5/SM!)
+    u32 *work_count_128;  // [2] exact live 128-cell layers + dynamic cursor
+    u32 *work_list_64;    // [max_layers] medium layers (33 <= n_act <= 64 -> 64-thread CTA, 10/SM!)
+    u32 *work_count_64;   // [2] exact live medium layers + dynamic cursor
+    u32 *work_list_warp;  // [max_layers] sparse layers (n_act <= 32 && src <= 128 -> 1 warp/CTA, 24/SM!)
+    u32 *work_count_warp; // [2] exact live sparse layers + dynamic cursor
 };
 
 // ---------------------------------------------------------------------------
@@ -321,7 +324,7 @@ struct AblationFlags {
     u32 freeze_plasticity = 0; // Disables STDP, homeostatic scaling & structural rewiring
     u32 silence_apical = 0;    // Sets apical dendritic current i_apical = 0 in membrane dynamics
     u32 zero_delays = 0;       // Flattens heterogeneous axon-length delays to uniform mean latency (3 substeps — honest polychrony test!)
-    u32 silence_neuromod = 0;  // Clamps DA = ACh = NE = 0 & silences intrinsic NT_MOD spikes
+    u32 silence_neuromod = 0;  // Disables the four anonymous internal signaling channels
     u32 blind_eyes = 0;        // Silences photoreceptor (TK_EYE) optical transduction
     u32 deaf_ears = 0;         // Silences mechano-acoustic hair-cell (TK_EAR) transduction
     u32 drift_mode = 0;        // Unselected neutral genetic drift (random parent replacement)
@@ -358,12 +361,20 @@ struct WorldBuffers {
     u32 num_reefs;  // Scaled nomadic reefs (16 @ 256, 48 @ 512+)
     u32 num_vents;  // Scaled geothermal vents (10 @ 256, 28 @ 512+)
     u32 num_storms; // Scaled barometric storms (3 @ 256, 8 @ 512+)
+    u32 challenge_tier;
+    u32 bloom_season;  // Current ocean season, including the held-out chemistry reversal
     float *eco_state; // 16-float planetary closed-mass ecology state: [0]=alive, [1]=sum_atp, [2]=pp_scale, [3]=occ_frac
 };
+
+AX_FN u32 bloom_phase_at(const WorldBuffers &world, u32 x, u32 y) {
+    u32 sector = world.challenge_tier >= 2u ? ((x ^ y) >> (world.shift_y - 1u)) : 0u;
+    return (world.bloom_season ^ sector) & 1u;
+}
 
 struct SimCounters {
     u32 births;
     u32 deaths;
+    u32 rescues; // New individuals introduced by the population floor
     u32 total_dug;
     u32 total_built;
     u32 total_synth;

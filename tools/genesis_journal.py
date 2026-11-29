@@ -1,4 +1,4 @@
-# Axion Genesis v67 — Single Consolidated High-Fidelity Visual Infographic (infographic.webp)
+# Axion Genesis run infographic (infographic.webp)
 # 2400x1480 self-explanatory visual sheet designed for any software engineer with zero
 # neuroscience or project jargon:
 #   1. Left Hero       : High-fidelity living ocean world & swimming multi-organ creatures
@@ -532,6 +532,20 @@ def _render_brain_3d(d, x, y, w, h, layers_3d, edges_3d, bstats_row, layers_meta
     d.text(x + w * 0.5, y + h - 12, f"True 3D Isometric Stack ({n_sh} of {total_L} cortical layers shown · {len(edge_parsed)} strongest real 3D axon tracts)", 10.6, OBS_MUTED, MONO, 500, "middle")
 
 
+def _rescue_additions(summary, ticks):
+    if "rescues" in summary:
+        return int(summary["rescues"])
+    # Older runs logged births and deaths at both endpoints. The first tick
+    # precedes the first population-floor check, and logging follows hatching.
+    if not ticks or ticks[0].get("genesis_tick") != "1" or ticks[-1].get("genesis_tick") != summary.get("ticks"):
+        return None
+    if not all(key in row for key in ("alive", "births", "deaths") for row in (ticks[0], ticks[-1])):
+        return None
+    def balance(row):
+        return int(row["alive"]) + int(row["deaths"]) - int(row["births"])
+    return balance(ticks[-1]) - balance(ticks[0])
+
+
 def genesis_summary(data):
     lines = data.get("lines", [])
     benches = _gen_rows(lines, "genesis_bench")
@@ -552,17 +566,22 @@ def genesis_summary(data):
         m_ar = _gen_f(s, "mean_areas", 1.0)
         m_neu = _gen_f(s, "mean_neurons", 0.0)
         wd_s = _gen_i(s, "world", 256)
+        rescues = _rescue_additions(s, _gen_rows(lines, "genesis_tick"))
+        population = f"The selected population finished at {alive:,} of {pop:,} slots after {births:,} natural births"
+        if rescues is not None:
+            population += f" and {rescues:,} rescue additions"
+            if "rescues" not in s:
+                population += " (inferred from births, deaths and living counts)"
         return (
             "Evolved Artificial Life — World, Growth & 3D Spiking Brain",
-            f"{pop:,} organisms evolved for {t_n:,} ticks on a {wd_s}×{wd_s} ocean world · Gen {mg} · {sp} species · avg {m_neu:,.0f} neurons (up to {mx_ar} layers)",
+            f"{alive:,}/{pop:,} slots occupied after {t_n:,} ticks on a {wd_s}×{wd_s} ocean · Gen {mg} · {sp} morphologies · {m_neu:,.0f} mean neurons",
             "Average brain size",
             round(m_neu),
             " neurons",
             [["Living / Births", f"{alive:,} / {births:,}"], ["Species / Gen", f"{sp} / G{mg}"], ["Brain Layers", f"{m_ar:.1f} avg ({mx_ar} max)"]],
             [
-                f"{pop:,} organisms grew from 1 seed cell each on a {wd_s}×{wd_s} GPU ocean world over {t_n:,} ticks ({births:,} births, Generation {mg}).",
-                f"Average brain reached {m_neu:,.0f} spiking neurons across {m_ar:.1f} layers (peak {mx_ar} layers) with {_gen_i(s,'prey'):,} prey hunted, {_gen_i(s,'composites'):,} tools crafted, and {_gen_i(s,'vocal_replies'):,} vocal replies.",
-                "Learns live during life via local spike-timing plasticity — zero LLMs, zero backpropagation, zero hardcoded behaviors.",
+                population + ".",
+                f"At tick {t_n:,}, survivors averaged {m_neu:,.1f} neurons and {m_ar:.1f} tissue layers. The deepest surviving organism had {mx_ar} layers.",
             ],
             [f"Total spikes: {_gen_i(s,'spikes'):,} · Live weight updates: {_gen_i(s,'edits'):,}."],
         )
@@ -705,7 +724,7 @@ def genesis_plate_drawing(data, b):
     # HEADER RIBBON (Plain English, Software-Engineer Friendly)
     # =========================================================================
     run_id = b.get("id", 0)
-    run_tag = f"AXION GENESIS v67   ·   RUN {run_id:05d}   ·   {b.get('date','')[:10]}   ·   PURE EMERGENCE · ZERO DESIGNED BRAINS · 100% GPU PHYSICS"
+    run_tag = f"AXION GENESIS {sm.get('release', '')}   ·   RUN {run_id:05d}   ·   {b.get('date','')[:10]}"
     d.text(32, 28, run_tag, 12.2, OBS_EMERALD, MONO, 700, space=1.4)
     d.text(32, 66, short(b.get("title", "Axion Genesis"), 64), 31.0, OBS_TEXT, SERIF, 600)
     d.text(32, 93, short(b.get("subtitle", ""), 132), 14.0, OBS_SUB, SANS, 400)
@@ -1051,8 +1070,8 @@ def genesis_plate_drawing(data, b):
     if sums:
         _obs_card(
             d, 1134, 1054, 1238, 380,
-            "4 · PROOF IT WORKS — EVOLUTION, FEATURE TESTS & REAL BEHAVIOR",
-            "Emergent Growth Over Generations & Honest Feature-Off Ablations",
+            "4 · POPULATION AND HELD-OUT TESTS",
+            "Brain size over time and energy harvested by each control",
             OBS_EMERALD, f"{_gen_i(sm,'ticks'):,} ticks · {_gen_f(sm,'ticks/s'):.0f} ticks/s",
         )
         # Left half of Panel 4: Brain Size Growth Curve + Plain-English Behavior Tiles
@@ -1071,11 +1090,12 @@ def genesis_plate_drawing(data, b):
             d.text(cx_p + cw_p * 0.5, cy_p + 86, f"{_gen_f(sm,'mean_neurons'):,.0f} avg neurons · {_gen_f(sm,'mean_areas',1.0):.1f} avg layers", 14, OBS_EMERALD, MONO, 700, "middle")
 
         # 6 crisp plain-English behavior tiles
+        rescues = _rescue_additions(sm, ticks)
         beh_tiles = [
-            ("PREY HUNTED", f"{_gen_i(sm,'prey'):,}", OBS_CYAN),
-            ("SPEARS & KILNS", f"{_gen_i(sm,'composites') + _gen_i(sm,'tools') + _gen_i(sm,'tempered') + _gen_i(sm,'kilns'):,}", OBS_GOLD),
-            ("BEACONS & TRAPS", f"{_gen_i(sm,'beacons') + _gen_i(sm,'traps'):,}", OBS_VIOLET),
-            ("SHELTERS BUILT", f"{_gen_i(sm,'built'):,}", OBS_COPPER),
+            ("EDIBLE PREY CAUGHT", f"{_gen_i(sm,'prey'):,}", OBS_CYAN),
+            ("COMPOSITES MADE", f"{_gen_i(sm,'composites'):,}", OBS_GOLD),
+            ("NATURAL BIRTHS", f"{_gen_i(sm,'births'):,}", OBS_VIOLET),
+            ("RESCUE ADDITIONS" if "rescues" in sm else "RESCUES (INFERRED)", f"{rescues:,}" if rescues is not None else "—", OBS_COPPER),
             ("VOCAL REPLIES", f"{_gen_i(sm,'vocal_replies'):,}", OBS_EMERALD),
             ("LIVE WEIGHT EDITS", human(_gen_i(sm, "edits")), "#9be564"),
         ]
@@ -1091,31 +1111,31 @@ def genesis_plate_drawing(data, b):
         ax_p, ay_p, aw_p, ah_p = 1674.0, 1122.0, 678.0, 290.0
         d.rect(ax_p, ay_p, aw_p, ah_p, OBS_INNER, 10, f'stroke="{OBS_BORDER}" stroke-width="1.1"')
         if ctrls:
-            d.text(ax_p + 16, ay_p + 22, "CAUSAL TEST: TURN OFF ONE BRAIN FEATURE → ENERGY HARVESTED DROPS", 10.6, OBS_GOLD, MONO, 700)
+            d.text(ax_p + 16, ay_p + 22, "HARVESTED ENERGY IN TWO HELD-OUT WORLDS", 10.6, OBS_GOLD, MONO, 700)
             cmap = {c.get("genesis_control", ""): c for c in ctrls}
-            e_int = max(1.0, _gen_f(cmap.get("evolved_intact", {}), "energy", 1.0))
+            e_int = _gen_f(cmap.get("evolved_intact", {}), "energy")
             ab_order = [
                 ("evolved_intact", "Normal Evolved Brain (All On)", OBS_EMERALD),
                 ("evolved_frozen", "No Live Learning (Weights Frozen)", OBS_CYAN),
-                ("evolved_no_apical", "No Top-Down Feedback", OBS_VIOLET),
-                ("evolved_zero_delay", "No Signal Timing Delays", "#69a8ff"),
+                ("evolved_no_apical", "Apical input silenced", OBS_VIOLET),
+                ("evolved_zero_delay", "Uniform axon delays", "#69a8ff"),
                 ("evolved_no_neuromod", "No Internal Chem Signals", OBS_GOLD),
-                ("evolved_deaf", "Deafened (No Hearing / Calls)", OBS_COPPER),
+                ("evolved_deaf", "Hearing disabled", OBS_COPPER),
                 ("evolved_blind", "Blinded (No Vision)", OBS_CORAL),
-                ("drift_unselected", "Random Evolution (No Selection)", "#7f969c"),
+                ("drift_unselected", "Random reproduction (drift)", "#7f969c"),
             ]
             rows_ab = [(lbl, _gen_f(cmap[k], "energy"), col, k == "evolved_intact") for k, lbl, col in ab_order if k in cmap]
-            vmax_ab = max([e_int] + [v for _, v, _, _ in rows_ab]) * 1.05
+            vmax_ab = max([1.0] + [v for _, v, _, _ in rows_ab]) * 1.05
             for ri, (rlbl, rval, rcol, is_base) in enumerate(rows_ab[:8]):
                 ry = ay_p + 40 + ri * 30.5
-                pct = (rval - e_int) / e_int * 100.0
                 d.text(ax_p + 16, ry + 14, rlbl, 11.0, OBS_TEXT if is_base else OBS_SUB, SANS, 700 if is_base else 500)
                 bx0 = ax_p + 252
                 bw0 = 330.0
                 d.rect(bx0, ry + 3, bw0, 15, "#0d1f26", 4)
-                d.rect(bx0, ry + 3, max(4.0, bw0 * min(1.0, rval / vmax_ab)), 15, rcol, 4, 'opacity="0.90"')
-                pstr = "100% BASE" if is_base else f"{pct:+.0f}%"
-                pcol = OBS_EMERALD if is_base else (OBS_CORAL if pct < -5.0 else OBS_GOLD)
+                if rval > 0:
+                    d.rect(bx0, ry + 3, bw0 * rval / vmax_ab, 15, rcol, 4, 'opacity="0.90"')
+                pstr = f"{rval:,.0f} ATP" if is_base or e_int <= 0 else f"{(rval / e_int - 1) * 100:+.1f}%"
+                pcol = OBS_EMERALD if is_base else (OBS_CORAL if rval < 0.95 * e_int else OBS_GOLD)
                 d.text(ax_p + aw_p - 14, ry + 15, pstr, 11.2, pcol, MONO, 700, "end")
         else:
             d.text(ax_p + 16, ay_p + 24, "COLONY ECOLOGY & BRAIN ACTIVITY SUMMARY", 10.8, OBS_CYAN, MONO, 700)

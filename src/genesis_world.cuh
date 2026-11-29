@@ -75,8 +75,9 @@ AX_FN void world_init_cell(WorldBuffers wb, u32 x, u32 y, u32 seed, u32 shift_ch
 // ---------------------------------------------------------------------------
 // Fused Tiled Shared-Memory 18x18 Halo Physics + Chemistry + 3-Band Acoustics!
 // ---------------------------------------------------------------------------
-AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challenge_tier, u32 seed) {
+AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 seed) {
     u32 W = wb.w, H = wb.h, MX = wb.mask_x, MY = wb.mask_y, SY = wb.shift_y;
+    u32 challenge_tier = wb.challenge_tier;
     i32 HW = i32(W >> 1), HH = i32(H >> 1);
     u32 lx = tid_x();
     u32 ly = tid_y();
@@ -104,9 +105,7 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
     sync_block();
     i32 tile_cx = i32((cta_x() * 16u + 8u) & MX);
     i32 tile_cy = i32((cta_y() * 16u + 8u) & MY);
-    u32 season_t = (challenge_tier >= 2u) ? (tick / 85u) : (tick / 160u);
-    u32 hemi_here = (challenge_tier >= 2u) ? (((gx >> (SY - 1u)) ^ (gy >> (SY - 1u))) & 1u) : 0u;
-    u32 bloom_phase = (season_t ^ hemi_here ^ shift_chem) & 1u;
+    u32 bloom_phase = bloom_phase_at(wb, gx, gy);
     u32 n_reefs = (challenge_tier == 0u && wb.num_reefs == 0u) ? 0u : min_u32(wb.num_reefs ? wb.num_reefs : 16u, 128u);
     u32 n_storms = (challenge_tier == 0u) ? 0u : min_u32(wb.num_storms ? wb.num_storms : 3u, 24u);
     if (flat < n_reefs) {
@@ -118,8 +117,7 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
         i32 dy_c = i32(ry) - tile_cy; if (dy_c > HH) dy_c -= i32(H); if (dy_c < -HH) dy_c += i32(H);
         // 100% bit-exact CTA bounding-box cull (max reef radius sqrt(210)=14.5 + tile half-width 8 = 22.5 < 24):
         if (dx_c >= -24 && dx_c <= 24 && dy_c >= -24 && dy_c <= 24) {
-            u32 r_hemi = (challenge_tier >= 2u) ? (((rx >> (SY - 1u)) ^ (ry >> (SY - 1u))) & 1u) : 0u;
-            u32 r_phase = (season_t ^ r_hemi ^ shift_chem) & 1u;
+            u32 r_phase = bloom_phase_at(wb, rx, ry);
             u32 r_cyc = (tick + rf * 59u) % 150u;
             u32 r_flags = (r_cyc < 36u ? 1u : 0u) | ((r_cyc >= 60u && r_cyc < 138u) ? 2u : 0u) |
                           (((rf & 1u) == 0u) ? 4u : 0u) | ((((rf & 1u) == 0u) == (r_phase == 0u)) ? 8u : 0u);
@@ -255,7 +253,8 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
     float shadow = clampf((east_h - ter) * 0.45f, 0.0f, 0.70f);
     float water_atten = abyss_tile ? 0.04f : clampf(1.0f - 0.16f * w, 0.40f, 1.0f);
     float prev_bio = clampf(ld_nc_f16(wb.light + idx) - sun_phase, 0.0f, 1.2f) * (abyss_tile ? 0.25f : 0.45f);
-    float beacon_glow = (mat == MAT_CATALYST) ? ((sun_phase < 0.12f) ? 0.08f : 0.26f) : 0.0f;
+    float beacon_glow = (mat == MAT_CATALYST) ? ((sun_phase < 0.12f) ? 0.08f : 0.26f)
+                                              : ((mat == MAT_VENT) ? 0.32f : 0.0f); // Thermal vent incandescence / chemoluminescence in darkness!
     float light_val = clampf(sun_phase * (1.0f - shadow) * water_atten + prev_bio + beacon_glow, 0.02f, 2.0f);
 
     // 3. Thermal Conduction + Multi-Tile Functional Thermal Kilns, Solar Collectors & Polymer Insulation!
@@ -345,6 +344,7 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
         // Dormant polar winter: reefs go dim & drop to low geothermal trickle (keeps active deep-cortex swimmers alive while rewarding nocturnal prey/pod hunters!)
         reef_beacon = false;
     }
+    if (in_decoy && reef_ripe) light_val = clampf(light_val + 0.24f, 0.02f, 2.0f); // Phosphorescent corrosive dinoflagellate bloom visible to TK_EYE!
     wb.light[idx] = f32_to_f16(light_val);
 
     // Oligotrophic Open Ocean + Nomadic Reef Oases + Cryo-Drought Famine Cycles:
@@ -654,13 +654,20 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
         ld_flow(wb.flow, idx, cur_vx, cur_vy);
         ob.vx = clampf(ob.vx * 0.72f + fx + cur_vx * 0.12f, -1.95f, 1.95f);
         ob.vy = clampf(ob.vy * 0.72f + fy + cur_vy * 0.12f, -1.95f, 1.95f);
-        // Pure physical swimming wake: 100% silent laminar gliding in bright daylight (visual hunting by day!)
-        // vs turbulent loud thrashing in pitch-black darkness (acoustic + v1 sonar hunting by night!)
+        // Pure physical swimming wake + deep-sea bioluminescence & morph fin-beat resonance:
+        // - In daylight: silent laminar gliding (spotted visually by TK_EYE!)
+        // - In darkness: localized bioluminescence (+0.42 photons so TK_EYE still discriminates warm vs cool morphs in Cryo-Eclipses!)
+        //   + physical turbulent wake (p=0.55) + morph-distinct fin-beat resonance (warm->v0, cool->v1) so ears ALSO discriminate morphs!
         float l_here = ld_nc_f16(wb.light + idx);
         bool dark_now = (l_here < 0.14f);
+        if (dark_now) atomic_add_f16(&wb.light[idx], 0.42f);
         if ((dark_now || (tick & 1u) == 0u) && (fabsf_dev(ob.vx) + fabsf_dev(ob.vy)) > 0.10f) {
-            float wake_amp = dark_now ? 0.75f : ((l_here >= 0.24f) ? 0.0f : 0.25f);
+            float wake_amp = dark_now ? 0.55f : ((l_here >= 0.24f) ? 0.0f : 0.25f);
             if (wake_amp > 0.0f) atomic_add_acoust(wb.acoust, idx, 0u, wake_amp);
+            if (dark_now && ((tick + oid) & 1u) == 0u) {
+                u32 m_band = ((ob.flags & 8u) == 0u) ? 1u : 2u; // Warm morph -> v0 (lane 1), Cool morph -> v1 (lane 2)
+                atomic_add_acoust(wb.acoust, idx, m_band, 0.36f);
+            }
         }
         float nx = ob.x + ob.vx;
         float ny = ob.y + ob.vy;
