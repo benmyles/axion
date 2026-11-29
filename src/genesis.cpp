@@ -49,8 +49,8 @@ struct GenesisGpu {
     u32 max_layers;
     u32 max_syn_slabs;
 
-    Function fn_world_init{}, fn_world_step{}, fn_obj_step{}, fn_pop_init{}, fn_build_devlist{}, fn_develop{}, fn_develop_trace{};
-    Function fn_build_wl{}, fn_brain_step{}, fn_body_eco{}, fn_check_extinct{};
+    Function fn_world_init{}, fn_world_step{}, fn_obj_step{}, fn_pop_init{}, fn_build_devlist{}, fn_dev_grow{}, fn_dev_wire{}, fn_dev_finish{}, fn_develop_trace{};
+    Function fn_build_wl{}, fn_brain_step_warp{}, fn_brain_step_64{}, fn_brain_step{}, fn_body_eco{}, fn_check_extinct{};
     Function fn_snn_bench_infer{}, fn_snn_bench_plastic{};
 
     // Runtime-Scalable (256/512/1024) World SoA GPU buffers + 3-Band Acoustics + Persistent WorldObjects & Evasive Prey
@@ -64,14 +64,17 @@ struct GenesisGpu {
     // Population & Unified 3D Tissue + Variable Fan-In Synapse Slab Pool
     Temporary d_dnas, d_bodies, d_creatures, d_needs_dev, d_counters;
     Temporary d_layer_bitmap, d_syn_bitmap;
-    Temporary d_tissue, d_neurons, d_spike_ring, d_spike_ring_next, d_cell_stripes;
-    Temporary d_layer_syn_slabs, d_syn_slabs, d_stripe_src_layer;
-    Temporary d_work_list, d_work_count, d_dev_list, d_dev_meta;
+    Temporary d_tissue, d_neurons, d_spike_ring, d_spike_ring_next;
+    Temporary d_layer_syn_slabs, d_syn_slabs, d_cell_stripe_meta;
+    Temporary d_layer_n_act, d_layer_act_pos, d_layer_pos_to_c, d_layer_active, d_layer_active_next;
+    Temporary d_work_list, d_work_count, d_work_list_64, d_work_count_64, d_work_list_warp, d_work_count_warp, d_dev_list, d_wire_list, d_dev_meta;
 
     WorldBuffers wb{};
     TissuePool pool{};
     bool gpu_sync = false;
     Event sync_ev{};
+    Stream stream_b64{}, stream_dense{};
+    Event ev_wl_done{}, ev_b64_done{}, ev_dense_done{};
 
     void maybe_sync(const char *tag) {
         if (!gpu_sync) return;
@@ -80,6 +83,11 @@ struct GenesisGpu {
     }
 
     ~GenesisGpu() {
+        if (ev_dense_done) s.d.event_free(ev_dense_done);
+        if (ev_b64_done) s.d.event_free(ev_b64_done);
+        if (ev_wl_done) s.d.event_free(ev_wl_done);
+        if (stream_dense) s.d.stream_free(stream_dense);
+        if (stream_b64) s.d.stream_free(stream_b64);
         if (sync_ev) s.d.event_free(sync_ev);
     }
 
@@ -138,22 +146,35 @@ struct GenesisGpu {
           d_neurons(s.d, size_t(max_layers) * TISSUE_CELLS * sizeof(u64)),
           d_spike_ring(s.d, size_t(max_layers) * TISSUE_CELLS * sizeof(u8)),
           d_spike_ring_next(s.d, size_t(max_layers) * TISSUE_CELLS * sizeof(u8)),
-          d_cell_stripes(s.d, size_t(max_layers) * TISSUE_CELLS * sizeof(u8)),
           d_layer_syn_slabs(s.d, size_t(max_layers) * MAX_STRIPES_PER_LAYER * sizeof(u32)),
           d_syn_slabs(s.d, size_t(max_syn_slabs) * LAYER_SYN_QUADS * sizeof(SynQuad)),
-          d_stripe_src_layer(s.d, size_t(max_syn_slabs) * TISSUE_CELLS * sizeof(u8)),
+          d_cell_stripe_meta(s.d, size_t(max_layers) * TISSUE_CELLS * sizeof(SynQuad)),
+          d_layer_n_act(s.d, size_t(max_layers) * sizeof(u16)),
+          d_layer_act_pos(s.d, size_t(max_layers) * TISSUE_CELLS * sizeof(u8)),
+          d_layer_pos_to_c(s.d, size_t(max_layers) * TISSUE_CELLS * sizeof(u8)),
+          d_layer_active(s.d, size_t(max_layers) * sizeof(u8)),
+          d_layer_active_next(s.d, size_t(max_layers) * sizeof(u8)),
           d_work_list(s.d, size_t(max_layers) * sizeof(u32)),
-          d_work_count(s.d, sizeof(u32)),
+          d_work_count(s.d, 2u * sizeof(u32)),
+          d_work_list_64(s.d, size_t(max_layers) * sizeof(u32)),
+          d_work_count_64(s.d, 2u * sizeof(u32)),
+          d_work_list_warp(s.d, size_t(max_layers) * sizeof(u32)),
+          d_work_count_warp(s.d, 2u * sizeof(u32)),
           d_dev_list(s.d, size_t(pop_n) * sizeof(u32)),
-          d_dev_meta(s.d, 2u * sizeof(u32)) {
+          d_wire_list(s.d, size_t(max_layers) * sizeof(u32)),
+          d_dev_meta(s.d, 8u * sizeof(u32)) {
         s.bind(fn_world_init, "genesis_world_init", Image::genesis);
         s.bind(fn_world_step, "genesis_world_step", Image::genesis);
         s.bind(fn_obj_step, "genesis_objects_step", Image::genesis);
         s.bind(fn_pop_init, "genesis_pop_init", Image::genesis);
         s.bind(fn_build_devlist, "genesis_build_devlist", Image::genesis);
-        s.bind(fn_develop, "genesis_develop", Image::genesis);
+        s.bind(fn_dev_grow, "genesis_dev_grow", Image::genesis);
+        s.bind(fn_dev_wire, "genesis_dev_wire", Image::genesis);
+        s.bind(fn_dev_finish, "genesis_dev_finish", Image::genesis);
         s.bind(fn_develop_trace, "genesis_develop_trace", Image::genesis);
         s.bind(fn_build_wl, "genesis_build_worklist", Image::genesis);
+        s.bind(fn_brain_step_warp, "genesis_brain_step_warp", Image::genesis);
+        s.bind(fn_brain_step_64, "genesis_brain_step_64", Image::genesis);
         s.bind(fn_brain_step, "genesis_brain_step", Image::genesis);
         s.bind(fn_body_eco, "genesis_body_ecology", Image::genesis);
         s.bind(fn_check_extinct, "genesis_check_extinct", Image::genesis);
@@ -212,14 +233,28 @@ struct GenesisGpu {
         pool.neurons = reinterpret_cast<u64 *>(d_neurons.ptr);
         pool.spike_ring = reinterpret_cast<u8 *>(d_spike_ring.ptr);
         pool.spike_ring_next = reinterpret_cast<u8 *>(d_spike_ring_next.ptr);
-        pool.cell_stripes = reinterpret_cast<u8 *>(d_cell_stripes.ptr);
         pool.layer_syn_slabs = reinterpret_cast<u32 *>(d_layer_syn_slabs.ptr);
         pool.syn_slabs = reinterpret_cast<SynQuad *>(d_syn_slabs.ptr);
-        pool.stripe_src_layer = reinterpret_cast<u8 *>(d_stripe_src_layer.ptr);
+        pool.cell_stripe_meta = reinterpret_cast<SynQuad *>(d_cell_stripe_meta.ptr);
+        pool.layer_n_act = reinterpret_cast<u16 *>(d_layer_n_act.ptr);
+        pool.layer_act_pos = reinterpret_cast<u8 *>(d_layer_act_pos.ptr);
+        pool.layer_pos_to_c = reinterpret_cast<u8 *>(d_layer_pos_to_c.ptr);
+        pool.layer_active = reinterpret_cast<u8 *>(d_layer_active.ptr);
+        pool.layer_active_next = reinterpret_cast<u8 *>(d_layer_active_next.ptr);
         pool.work_list = reinterpret_cast<u32 *>(d_work_list.ptr);
         pool.work_count = reinterpret_cast<u32 *>(d_work_count.ptr);
+        pool.work_list_64 = reinterpret_cast<u32 *>(d_work_list_64.ptr);
+        pool.work_count_64 = reinterpret_cast<u32 *>(d_work_count_64.ptr);
+        pool.work_list_warp = reinterpret_cast<u32 *>(d_work_list_warp.ptr);
+        pool.work_count_warp = reinterpret_cast<u32 *>(d_work_count_warp.ptr);
         gpu_sync = (std::getenv("AXION_GPU_SYNC") != nullptr);
         if (gpu_sync) s.d.check(s.d.event_new(&sync_ev, 0), "sync ev");
+        // Non-blocking concurrent streams + timing-disabled GPU semaphores for 3-tier brain overlap!
+        s.d.check(s.d.stream_new(&stream_b64, 1u), "stream b64");
+        s.d.check(s.d.stream_new(&stream_dense, 1u), "stream dense");
+        s.d.check(s.d.event_new(&ev_wl_done, 2u), "ev wl");
+        s.d.check(s.d.event_new(&ev_b64_done, 2u), "ev b64");
+        s.d.check(s.d.event_new(&ev_dense_done, 2u), "ev dense");
     }
 
     void reset_pool() {
@@ -227,7 +262,10 @@ struct GenesisGpu {
         s.d.check(s.d.zero(d_syn_bitmap.ptr, 0, size_t((max_syn_slabs + 31u) / 32u) * sizeof(u32)), "zero sbm");
         s.d.check(s.d.zero(d_spike_ring.ptr, 0, size_t(max_layers) * TISSUE_CELLS * sizeof(u8)), "zero ring");
         s.d.check(s.d.zero(d_spike_ring_next.ptr, 0, size_t(max_layers) * TISSUE_CELLS * sizeof(u8)), "zero ring next");
-        s.d.check(s.d.zero(d_cell_stripes.ptr, 0, size_t(max_layers) * TISSUE_CELLS * sizeof(u8)), "zero cs");
+        s.d.check(s.d.zero(d_cell_stripe_meta.ptr, 0, size_t(max_layers) * TISSUE_CELLS * sizeof(SynQuad)), "zero csm");
+        s.d.check(s.d.zero(d_layer_n_act.ptr, 0, size_t(max_layers) * sizeof(u16)), "zero nact");
+        s.d.check(s.d.zero(d_layer_active.ptr, 0, size_t(max_layers) * sizeof(u8)), "zero lact");
+        s.d.check(s.d.zero(d_layer_active_next.ptr, 0, size_t(max_layers) * sizeof(u8)), "zero lactn");
         std::vector<u32> inv(size_t(max_layers) * MAX_STRIPES_PER_LAYER, INVALID_SLAB);
         s.d.check(s.d.upload(d_layer_syn_slabs.ptr, inv.data(), inv.size() * sizeof(u32)), "init lss");
         s.d.check(s.d.zero(d_counters.ptr, 0, sizeof(SimCounters)), "zero counters");
@@ -301,11 +339,20 @@ struct GenesisGpu {
         s.d.check(s.d.launch(fn_build_devlist, 1, 1, 1, 256, 1, 1, 0, nullptr, dl_args, nullptr),
                   "genesis build devlist");
         maybe_sync("sync build_devlist");
-        u32 dev_blocks = std::min<u32>(pop_n, 64u);
-        void *args[]{&d_dnas.ptr, &d_bodies.ptr, &d_creatures.ptr, &pool, &d_needs_dev.ptr, &d_dev_list.ptr, &d_dev_meta.ptr, &seed};
-        s.d.check(s.d.launch(fn_develop, dev_blocks, 1, 1, TISSUE_CELLS, 1, 1, 0, nullptr, args, nullptr),
-                  "genesis develop");
-        maybe_sync("sync develop");
+        u32 grow_blocks = std::min<u32>(pop_n, 104u);
+        void *gargs[]{&d_dnas.ptr, &d_bodies.ptr, &d_creatures.ptr, &pool, &d_dev_list.ptr, &d_wire_list.ptr, &d_dev_meta.ptr, &seed};
+        s.d.check(s.d.launch(fn_dev_grow, grow_blocks, 1, 1, TISSUE_CELLS, 1, 1, 0, nullptr, gargs, nullptr),
+                  "genesis dev grow");
+        maybe_sync("sync dev_grow");
+        u32 wire_blocks = std::min<u32>(max_layers, 104u);
+        void *wargs[]{&d_dnas.ptr, &d_bodies.ptr, &d_creatures.ptr, &pool, &d_wire_list.ptr, &d_dev_meta.ptr, &seed};
+        s.d.check(s.d.launch(fn_dev_wire, wire_blocks, 1, 1, TISSUE_CELLS, 1, 1, 0, nullptr, wargs, nullptr),
+                  "genesis dev wire");
+        maybe_sync("sync dev_wire");
+        void *fargs[]{&d_bodies.ptr, &d_creatures.ptr, &pool, &d_needs_dev.ptr, &d_dev_list.ptr, &d_dev_meta.ptr};
+        s.d.check(s.d.launch(fn_dev_finish, grow_blocks, 1, 1, TISSUE_CELLS, 1, 1, 0, nullptr, fargs, nullptr),
+                  "genesis dev finish");
+        maybe_sync("sync dev_finish");
     }
 
     void step_world(u32 tick, u32 shift_chem, u32 challenge_tier, u32 seed) {
@@ -332,25 +379,43 @@ struct GenesisGpu {
     }
 
     void step_brains(u32 tick, AblationFlags abl) {
-        // Single-CTA shared-prefix worklist zeroes *pool.work_count on-device & updates closed-mass wb.eco_state!
+        // Heavy-first 3-tier worklist -> CONCURRENT 3-stream dynamic work-stealing (warp || b64 || dense)!
         void *wl_args[]{&d_creatures.ptr, &pool, &wb, &pop_n};
         s.d.check(s.d.launch(fn_build_wl, 1, 1, 1, 256, 1, 1, 0, nullptr, wl_args, nullptr),
                   "genesis build worklist");
-        maybe_sync("sync build_worklist");
-        // Persistent Blackwell SM grid-stride (256 CTAs = ~3x SM oversubscription, 4x less launch overhead!)
-        u32 brain_blocks = std::min<u32>(max_layers, 256u);
+        s.d.check(s.d.record(ev_wl_done, nullptr), "rec wl");
+        s.d.check(s.d.stream_wait_event(stream_b64, ev_wl_done, 0u), "wait wl b64");
+        s.d.check(s.d.stream_wait_event(stream_dense, ev_wl_done, 0u), "wait wl dense");
+
         void *args[]{&d_dnas.ptr, &d_bodies.ptr, &d_creatures.ptr, &wb, &pool, &d_counters.ptr, &tick, &abl};
-        s.d.check(s.d.launch(fn_brain_step, brain_blocks, 1, 1, TISSUE_CELLS, 1, 1, 0, nullptr, args, nullptr),
+        // LPT 3-stream concurrent launch: heavy dense FIRST (104 CTAs = 4/SM) -> medium b64 SECOND (416 CTAs = 16/SM) -> fine-grained warp THIRD (104 CTAs)!
+        u32 brain_blocks = std::min<u32>(max_layers, 104u);
+        s.d.check(s.d.launch(fn_brain_step, brain_blocks, 1, 1, TISSUE_CELLS, 1, 1, 0, stream_dense, args, nullptr),
                   "genesis brain step");
+        s.d.check(s.d.record(ev_dense_done, stream_dense), "rec dense");
+
+        u32 b64_blocks = std::min<u32>(max_layers, 416u);
+        s.d.check(s.d.launch(fn_brain_step_64, b64_blocks, 1, 1, 64, 1, 1, 0, stream_b64, args, nullptr),
+                  "genesis brain step 64");
+        s.d.check(s.d.record(ev_b64_done, stream_b64), "rec b64");
+
+        u32 warp_blocks = std::min<u32>((max_layers + 7u) / 8u, 104u);
+        s.d.check(s.d.launch(fn_brain_step_warp, warp_blocks, 1, 1, TISSUE_CELLS, 1, 1, 0, nullptr, args, nullptr),
+                  "genesis brain step warp");
+
+        s.d.check(s.d.stream_wait_event(nullptr, ev_b64_done, 0u), "join b64");
+        s.d.check(s.d.stream_wait_event(nullptr, ev_dense_done, 0u), "join dense");
         std::swap(pool.spike_ring, pool.spike_ring_next);
+        std::swap(pool.layer_active, pool.layer_active_next);
         maybe_sync("sync brain_step");
     }
 
     void step_bodies(u32 tick, u32 seed, AblationFlags abl) {
-        u32 blocks = (pop_n + 127u) / 128u;
+        // 32 threads/CTA saturates all Blackwell SMs even at pop=256/512/1024!
+        u32 blocks = (pop_n + 31u) / 32u;
         void *args[]{&d_dnas.ptr, &d_bodies.ptr, &d_creatures.ptr, &d_needs_dev.ptr, &wb, &pool, &d_counters.ptr,
                      &pop_n, &tick, &seed, &abl};
-        s.d.check(s.d.launch(fn_body_eco, blocks, 1, 1, 128, 1, 1, 0, nullptr, args, nullptr), "genesis body ecology");
+        s.d.check(s.d.launch(fn_body_eco, blocks, 1, 1, 32, 1, 1, 0, nullptr, args, nullptr), "genesis body ecology");
         maybe_sync("sync body_ecology");
     }
 
@@ -372,14 +437,18 @@ struct GenesisGpu {
         Temporary tdna(s.d, sizeof(GenesisDNA)), tbp(s.d, sizeof(BodyPhenotype)), tcr(s.d, sizeof(CreatureState)),
             tsnap(s.d, sizeof(DevSnapshots)), tlbm(s.d, TLBM_W * sizeof(u32)), tsbm(s.d, (TS / 32u) * sizeof(u32)),
             ttis(s.d, TL * TISSUE_CELLS * sizeof(u64)), tneu(s.d, TL * TISSUE_CELLS * sizeof(u64)),
-            tring(s.d, TL * TISSUE_CELLS * sizeof(u8)), tcs(s.d, TL * TISSUE_CELLS * sizeof(u8)),
-            tlss(s.d, TL * MAX_STRIPES_PER_LAYER * sizeof(u32)), tsyn(s.d, TS * LAYER_SYN_QUADS * sizeof(SynQuad)),
-            tsrc(s.d, TS * TISSUE_CELLS * sizeof(u8));
+            tring(s.d, TL * TISSUE_CELLS * sizeof(u8)), tlss(s.d, TL * MAX_STRIPES_PER_LAYER * sizeof(u32)),
+            tsyn(s.d, TS * LAYER_SYN_QUADS * sizeof(SynQuad)), tmeta(s.d, TL * TISSUE_CELLS * sizeof(SynQuad)),
+            tnact(s.d, TL * sizeof(u16)), tactp(s.d, TL * TISSUE_CELLS * sizeof(u8)),
+            tp2c(s.d, TL * TISSUE_CELLS * sizeof(u8)), tlact(s.d, TL * sizeof(u8));
         std::array<u32, TLBM_W> lbm0{};
         lbm0[0] = 1u;
         s.d.check(s.d.upload(tlbm.ptr, lbm0.data(), sizeof(lbm0)), "t lbm");
         s.d.check(s.d.zero(tsbm.ptr, 0, (TS / 32u) * sizeof(u32)), "t sbm");
         s.d.check(s.d.zero(tsnap.ptr, 0, sizeof(DevSnapshots)), "t snap");
+        s.d.check(s.d.zero(tmeta.ptr, 0, TL * TISSUE_CELLS * sizeof(SynQuad)), "t meta");
+        s.d.check(s.d.zero(tnact.ptr, 0, TL * sizeof(u16)), "t nact");
+        s.d.check(s.d.zero(tlact.ptr, 0, TL * sizeof(u8)), "t lact");
         std::vector<u32> inv(TL * MAX_STRIPES_PER_LAYER, INVALID_SLAB);
         s.d.check(s.d.upload(tlss.ptr, inv.data(), inv.size() * sizeof(u32)), "t lss");
 
@@ -399,10 +468,14 @@ struct GenesisGpu {
         tp.neurons = reinterpret_cast<u64 *>(tneu.ptr);
         tp.spike_ring = reinterpret_cast<u8 *>(tring.ptr);
         tp.spike_ring_next = reinterpret_cast<u8 *>(tring.ptr);
-        tp.cell_stripes = reinterpret_cast<u8 *>(tcs.ptr);
         tp.layer_syn_slabs = reinterpret_cast<u32 *>(tlss.ptr);
         tp.syn_slabs = reinterpret_cast<SynQuad *>(tsyn.ptr);
-        tp.stripe_src_layer = reinterpret_cast<u8 *>(tsrc.ptr);
+        tp.cell_stripe_meta = reinterpret_cast<SynQuad *>(tmeta.ptr);
+        tp.layer_n_act = reinterpret_cast<u16 *>(tnact.ptr);
+        tp.layer_act_pos = reinterpret_cast<u8 *>(tactp.ptr);
+        tp.layer_pos_to_c = reinterpret_cast<u8 *>(tp2c.ptr);
+        tp.layer_active = reinterpret_cast<u8 *>(tlact.ptr);
+        tp.layer_active_next = reinterpret_cast<u8 *>(tlact.ptr);
 
         void *args[]{&tdna.ptr, &tbp.ptr, &tcr.ptr, &tp, &tsnap.ptr, &seed};
         s.d.check(s.d.launch(fn_develop_trace, 1, 1, 1, TISSUE_CELLS, 1, 1, 0, nullptr, args, nullptr),
@@ -674,14 +747,24 @@ void emit_visual_snapshot(GenesisGpu &gpu, const std::vector<GenesisDNA> &dnas,
     std::vector<std::pair<u32, std::vector<u64>>> all_tis;
     bool has_l1 = false;
 
+    std::array<u16, MAX_LAYERS_PER_CREATURE> l_nact{};
+    std::array<std::array<u8, TISSUE_CELLS>, MAX_LAYERS_PER_CREATURE> l_act_pos{};
+    for (u32 z = 0; z < best_layers && z < MAX_LAYERS_PER_CREATURE; ++z) {
+        u32 sl = crs[best_idx].layer_slabs[z];
+        if (sl == INVALID_SLAB || sl >= gpu.max_layers) continue;
+        gpu.s.d.check(gpu.s.d.download(&l_nact[z], gpu.d_layer_n_act.ptr + size_t(sl) * sizeof(u16), sizeof(u16)), "dl nact");
+        l_nact[z] = u16(layer_nact_cnt(l_nact[z]));
+        gpu.s.d.check(gpu.s.d.download(l_act_pos[z].data(), gpu.d_layer_act_pos.ptr + size_t(sl) * TISSUE_CELLS, TISSUE_CELLS), "dl actp");
+    }
+
     for (u32 z = 0; z < best_layers && z < MAX_LAYERS_PER_CREATURE; ++z) {
         u32 sl = crs[best_idx].layer_slabs[z];
         if (sl == INVALID_SLAB || sl >= gpu.max_layers) continue;
         std::vector<u64> tis(TISSUE_CELLS);
-        std::vector<u8> cs(TISSUE_CELLS);
+        std::vector<SynQuad> cmeta(TISSUE_CELLS);
         std::vector<u32> lss(MAX_STRIPES_PER_LAYER);
         gpu.s.d.check(gpu.s.d.download(tis.data(), gpu.d_tissue.ptr + size_t(sl) * TISSUE_CELLS * sizeof(u64), TISSUE_CELLS * sizeof(u64)), "dl tis");
-        gpu.s.d.check(gpu.s.d.download(cs.data(), gpu.d_cell_stripes.ptr + size_t(sl) * TISSUE_CELLS * sizeof(u8), TISSUE_CELLS * sizeof(u8)), "dl cs");
+        gpu.s.d.check(gpu.s.d.download(cmeta.data(), gpu.d_cell_stripe_meta.ptr + size_t(sl) * TISSUE_CELLS * sizeof(SynQuad), TISSUE_CELLS * sizeof(SynQuad)), "dl cmeta");
         gpu.s.d.check(gpu.s.d.download(lss.data(), gpu.d_layer_syn_slabs.ptr + size_t(sl) * MAX_STRIPES_PER_LAYER * sizeof(u32), MAX_STRIPES_PER_LAYER * sizeof(u32)), "dl lss");
         if (z == 0u) l0_tis = tis;
         if (z == 1u) { l1_tis = tis; has_l1 = true; }
@@ -695,24 +778,27 @@ void emit_visual_snapshot(GenesisGpu &gpu, const std::vector<GenesisDNA> &dnas,
             else if (tk == TK_NEU_MOD) ++lprof[z].mod;
             else if (tk >= TK_STRUCT && tk <= TK_GLAND) ++lprof[z].soma;
         }
+        u32 zn = std::min<u32>(l_nact[z], TISSUE_CELLS);
         for (u32 st = 0; st < MAX_STRIPES_PER_LAYER; ++st) {
             u32 ss = lss[st];
             if (ss == INVALID_SLAB || ss >= gpu.max_syn_slabs) continue;
             std::vector<SynQuad> sqv(LAYER_SYN_QUADS);
-            std::vector<u8> src_l(TISSUE_CELLS);
             gpu.s.d.check(gpu.s.d.download(sqv.data(), gpu.d_syn_slabs.ptr + size_t(ss) * LAYER_SYN_QUADS * sizeof(SynQuad), LAYER_SYN_QUADS * sizeof(SynQuad)), "dl syn");
-            gpu.s.d.check(gpu.s.d.download(src_l.data(), gpu.d_stripe_src_layer.ptr + size_t(ss) * TISSUE_CELLS * sizeof(u8), TISSUE_CELLS * sizeof(u8)), "dl src");
-            for (u32 post = 0; post < TISSUE_CELLS; ++post) {
-                if (st >= u32(cs[post] & 0x0fu)) continue;
-                u32 sz = decode_src_layer(z, src_l[post], best_layers);
+            for (u32 post_c = 0; post_c < zn; ++post_c) {
+                if (st >= (cmeta[post_c].w & 0x0fu)) continue;
+                u32 post = u32(l_act_pos[z][post_c]);
+                u32 raw_sl = meta_get_st(cmeta[post_c].x, cmeta[post_c].y, cmeta[post_c].z, st);
+                u32 sz = decode_src_layer(z, raw_sl, best_layers);
                 bool cross = (sz != z);
                 for (u32 g = 0; g < QUADS_PER_STRIPE; ++g) {
-                    const SynQuad &sq = sqv[g * TISSUE_CELLS + post];
+                    const SynQuad &sq = sqv[syn_quad_idx(post_c, g)];
                     u32 words[4]{sq.x, sq.y, sq.z, sq.w};
                     for (u32 j = 0; j < 4u; ++j) {
                         u32 sw = words[j];
                         i32 w = syn_weight(sw);
                         if (w == 0) continue;
+                        u32 pre_c = syn_pre(sw);
+                        u32 pre = (sz < MAX_LAYERS_PER_CREATURE && pre_c < l_nact[sz]) ? u32(l_act_pos[sz][pre_c]) : pre_c;
                         u32 comp = syn_comp(sw);
                         u32 del = syn_delay(sw);
                         u32 rid = (sw >> 27) & 3u;
@@ -727,9 +813,9 @@ void emit_visual_snapshot(GenesisGpu &gpu, const std::vector<GenesisDNA> &dnas,
                         if (comp == 0u) ++basal_cnt; else ++apical_cnt;
                         delay_sum += double(del + 1u);
                         if (z == 0u && std::abs(w) >= 22)
-                            edges.push_back({syn_pre(sw), post, comp, del, cross ? 1u : 0u, w});
+                            edges.push_back({pre, post, comp, del, cross ? 1u : 0u, w});
                         if ((cross && std::abs(w) >= 20) || (!cross && std::abs(w) >= 26 && ((post + j) & 3u) == 0u))
-                            edges3d.push_back({sz, syn_pre(sw), z, post, comp, w});
+                            edges3d.push_back({sz, pre, z, post, comp, w});
                     }
                 }
             }
@@ -910,18 +996,38 @@ void emit_visual_snapshot(GenesisGpu &gpu, const std::vector<GenesisDNA> &dnas,
     }
 }
 
-int run_bench(Session &s, u32 pop_n, u32 substeps, u32 repeats, u32 world_size = WORLD_W) {
-    u32 max_layers = pop_n * 8u;
+int run_bench(Session &s, u32 pop_n, u32 substeps, u32 repeats, u32 world_size = WORLD_W,
+              const std::string &load_path = "") {
+    u32 max_layers = pop_n * (load_path.empty() ? 8u : 20u);
     GenesisGpu gpu(s, pop_n, max_layers, world_size);
     gpu.init_world(42u, 0u);
-    gpu.init_pop(pop_n, 42u);
-    gpu.step_develop(42u);
+    if (!load_path.empty()) {
+        u32 lt = 0, ls = 0;
+        std::vector<GenesisDNA> ldnas;
+        std::vector<CreatureState> lcrs;
+        bool has_s = false;
+        load_checkpoint(load_path, lt, ls, ldnas, lcrs, has_s);
+        std::vector<GenesisDNA> alive_only;
+        for (size_t i = 0; i < lcrs.size() && i < ldnas.size(); ++i)
+            if (lcrs[i].alive == 1u) alive_only.push_back(ldnas[i]);
+        if (!alive_only.empty()) ldnas = std::move(alive_only);
+        for (u32 t = 0; t < 64u; ++t) gpu.step_world(t, 0u, 2u, 42u);
+        gpu.upload_dnas_and_spawn(ldnas, pop_n, 42u);
+        gpu.step_develop(42u);
+    } else {
+        gpu.init_pop(pop_n, 42u);
+        gpu.step_develop(42u);
+    }
 
     int regs_snn = 0, lmem_snn = 0, smem_snn = 0;
     int regs_pla = 0, lmem_pla = 0, smem_pla = 0;
     int regs_wld = 0, lmem_wld = 0, smem_wld = 0;
     int regs_dev = 0, lmem_dev = 0, smem_dev = 0;
+    int regs_dw = 0, lmem_dw = 0, smem_dw = 0;
+    int regs_df = 0, lmem_df = 0, smem_df = 0;
     int regs_brn = 0, lmem_brn = 0, smem_brn = 0;
+    int regs_b64 = 0, lmem_b64 = 0, smem_b64 = 0;
+    int regs_wrp = 0, lmem_wrp = 0, smem_wrp = 0;
     s.d.check(s.d.func_attr(&regs_snn, 4, gpu.fn_snn_bench_infer), "snn regs");
     s.d.check(s.d.func_attr(&lmem_snn, 2, gpu.fn_snn_bench_infer), "snn lmem");
     s.d.check(s.d.func_attr(&smem_snn, 1, gpu.fn_snn_bench_infer), "snn smem");
@@ -931,12 +1037,27 @@ int run_bench(Session &s, u32 pop_n, u32 substeps, u32 repeats, u32 world_size =
     s.d.check(s.d.func_attr(&regs_wld, 4, gpu.fn_world_step), "world regs");
     s.d.check(s.d.func_attr(&lmem_wld, 2, gpu.fn_world_step), "world lmem");
     s.d.check(s.d.func_attr(&smem_wld, 1, gpu.fn_world_step), "world smem");
-    s.d.check(s.d.func_attr(&regs_dev, 4, gpu.fn_develop), "dev regs");
-    s.d.check(s.d.func_attr(&lmem_dev, 2, gpu.fn_develop), "dev lmem");
-    s.d.check(s.d.func_attr(&smem_dev, 1, gpu.fn_develop), "dev smem");
+    s.d.check(s.d.func_attr(&regs_dev, 4, gpu.fn_dev_grow), "dev grow regs");
+    s.d.check(s.d.func_attr(&lmem_dev, 2, gpu.fn_dev_grow), "dev grow lmem");
+    s.d.check(s.d.func_attr(&smem_dev, 1, gpu.fn_dev_grow), "dev grow smem");
+    s.d.check(s.d.func_attr(&regs_dw, 4, gpu.fn_dev_wire), "dev wire regs");
+    s.d.check(s.d.func_attr(&lmem_dw, 2, gpu.fn_dev_wire), "dev wire lmem");
+    s.d.check(s.d.func_attr(&smem_dw, 1, gpu.fn_dev_wire), "dev wire smem");
+    s.d.check(s.d.func_attr(&regs_df, 4, gpu.fn_dev_finish), "dev fin regs");
+    s.d.check(s.d.func_attr(&lmem_df, 2, gpu.fn_dev_finish), "dev fin lmem");
+    s.d.check(s.d.func_attr(&smem_df, 1, gpu.fn_dev_finish), "dev fin smem");
+    regs_dev = std::max({regs_dev, regs_dw, regs_df});
+    lmem_dev = lmem_dev + lmem_dw + lmem_df;
+    smem_dev = std::max({smem_dev, smem_dw, smem_df});
     s.d.check(s.d.func_attr(&regs_brn, 4, gpu.fn_brain_step), "brn regs");
     s.d.check(s.d.func_attr(&lmem_brn, 2, gpu.fn_brain_step), "brn lmem");
     s.d.check(s.d.func_attr(&smem_brn, 1, gpu.fn_brain_step), "brn smem");
+    s.d.check(s.d.func_attr(&regs_b64, 4, gpu.fn_brain_step_64), "b64 regs");
+    s.d.check(s.d.func_attr(&lmem_b64, 2, gpu.fn_brain_step_64), "b64 lmem");
+    s.d.check(s.d.func_attr(&smem_b64, 1, gpu.fn_brain_step_64), "b64 smem");
+    s.d.check(s.d.func_attr(&regs_wrp, 4, gpu.fn_brain_step_warp), "wrp regs");
+    s.d.check(s.d.func_attr(&lmem_wrp, 2, gpu.fn_brain_step_warp), "wrp lmem");
+    s.d.check(s.d.func_attr(&smem_wrp, 1, gpu.fn_brain_step_warp), "wrp smem");
 
     Event a{}, b{};
     s.d.check(s.d.event_new(&a, 0), "ev a");
@@ -992,59 +1113,139 @@ int run_bench(Session &s, u32 pop_n, u32 substeps, u32 repeats, u32 world_size =
     double world_us = wtimes[wtimes.size() / 2] * 1000.0;
 
     std::vector<double> dtimes;
-    for (u32 r = 0; r < repeats; ++r) {
-        gpu.init_pop(pop_n, 100u + r);
-        s.d.check(s.d.record(a, nullptr), "rec da");
-        gpu.step_develop(100u + r);
-        s.d.check(s.d.record(b, nullptr), "rec db");
-        s.d.check(s.d.wait(b), "wait db");
-        float ms = 0.0f;
-        s.d.check(s.d.elapsed(&ms, a, b), "delapsed");
-        dtimes.push_back(double(ms));
+    if (load_path.empty()) {
+        for (u32 r = 0; r < repeats; ++r) {
+            gpu.init_pop(pop_n, 100u + r);
+            s.d.check(s.d.record(a, nullptr), "rec da");
+            gpu.step_develop(100u + r);
+            s.d.check(s.d.record(b, nullptr), "rec db");
+            s.d.check(s.d.wait(b), "wait db");
+            float ms = 0.0f;
+            s.d.check(s.d.elapsed(&ms, a, b), "delapsed");
+            dtimes.push_back(double(ms));
+        }
+    } else {
+        // Measure morphogenesis on the actual evolved colony!
+        u32 lt = 0, ls = 0;
+        std::vector<GenesisDNA> ldnas;
+        std::vector<CreatureState> lcrs;
+        bool has_s = false;
+        load_checkpoint(load_path, lt, ls, ldnas, lcrs, has_s);
+        std::vector<GenesisDNA> alive_only;
+        for (size_t i = 0; i < lcrs.size() && i < ldnas.size(); ++i)
+            if (lcrs[i].alive == 1u) alive_only.push_back(ldnas[i]);
+        if (!alive_only.empty()) ldnas = std::move(alive_only);
+        for (u32 r = 0; r < std::min(repeats, 3u); ++r) {
+            gpu.upload_dnas_and_spawn(ldnas, pop_n, 100u + r);
+            s.d.check(s.d.record(a, nullptr), "rec da");
+            gpu.step_develop(100u + r);
+            s.d.check(s.d.record(b, nullptr), "rec db");
+            s.d.check(s.d.wait(b), "wait db");
+            float ms = 0.0f;
+            s.d.check(s.d.elapsed(&ms, a, b), "delapsed");
+            dtimes.push_back(double(ms));
+        }
     }
     std::sort(dtimes.begin(), dtimes.end());
     double dev_ms = dtimes[dtimes.size() / 2];
 
-    constexpr u32 FBATCH = 32u;
+    const u32 FBATCH = load_path.empty() ? 32u : 128u;
     AblationFlags abl{};
-    abl.challenge_tier = 1u;
-    std::vector<double> ftimes, w_sub_t, b_sub_t, e_sub_t, d_sub_t;
-    Event s1{}, s2{}, s3{}, s4{};
+    abl.challenge_tier = load_path.empty() ? 1u : 2u;
+    if (!load_path.empty()) {
+        // Warm up 256 ticks into steady-state reproduction + maturation!
+        for (u32 t = 0; t < 256u; ++t) {
+            gpu.step_world(t + 64u, 0u, abl.challenge_tier, 42u);
+            gpu.step_brains(t, abl);
+            gpu.step_bodies(t, 42u, abl);
+            if ((t & 15u) == 15u) gpu.step_develop(42u + t);
+        }
+    }
+    std::vector<double> ftimes, w_sub_t, o_sub_t, b_sub_t, bw_sub_t, b6_sub_t, bd_sub_t, e_sub_t, d_sub_t;
+    Event s1{}, s2{}, s2o{}, s2w{}, s26{}, s2d{}, s3{}, s4{};
     s.d.check(s.d.event_new(&s1, 0), "ev s1");
     s.d.check(s.d.event_new(&s2, 0), "ev s2");
+    s.d.check(s.d.event_new(&s2o, 0), "ev s2o");
+    s.d.check(s.d.event_new(&s2w, 0), "ev s2w");
+    s.d.check(s.d.event_new(&s26, 0), "ev s26");
+    s.d.check(s.d.event_new(&s2d, 0), "ev s2d");
     s.d.check(s.d.event_new(&s3, 0), "ev s3");
     s.d.check(s.d.event_new(&s4, 0), "ev s4");
     for (u32 r = 0; r < repeats; ++r) {
-        double wt = 0.0, bt = 0.0, et = 0.0, dt = 0.0;
+        double wt = 0.0, ot = 0.0, bt = 0.0, bwt = 0.0, b6t = 0.0, bdt = 0.0, et = 0.0, dt = 0.0;
+        u32 t_base = (load_path.empty() ? 0u : 256u) + r * FBATCH;
         s.d.check(s.d.record(a, nullptr), "rec fa");
         for (u32 k = 0; k < FBATCH; ++k) {
+            u32 tk = t_base + k;
             if (r + 1u == repeats) {
                 s.d.check(s.d.record(s1, nullptr), "k1");
-                gpu.step_world(k, 0u, 1u, 42u);
+                u32 wtick = tk + 64u, sh = 0u, ct = abl.challenge_tier, sd = 42u;
+                void *wargs[]{&gpu.wb, &wtick, &sh, &ct, &sd};
+                s.d.check(s.d.launch(gpu.fn_world_step, gpu.world_w / 16u, gpu.world_h / 16u, 1, 16, 16, 1, 0, nullptr, wargs, nullptr), "bw");
+                std::swap(gpu.wb.water, gpu.wb.water_next);
+                std::swap(gpu.wb.temp, gpu.wb.temp_next);
+                std::swap(gpu.wb.chem_a, gpu.wb.chem_a_next);
+                std::swap(gpu.wb.chem_b, gpu.wb.chem_b_next);
+                std::swap(gpu.wb.chem_c, gpu.wb.chem_c_next);
+                std::swap(gpu.wb.chem_d, gpu.wb.chem_d_next);
+                float *op = gpu.wb.acoust_prev; gpu.wb.acoust_prev = gpu.wb.acoust_p; gpu.wb.acoust_p = gpu.wb.acoust_next; gpu.wb.acoust_next = op;
+                float *o0 = gpu.wb.acoust_v0_prev; gpu.wb.acoust_v0_prev = gpu.wb.acoust_v0; gpu.wb.acoust_v0 = gpu.wb.acoust_v0_next; gpu.wb.acoust_v0_next = o0;
+                float *o1 = gpu.wb.acoust_v1_prev; gpu.wb.acoust_v1_prev = gpu.wb.acoust_v1; gpu.wb.acoust_v1 = gpu.wb.acoust_v1_next; gpu.wb.acoust_v1_next = o1;
+                float *o2 = gpu.wb.acoust_v2_prev; gpu.wb.acoust_v2_prev = gpu.wb.acoust_v2; gpu.wb.acoust_v2 = gpu.wb.acoust_v2_next; gpu.wb.acoust_v2_next = o2;
                 s.d.check(s.d.record(s2, nullptr), "k2");
-                gpu.step_brains(k, abl);
+                u32 ob_blocks = (gpu.max_objects + 127u) / 128u;
+                void *ob_args[]{&gpu.wb, &gpu.d_creatures.ptr, &gpu.d_counters.ptr, &gpu.pop_n, &wtick, &sd, &sh};
+                s.d.check(s.d.launch(gpu.fn_obj_step, ob_blocks, 1, 1, 128, 1, 1, 0, nullptr, ob_args, nullptr), "bo");
+                s.d.check(s.d.record(s2o, nullptr), "k2o");
+                void *wl_args[]{&gpu.d_creatures.ptr, &gpu.pool, &gpu.wb, &gpu.pop_n};
+                s.d.check(s.d.launch(gpu.fn_build_wl, 1, 1, 1, 256, 1, 1, 0, nullptr, wl_args, nullptr), "bwl");
+                s.d.check(s.d.record(gpu.ev_wl_done, nullptr), "rec bwl");
+                s.d.check(s.d.stream_wait_event(gpu.stream_b64, gpu.ev_wl_done, 0u), "wb6");
+                s.d.check(s.d.stream_wait_event(gpu.stream_dense, gpu.ev_wl_done, 0u), "wbd");
+                void *bargs[]{&gpu.d_dnas.ptr, &gpu.d_bodies.ptr, &gpu.d_creatures.ptr, &gpu.wb, &gpu.pool, &gpu.d_counters.ptr, &tk, &abl};
+                u32 brain_blocks = std::min<u32>(gpu.max_layers, 104u);
+                s.d.check(s.d.launch(gpu.fn_brain_step, brain_blocks, 1, 1, TISSUE_CELLS, 1, 1, 0, gpu.stream_dense, bargs, nullptr), "bbd");
+                s.d.check(s.d.record(s2d, gpu.stream_dense), "k2d");
+                u32 b64_blocks = std::min<u32>(gpu.max_layers, 416u);
+                s.d.check(s.d.launch(gpu.fn_brain_step_64, b64_blocks, 1, 1, 64, 1, 1, 0, gpu.stream_b64, bargs, nullptr), "bb6");
+                s.d.check(s.d.record(s26, gpu.stream_b64), "k26");
+                u32 warp_blocks = std::min<u32>((gpu.max_layers + 7u) / 8u, 104u);
+                s.d.check(s.d.launch(gpu.fn_brain_step_warp, warp_blocks, 1, 1, TISSUE_CELLS, 1, 1, 0, nullptr, bargs, nullptr), "bbw");
+                s.d.check(s.d.record(s2w, nullptr), "k2w");
+                s.d.check(s.d.stream_wait_event(nullptr, s26, 0u), "jb6");
+                s.d.check(s.d.stream_wait_event(nullptr, s2d, 0u), "jbd");
+                std::swap(gpu.pool.spike_ring, gpu.pool.spike_ring_next);
+                std::swap(gpu.pool.layer_active, gpu.pool.layer_active_next);
                 s.d.check(s.d.record(s3, nullptr), "k3");
-                gpu.step_bodies(k, 42u, abl);
+                gpu.step_bodies(tk, 42u, abl);
                 s.d.check(s.d.record(s4, nullptr), "k4");
-                gpu.step_develop(42u + k);
+                if ((tk & 15u) == 15u) gpu.step_develop(42u + tk);
                 s.d.check(s.d.record(b, nullptr), "k5");
                 s.d.check(s.d.wait(b), "kw");
-                float tw = 0, tb = 0, te = 0, td = 0;
+                float tw = 0, to = 0, tb = 0, tbw = 0, tb6 = 0, tbd = 0, te = 0, td = 0;
                 s.d.check(s.d.elapsed(&tw, s1, s2), "ew");
-                s.d.check(s.d.elapsed(&tb, s2, s3), "eb");
+                s.d.check(s.d.elapsed(&to, s2, s2o), "eo");
+                s.d.check(s.d.elapsed(&tbw, s2o, s2w), "ebw");
+                s.d.check(s.d.elapsed(&tb6, s2o, s26), "eb6");
+                s.d.check(s.d.elapsed(&tbd, s2o, s2d), "ebd");
+                s.d.check(s.d.elapsed(&tb, s2o, s3), "eb");
                 s.d.check(s.d.elapsed(&te, s3, s4), "ee");
                 s.d.check(s.d.elapsed(&td, s4, b), "ed");
-                wt += tw; bt += tb; et += te; dt += td;
+                wt += tw; ot += to; bt += tb; bwt += tbw; b6t += tb6; bdt += tbd; et += te; dt += td;
             } else {
-                gpu.step_world(k, 0u, 1u, 42u);
-                gpu.step_brains(k, abl);
-                gpu.step_bodies(k, 42u, abl);
-                gpu.step_develop(42u + k);
+                gpu.step_world(tk + 64u, 0u, abl.challenge_tier, 42u);
+                gpu.step_brains(tk, abl);
+                gpu.step_bodies(tk, 42u, abl);
+                if ((tk & 15u) == 15u) gpu.step_develop(42u + tk);
             }
         }
         if (r + 1u == repeats) {
             w_sub_t.push_back(wt * 1000.0 / FBATCH);
+            o_sub_t.push_back(ot * 1000.0 / FBATCH);
             b_sub_t.push_back(bt * 1000.0 / FBATCH);
+            bw_sub_t.push_back(bwt * 1000.0 / FBATCH);
+            b6_sub_t.push_back(b6t * 1000.0 / FBATCH);
+            bd_sub_t.push_back(bdt * 1000.0 / FBATCH);
             e_sub_t.push_back(et * 1000.0 / FBATCH);
             d_sub_t.push_back(dt * 1000.0 / FBATCH);
         } else {
@@ -1055,14 +1256,22 @@ int run_bench(Session &s, u32 pop_n, u32 substeps, u32 repeats, u32 world_size =
             ftimes.push_back(double(ms) / FBATCH);
         }
     }
-    s.d.event_free(s4); s.d.event_free(s3); s.d.event_free(s2); s.d.event_free(s1);
+    s.d.event_free(s4); s.d.event_free(s3); s.d.event_free(s2d); s.d.event_free(s26); s.d.event_free(s2w); s.d.event_free(s2o); s.d.event_free(s2); s.d.event_free(s1);
     std::sort(ftimes.begin(), ftimes.end());
     double full_us = ftimes[ftimes.size() / 2] * 1000.0;
     double mcreature_ticks_s = (double(pop_n) / (full_us * 1e-6)) * 1e-6;
     double prof_w = w_sub_t.empty() ? 0.0 : w_sub_t[0];
+    double prof_o = o_sub_t.empty() ? 0.0 : o_sub_t[0];
     double prof_b = b_sub_t.empty() ? 0.0 : b_sub_t[0];
+    double prof_bw = bw_sub_t.empty() ? 0.0 : bw_sub_t[0];
+    double prof_b6 = b6_sub_t.empty() ? 0.0 : b6_sub_t[0];
+    double prof_bd = bd_sub_t.empty() ? 0.0 : bd_sub_t[0];
     double prof_e = e_sub_t.empty() ? 0.0 : e_sub_t[0];
     double prof_d = d_sub_t.empty() ? 0.0 : d_sub_t[0];
+    u32 work_layers = 0u, work_layers_64 = 0u, work_layers_warp = 0u;
+    s.d.check(s.d.download(&work_layers, gpu.d_work_count.ptr, sizeof(u32)), "dl wl");
+    s.d.check(s.d.download(&work_layers_64, gpu.d_work_count_64.ptr, sizeof(u32)), "dl wl64");
+    s.d.check(s.d.download(&work_layers_warp, gpu.d_work_count_warp.ptr, sizeof(u32)), "dl wlw");
 
     s.d.event_free(b);
     s.d.event_free(a);
@@ -1099,13 +1308,19 @@ int run_bench(Session &s, u32 pop_n, u32 substeps, u32 repeats, u32 world_size =
               << "  regs=" << regs_dev << "  local_B=" << lmem_dev << "  shared_B=" << smem_dev << '\n';
 
     std::cout << "genesis_bench=coupled_alife  creatures=" << pop_n
+              << "  work_layers=" << (work_layers_warp + work_layers_64 + work_layers)
+              << "  warp_layers=" << work_layers_warp << "  l64_layers=" << work_layers_64 << "  dense_layers=" << work_layers
               << "  tick_us=" << std::setprecision(2) << full_us
               << "  ticks/s=" << std::setprecision(1) << (1e6 / full_us)
               << "  Mcreature_ticks/s=" << std::setprecision(3) << mcreature_ticks_s
               << "  world_us=" << std::setprecision(1) << prof_w
-              << "  brain_us=" << prof_b << "  body_us=" << prof_e << "  dev_us=" << prof_d
-              << "  brain_regs=" << regs_brn << "  brain_local_B=" << lmem_brn << "  brain_shared_B=" << smem_brn << '\n';
-    {
+              << "  obj_us=" << prof_o
+              << "  brain_us=" << prof_b << " (warp=" << prof_bw << ",b64=" << prof_b6 << ",dense=" << prof_bd << ")"
+              << "  body_us=" << prof_e << "  dev_us=" << prof_d
+              << "  brain_regs=" << regs_brn << "  brain_local_B=" << lmem_brn << "  brain_shared_B=" << smem_brn
+              << "  b64_regs=" << regs_b64 << "  b64_local_B=" << lmem_b64 << "  b64_shared_B=" << smem_b64
+              << "  warp_regs=" << regs_wrp << "  warp_local_B=" << lmem_wrp << "  warp_shared_B=" << smem_wrp << '\n';
+    if (load_path.empty()) {
         std::vector<GenesisDNA> bdnas(pop_n);
         std::vector<CreatureState> bcrs(pop_n);
         std::vector<BodyPhenotype> bbps(pop_n);
@@ -1138,7 +1353,7 @@ AssayResult run_heldout_assay(Session &s, const std::vector<GenesisDNA> &seed_dn
         gpu.step_world(t + 64u, abl.shift_chemistry, abl.challenge_tier, world_seed);
         gpu.step_brains(t, abl);
         gpu.step_bodies(t, world_seed, abl);
-        gpu.step_develop(world_seed + t + 1u);
+        if ((t & 15u) == 15u || t + 1u == ticks) gpu.step_develop(world_seed + t + 1u);
     }
 
     std::vector<GenesisDNA> dnas(pop_n);
@@ -1206,7 +1421,7 @@ int run_evolve(Session &s, u32 pop_n, u32 max_layers, u32 ticks, u32 seed, u32 c
         abl.challenge_tier = challenge_tier;
 
         auto t0 = std::chrono::steady_clock::now();
-        u32 log_every = std::max(1u, ticks / 10u);
+        u32 log_every = std::max(1u, ticks / 20u);
         GenesisVideoRecorder vid;
         u32 vid_every = 0u;
         std::vector<float> vf_ter, vf_wat, vf_cb, vf_cc, vf_cd, vf_lgt, vf_ap, vf_v0, vf_v1, vf_v2;
@@ -1228,10 +1443,10 @@ int run_evolve(Session &s, u32 pop_n, u32 max_layers, u32 ticks, u32 seed, u32 c
             gpu.step_brains(t, abl);
             gpu.step_bodies(t, seed, abl);
             if ((t & 63u) == 63u) gpu.rescue_extinct(min_alive, seed, t);
-            gpu.step_develop(seed + t + 1u);
 
             bool do_log = emit_ticks && (t == 0u || (t + 1u) % log_every == 0u || t + 1u == ticks);
             bool do_vid = vid.is_open() && (t == 0u || (t + 1u) % vid_every == 0u || t + 1u == ticks);
+            if ((t & 15u) == 15u || do_log || do_vid || t + 1u == ticks) gpu.step_develop(seed + t + 1u);
             if (do_log || do_vid) {
                 out_dnas.resize(pop_n); out_crs.resize(pop_n); out_bps.resize(pop_n);
                 s.d.check(s.d.download(out_dnas.data(), gpu.d_dnas.ptr, pop_n * sizeof(GenesisDNA)), "dl dna");
@@ -1701,7 +1916,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             gpu.step_world(t + 64u, 1u, 2u, wseed);
             gpu.step_brains(t, abl);
             gpu.step_bodies(t, wseed, abl);
-            gpu.step_develop(wseed + t + 1u);
+            if ((t & 7u) == 7u || t + 1u == a_ticks) gpu.step_develop(wseed + t + 1u);
         }
         auto ctr = gpu.read_counters();
         double vmi = compute_vocal_mi(ctr);
@@ -4991,7 +5206,7 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
 
 int command(int argc, char **argv) {
     if (argc < 3 || std::string_view(argv[2]) == "--help") {
-        std::cout << R"(Axion Genesis v62  |  Blackwell SM 12.0 Pure-Emergence Embodied Artificial Life
+        std::cout << R"(Axion Genesis v63  |  Blackwell SM 12.0 Pure-Emergence Embodied Artificial Life
 
   ./axion genesis bench    [--pop N] [--substeps S] [--repeats R] [--world 256|512|1024]
   ./axion genesis evolve   [--pop N] [--max-areas L] [--max-syn-slabs S] [--world 256|512|1024] [--ticks T] [--seed S] [--challenge 0|1|2] [--controls] [--load FILE] [--save FILE] [--video FILE] [--video-title TITLE]
@@ -5015,6 +5230,7 @@ objects on zero-spill 4 B/synapse Blackwell v4.u32 slabs) in a 256x256 / 512x512
     std::string_view sub = argv[2];
     if (sub == "bench") {
         u32 pop_n = 1024, substeps = 256, repeats = 7, world_size = WORLD_W;
+        std::string load_path;
         for (int i = 3; i < argc; ++i) {
             std::string_view f = argv[i];
             if (++i >= argc) throw std::invalid_argument("missing value for " + std::string(f));
@@ -5022,15 +5238,16 @@ objects on zero-spill 4 B/synapse Blackwell v4.u32 slabs) in a 256x256 / 512x512
             else if (f == "--substeps") substeps = parse_u32(argv[i], 4, 2048, f);
             else if (f == "--repeats") repeats = parse_u32(argv[i], 1, 51, f);
             else if (f == "--world") world_size = parse_u32(argv[i], 256, 1024, f);
+            else if (f == "--load") load_path = argv[i];
             else throw std::invalid_argument("unknown genesis bench option " + std::string(f));
         }
-        return run_bench(s, pop_n, substeps, repeats, world_size);
+        return run_bench(s, pop_n, substeps, repeats, world_size, load_path);
     }
 
     if (sub == "evolve") {
         u32 pop_n = 512, max_layers = 0, max_syn_slabs = 0, world_size = WORLD_W, ticks = 2000, seed = 42, challenge = 1;
         bool controls = false;
-        std::string load_path, save_path, video_path, video_title = "AXION GENESIS V61";
+        std::string load_path, save_path, video_path, video_title = "AXION GENESIS V63";
         for (int i = 3; i < argc; ++i) {
             std::string_view f = argv[i];
             if (f == "--controls") { controls = true; continue; }

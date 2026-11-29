@@ -111,16 +111,25 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
     __attribute__((shared)) float s_av2[18][18];
     __attribute__((shared)) float s_ter[18][18];
     __attribute__((shared)) u8 s_mat[18][18];
-    __attribute__((shared)) u32 s_reef[128]; // Up to 128 nomadic reefs (10-bit x | 10-bit y | flags<<20, full 1024x1024 density!)
-    __attribute__((shared)) u32 s_storm[24]; // Up to 24 barometric storms (10-bit x | 10-bit y | mode<<20!)
+    __attribute__((shared)) u32 s_reef[128]; // Compact tile-overlapping nomadic reefs (CTA-culled from 128 -> ~0-1 per tile!)
+    __attribute__((shared)) u32 s_storm[24]; // Compact tile-overlapping barometric storms (CTA-culled from 24 -> ~0-1 per tile!)
+    __attribute__((shared)) u32 s_n_tile_reefs;
+    __attribute__((shared)) u32 s_n_tile_storms;
     __attribute__((shared)) float s_pp_scale; // Closed-mass planetary dissolved-nutrient primary productivity factor!
 
     u32 flat = ly * 16u + lx;
     if (flat == 0u) {
         float pp = (challenge_tier >= 1u && wb.eco_state) ? wb.eco_state[2] : 1.0f;
         s_pp_scale = (pp > 0.05f && pp <= 2.0f) ? pp : 1.0f;
+        s_n_tile_reefs = 0u;
+        s_n_tile_storms = 0u;
     }
-    u32 bloom_phase = ((tick / 180u) ^ shift_chem) & 1u;
+    sync_block();
+    i32 tile_cx = i32((cta_x() * 16u + 8u) & MX);
+    i32 tile_cy = i32((cta_y() * 16u + 8u) & MY);
+    u32 season_t = (challenge_tier >= 2u) ? (tick / 95u) : (tick / 160u);
+    u32 hemi_here = (challenge_tier >= 2u) ? (((gx >> (SY - 1u)) ^ (gy >> (SY - 1u))) & 1u) : 0u;
+    u32 bloom_phase = (season_t ^ hemi_here ^ shift_chem) & 1u;
     u32 n_reefs = (challenge_tier == 0u && wb.num_reefs == 0u) ? 0u : min_u32(wb.num_reefs ? wb.num_reefs : 16u, 128u);
     u32 n_storms = (challenge_tier == 0u) ? 0u : min_u32(wb.num_storms ? wb.num_storms : 3u, 24u);
     if (flat < n_reefs) {
@@ -128,30 +137,39 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
         u32 reef_epoch = (tick + rf * 59u) / 300u; // Nomadic upwelling blooms migrate every 300t -> defeats reef camping!
         u32 rx = mix(seed + reef_epoch * 1993u + rf * 4099u + (shift_chem ? 7717u : 0u)) & MX;
         u32 ry = mix(seed + reef_epoch * 3571u + rf * 7919u + (shift_chem ? 2203u : 0u)) & MY;
-        u32 r_cyc = (tick + rf * 59u) % 150u;
-        // Natural nomadic ocean upwelling bloom cycle:
-        //   r_cyc < 36  : Warm sunlit / cool mineral upwelling onset
-        //   60 <= r <138: Peak nutrient bloom
-        u32 r_flags = (r_cyc < 36u ? 1u : 0u) | ((r_cyc >= 60u && r_cyc < 138u) ? 2u : 0u) |
-                      (((rf & 1u) == 0u) ? 4u : 0u) | ((((rf & 1u) == 0u) == (bloom_phase == 0u)) ? 8u : 0u);
-        s_reef[rf] = (rx & 1023u) | ((ry & 1023u) << 10) | (r_flags << 20);
+        i32 dx_c = i32(rx) - tile_cx; if (dx_c > HW) dx_c -= i32(W); if (dx_c < -HW) dx_c += i32(W);
+        i32 dy_c = i32(ry) - tile_cy; if (dy_c > HH) dy_c -= i32(H); if (dy_c < -HH) dy_c += i32(H);
+        // 100% bit-exact CTA bounding-box cull (max reef radius sqrt(210)=14.5 + tile half-width 8 = 22.5 < 24):
+        if (dx_c >= -24 && dx_c <= 24 && dy_c >= -24 && dy_c <= 24) {
+            u32 r_hemi = (challenge_tier >= 2u) ? (((rx >> (SY - 1u)) ^ (ry >> (SY - 1u))) & 1u) : 0u;
+            u32 r_phase = (season_t ^ r_hemi ^ shift_chem) & 1u;
+            u32 r_cyc = (tick + rf * 59u) % 150u;
+            u32 r_flags = (r_cyc < 36u ? 1u : 0u) | ((r_cyc >= 60u && r_cyc < 138u) ? 2u : 0u) |
+                          (((rf & 1u) == 0u) ? 4u : 0u) | ((((rf & 1u) == 0u) == (r_phase == 0u)) ? 8u : 0u);
+            u32 sl = atomic_add_gen_u32(&s_n_tile_reefs, 1u);
+            if (sl < 128u) s_reef[sl] = (rx & 1023u) | ((ry & 1023u) << 10) | (r_flags << 20);
+        }
     }
-    if (flat < n_storms) {
+    if (flat < n_storms && challenge_tier >= 1u) {
         u32 sc = flat;
-        u32 st_pk = 0u;
-        if (challenge_tier >= 1u) {
-            u32 storm_period = (challenge_tier >= 2u) ? 155u : 210u;
-            u32 t_off = tick + sc * (storm_period / max_u32(1u, n_storms));
-            u32 storm_id = t_off / storm_period;
-            u32 st_t = t_off % storm_period;
-            if (st_t < 72u) {
+        u32 storm_period = (challenge_tier >= 2u) ? 155u : 210u;
+        u32 t_off = tick + sc * (storm_period / max_u32(1u, n_storms));
+        u32 storm_id = t_off / storm_period;
+        u32 st_t = t_off % storm_period;
+        if (st_t < 72u) {
+            u32 mode = (st_t < 10u) ? 1u : ((st_t >= 30u && st_t < 70u) ? 2u : 0u);
+            if (mode) {
                 u32 sx_e = mix(seed + storm_id * 7919u + sc * 5113u + (shift_chem ? 13107u : 0u)) & MX;
                 u32 sy_e = mix(seed + storm_id * 104729u + sc * 9127u + 313u + (shift_chem ? 2999u : 0u)) & MY;
-                u32 mode = (st_t < 10u) ? 1u : ((st_t >= 30u && st_t < 70u) ? 2u : 0u);
-                if (mode) st_pk = (sx_e & 1023u) | ((sy_e & 1023u) << 10) | (mode << 20);
+                i32 dx_c = i32(sx_e) - tile_cx; if (dx_c > HW) dx_c -= i32(W); if (dx_c < -HW) dx_c += i32(W);
+                i32 dy_c = i32(sy_e) - tile_cy; if (dy_c > HH) dy_c -= i32(H); if (dy_c < -HH) dy_c += i32(H);
+                // 100% bit-exact CTA bounding-box cull (max storm radius sqrt(1220)=34.9 + tile half-width 8 = 42.9 < 45):
+                if (dx_c >= -45 && dx_c <= 45 && dy_c >= -45 && dy_c <= 45) {
+                    u32 sl = atomic_add_gen_u32(&s_n_tile_storms, 1u);
+                    if (sl < 24u) s_storm[sl] = (sx_e & 1023u) | ((sy_e & 1023u) << 10) | (mode << 20);
+                }
             }
         }
-        s_storm[sc] = st_pk;
     }
     for (u32 i = flat; i < 324u; i += 256u) {
         u32 sy = (i * 3641u) >> 16; // Exact i / 18 for 0 <= i < 324 (zero INT32 division!)
@@ -311,7 +329,8 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
     bool reef_beacon = false;
     bool reef_ripe = false;
     i32 reef_d2 = (W >= 1024u) ? 210 : 145; // Scale-balanced oligotrophic reef oases (~4.0% @ 1024 vs 5.5% @ 512 -> ~50-75% pop occupancy!)
-    for (u32 rf = 0; rf < n_reefs; ++rf) {
+    u32 n_tr = s_n_tile_reefs;
+    for (u32 rf = 0; rf < n_tr; ++rf) {
         u32 pk = s_reef[rf];
         i32 dx = i32(gx) - i32(pk & 1023u); if (dx > HW) dx -= i32(W); if (dx < -HW) dx += i32(W);
         i32 dy = i32(gy) - i32((pk >> 10) & 1023u); if (dy > HH) dy -= i32(H); if (dy < -HH) dy += i32(H);
@@ -367,13 +386,14 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
     cb -= d_abc * 0.5f;
     cc += d_abc;
 
-    // Corrosive mimic reef: blind/frozen foraging into the wrong seasonal reef causes severe toxic burn!
-    if (in_decoy && (reef_ripe || reef_beacon)) cd += (reef_ripe ? 0.300f : 0.130f);
+    // Corrosive mimic reef: blind/frozen foraging into the wrong seasonal/hemispheric reef causes severe toxic burn!
+    if (in_decoy && (reef_ripe || reef_beacon)) cd += (reef_ripe ? 0.340f : 0.145f);
     if (bloom_phase == 0u && mat == MAT_VENT) cd += 0.024f;
 
-    // 5. Multi-Cell Barometric Acoustic-Precursor Storms (Precomputed in shared s_storm[12]!)
+    // 5. Multi-Cell Barometric Acoustic-Precursor Storms (CTA-culled s_storm[0..s_n_tile_storms-1]!)
     float storm_acoust = 0.0f;
-    for (u32 sc = 0; sc < n_storms; ++sc) {
+    u32 n_ts = s_n_tile_storms;
+    for (u32 sc = 0; sc < n_ts; ++sc) {
         u32 spk = s_storm[sc];
         if (spk == 0u) continue;
         u32 smode = spk >> 20;
@@ -410,16 +430,16 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
 
     // 6. Pure Physical 2D Damped Acoustic Wave Equations (4 Wavefields: p, v0, v1, v2 — ZERO Semantic Scripts!)
     float ap = s_ap[sy][sx];
-    float ap_prev = wb.acoust_prev[idx];
+    float ap_prev = ld_nc_f32(wb.acoust_prev + idx);
     float ap_next = 0.0f;
     float av0 = s_av0[sy][sx];
-    float av0_prev = wb.acoust_v0_prev[idx];
+    float av0_prev = ld_nc_f32(wb.acoust_v0_prev + idx);
     float av0_next = 0.0f;
     float av1 = s_av1[sy][sx];
-    float av1_prev = wb.acoust_v1_prev[idx];
+    float av1_prev = ld_nc_f32(wb.acoust_v1_prev + idx);
     float av1_next = 0.0f;
     float av2 = s_av2[sy][sx];
-    float av2_prev = wb.acoust_v2_prev[idx];
+    float av2_prev = ld_nc_f32(wb.acoust_v2_prev + idx);
     float av2_next = 0.0f;
     if (!is_wall) {
         bool wL = (s_ter[sy][sx - 1u] > 3.6f || s_mat[sy][sx - 1u] == MAT_POLYMER);
@@ -649,12 +669,12 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
         fy += (float(i32((rr >> 8) & 255u) - 128) * 0.0014f);
         ob.vx = clampf(ob.vx * 0.72f + fx + ld_nc_f32(wb.vx + idx) * 0.12f, -1.95f, 1.95f);
         ob.vy = clampf(ob.vy * 0.72f + fy + ld_nc_f32(wb.vy + idx) * 0.12f, -1.95f, 1.95f);
-        // Pure physical swimming wake: silent laminar gliding in sunlit shallow water (visual hunting by day!)
+        // Pure physical swimming wake: 100% silent laminar gliding in bright daylight (visual hunting by day!)
         // vs turbulent loud thrashing in pitch-black darkness (acoustic + v1 sonar hunting by night!)
         bool dark_now = (wb.light[idx] < 0.14f);
         if ((dark_now || (tick & 1u) == 0u) && (fabsf_dev(ob.vx) + fabsf_dev(ob.vy)) > 0.10f) {
-            float wake_amp = dark_now ? 0.75f : ((wb.light[idx] >= 0.22f) ? 0.05f : 0.30f);
-            atomic_add_f32(&wb.acoust_p[idx], wake_amp);
+            float wake_amp = dark_now ? 0.75f : ((wb.light[idx] >= 0.24f) ? 0.0f : 0.25f);
+            if (wake_amp > 0.0f) atomic_add_f32(&wb.acoust_p[idx], wake_amp);
         }
         float nx = ob.x + ob.vx;
         float ny = ob.y + ob.vy;
@@ -678,7 +698,7 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
         auto sig_at = [&](u32 wi) -> float {
             return fabsf_dev(ld_nc_f32(wb.acoust_p + wi)) * 0.55f +
                    (fabsf_dev(ld_nc_f32(wb.acoust_v0 + wi)) + fabsf_dev(ld_nc_f32(wb.acoust_v1 + wi)) +
-                    fabsf_dev(ld_nc_f32(wb.acoust_v2 + wi))) * 0.55f; // Predator eavesdropping prunes meaningless vocal spam!
+                    fabsf_dev(ld_nc_f32(wb.acoust_v2 + wi))) * 0.75f; // Predator eavesdropping prunes meaningless vocal chatter!
         };
         #pragma unroll
         for (i32 d = 1; d <= 6; ++d) {
@@ -714,10 +734,10 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
         fx += float(i32(rr & 255u) - 128) * 0.0022f;
         fy += float(i32((rr >> 8) & 255u) - 128) * 0.0022f;
         // Symmetric Day/Night Ambush Duality:
-        // - By day (light >= 0.24): silent laminar visual ambush predator (0.0 wake, spotted 26 tiles out ONLY by TK_EYE!)
+        // - By day (light >= 0.24): silent laminar visual ambush shark (0.0 wake, fast 1.24, spotted 26 tiles out ONLY by TK_EYE!)
         // - By night / Midnight Zone: invisible in pitch darkness, faster (1.55) & heavy loud footsteps (1.25 -> detected by TK_EAR!)
         bool dark_now = (wb.light[idx] < 0.16f);
-        float apex_cap = dark_now ? 1.55f : 1.12f;
+        float apex_cap = dark_now ? 1.55f : 1.24f;
         ob.vx = clampf(ob.vx * 0.80f + fx, -apex_cap, apex_cap);
         ob.vy = clampf(ob.vy * 0.80f + fy, -apex_cap, apex_cap);
         if (dark_now) atomic_add_f32(&wb.acoust_p[idx], 1.25f);

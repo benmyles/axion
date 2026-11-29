@@ -1,4 +1,4 @@
-# Axion Genesis v62 — Single Consolidated High-Fidelity Visual Infographic (infographic.webp)
+# Axion Genesis v63 — Single Consolidated High-Fidelity Visual Infographic (infographic.webp)
 # 2400x1480 self-explanatory visual sheet designed for any software engineer with zero
 # neuroscience or project jargon:
 #   1. Left Hero       : High-fidelity living ocean world & swimming multi-organ creatures
@@ -612,7 +612,7 @@ def genesis_summary(data):
         gsyn = _gen_f(inf, "Gsyn_ops/s")
         return (
             "Blackwell GPU Simulation Engine — World, Growth & 3D Brain",
-            f"4 bytes/synapse · 8 bytes/neuron · {wld.get('grid','256x256')} world · {inf.get('local_B','0')} B register spill across all 5 CUDA kernels",
+            f"4 bytes/synapse · 8 bytes/neuron · {wld.get('grid','256x256')} world · {inf.get('local_B','0')} B register spill across all 12 CUDA kernels",
             "Synaptic speed",
             gsyn,
             " GSynOps/s",
@@ -705,7 +705,7 @@ def genesis_plate_drawing(data, b):
     # HEADER RIBBON (Plain English, Software-Engineer Friendly)
     # =========================================================================
     run_id = b.get("id", 0)
-    run_tag = f"AXION GENESIS v62   ·   RUN {run_id:05d}   ·   {b.get('date','')[:10]}   ·   PURE EMERGENCE · ZERO DESIGNED BRAINS · 100% GPU PHYSICS"
+    run_tag = f"AXION GENESIS v63   ·   RUN {run_id:05d}   ·   {b.get('date','')[:10]}   ·   PURE EMERGENCE · ZERO DESIGNED BRAINS · 100% GPU PHYSICS"
     d.text(32, 28, run_tag, 12.2, OBS_EMERALD, MONO, 700, space=1.4)
     d.text(32, 66, short(b.get("title", "Axion Genesis"), 64), 31.0, OBS_TEXT, SERIF, 600)
     d.text(32, 93, short(b.get("subtitle", ""), 132), 14.0, OBS_SUB, SANS, 400)
@@ -1210,7 +1210,7 @@ def genesis_plate_drawing(data, b):
             d, 1134, 1054, 1238, 380,
             "4 · GPU SIMULATION ENGINE SPEED & MEMORY EFFICIENCY",
             "Native Blackwell SM 12.0 CUDA Kernels — 4 Bytes/Synapse & Zero Register Spill",
-            OBS_GOLD, "All 5 Kernels Verified: 0 B Spill",
+            OBS_GOLD, "All 12 Kernels Verified: 0 B Spill",
         )
         b_cards = [
             ("Spiking Inference Speed", f"{_gen_f(inf,'Gsyn_ops/s'):.1f} GSynOps/s", f"{inf.get('regs','—')} regs · {inf.get('local_B','0')} B spill · 4 B/synapse", OBS_EMERALD),

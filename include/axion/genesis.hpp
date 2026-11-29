@@ -290,17 +290,28 @@ struct TissuePool {
     u64 *neurons;         // Packed 8-byte multi-compartment spiking state (vs, va, ua, ring, ema, meta)
     u8 *spike_ring;       // 256 B/layer read-only previous-tick 8-substep spike history (100% race-free cross-layer reads!)
     u8 *spike_ring_next;  // 256 B/layer write-only current-tick spike history (swapped with spike_ring after step_brains!)
-    u8 *cell_stripes;     // [max_layers * 256] low nibble: stripe count (0..12), high nibble: exc_q (R_in ~ 1/K scaling!)
 
     // Variable Fan-In Blocked Coalesced v4.u32 Synapse Table!
     // Each layer slab owns up to MAX_STRIPES_PER_LAYER (12) SynSlabs -> up to 192 plastic synapses per hub neuron!
-    u32 *layer_syn_slabs; // [max_layers * MAX_STRIPES_PER_LAYER] INVALID_SLAB if unallocated
-    SynQuad *syn_slabs;   // [max_syn_slabs * 1024] 16-byte coalesced v4.u32 stripes (EXACT 4 B/synapse!)
-    u8 *stripe_src_layer; // [max_syn_slabs * 256] bits 0..4: src_l (0..31), bit 5: F_ELIG, bit 6: F_DEP!
+    // Stored 32-cell warp-tiled (syn_quad_idx(c, g)): 100% unit-stride coalesced 512 B warp loads & <=2 KiB sparse footprint!
+    u32 *layer_syn_slabs;    // [max_layers * MAX_STRIPES_PER_LAYER] INVALID_SLAB if unallocated
+    SynQuad *syn_slabs;      // [max_syn_slabs * 1024] 16-byte coalesced v4.u32 stripes (EXACT 4 B/synapse!)
+    SynQuad *cell_stripe_meta; // [max_layers * 256] 16 B/cell: bytes 0..11 = stripe[0..11] (src_l|F_ELIG|F_DEP), w = cell_stripes!
 
-    // Compact GPU Active Layer Worklist (Persistent Blackwell Grid-Stride Dispatch — ZERO Idle CTAs!)
-    u32 *work_list;       // [max_layers] packed (cid << 16) | layer_idx
-    u32 *work_count;      // [1] exact live tissue layers to step
+    // Compact Active-Cell Maps & Silent-Layer Skip Flags (3-Tier Blackwell Engine: 32 / 64 / 256!)
+    u16 *layer_n_act;       // [max_layers] active excitable cell count (0..256)
+    u8 *layer_act_pos;      // [max_layers * 256] compact cell c -> 2D tissue pos (uy*16+ux)
+    u8 *layer_pos_to_c;     // [max_layers * 256] 2D tissue pos -> compact cell c (valid when tk_is_excitable)
+    u8 *layer_active;       // [max_layers] 1 if any cell in slab had ring!=0 last tick, else 0 (skips silent src loads!)
+    u8 *layer_active_next;  // [max_layers] current-tick active flag (swapped with layer_active after step_brains!)
+
+    // Compact GPU Active Layer Worklists (1-Warp <=32, 2-Warp 33..64, Full CTA 65..256!)
+    u32 *work_list;       // [max_layers] dense layers (max_nact > 64)
+    u32 *work_count;      // [1] exact live dense layers
+    u32 *work_list_64;    // [max_layers] medium layers (33 <= max_nact <= 64 -> 64-thread CTA, 12/SM!)
+    u32 *work_count_64;   // [1] exact live medium layers
+    u32 *work_list_warp;  // [max_layers] sparse layers (max_nact <= 32 -> 1 warp/layer, 24/SM!)
+    u32 *work_count_warp; // [1] exact live sparse layers
 };
 
 // ---------------------------------------------------------------------------
@@ -445,7 +456,7 @@ AX_FN u32 encode_src_layer(u32 tz, u32 sz, u32 num_layers) {
 }
 AX_FN u32 decode_src_layer(u32 tz, u32 code, u32 num_layers) {
     code &= 31u;
-    if (num_layers <= 32u) return (num_layers > 0u) ? (code % num_layers) : 0u;
+    if (num_layers <= 32u) return (code < num_layers) ? code : 0u;
     if (tz < 24u) {
         if (code < 24u) return code;
         return (num_layers - 8u) + (code - 24u);
@@ -455,6 +466,31 @@ AX_FN u32 decode_src_layer(u32 tz, u32 code, u32 num_layers) {
     if (sz < 0) sz = 0;
     if (sz >= i32(num_layers)) sz = i32(num_layers) - 1;
     return u32(sz);
+}
+
+// Packed layer_n_act u16: bits 0..9 = active excitable count (0..256),
+// bits 14..15 = exact min brain tier (0: <=32 warp, 1: <=64 2-warp, 2: >64 dense)
+AX_FN u32 layer_nact_cnt(u16 v) { return u32(v & 0x3ffu); }
+AX_FN u32 layer_nact_tier(u16 v) { return u32(v >> 14); }
+AX_FN u16 pack_layer_nact(u32 n_act, u32 tier) { return u16((n_act & 0x3ffu) | ((tier & 3u) << 14)); }
+
+// 32-Cell Warp-Tiled SynQuad index inside a 16 KiB SynSlab (1024 SynQuads):
+// - Every warp's 32 cells load quad g from ONE 100% coalesced 512 B block (4 contiguous 128 B cache lines!)
+// - Sparse layers (n_act <= 32) touch ONLY the first 512 B..2 KiB of the slab -> stays L2-resident!
+AX_FN u32 syn_quad_idx(u32 cell_c, u32 g) {
+    return ((cell_c & ~31u) << 2) | (g << 5) | (cell_c & 31u);
+}
+AX_FN u32 meta_get_st(u32 m0, u32 m1, u32 m2, u32 st) {
+    u32 w = (st < 4u) ? m0 : (st < 8u ? m1 : m2);
+    return (w >> ((st & 3u) << 3)) & 0xffu;
+}
+AX_FN void meta_set_st(u32 &m0, u32 &m1, u32 &m2, u32 st, u32 val) {
+    u32 sh = (st & 3u) << 3;
+    u32 mask = ~(0xffu << sh);
+    u32 ins = (val & 0xffu) << sh;
+    if (st < 4u) m0 = (m0 & mask) | ins;
+    else if (st < 8u) m1 = (m1 & mask) | ins;
+    else m2 = (m2 & mask) | ins;
 }
 
 // Packed Synapse Bitfield Accessors (4 Bytes / Multi-Compartment Delayed Plastic Synapse!)

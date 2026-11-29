@@ -45,6 +45,9 @@ struct Driver {
     Result (*record)(Event, Stream);
     Result (*wait)(Event);
     Result (*elapsed)(float *, Event, Event);
+    Result (*stream_new)(Stream *, unsigned);
+    Result (*stream_free)(Stream);
+    Result (*stream_wait_event)(Stream, Event, unsigned);
     Result (*error)(Result, const char **);
 
     ~Driver() { if (lib) dlclose(lib); }
@@ -83,6 +86,9 @@ struct Driver {
         load(record, "cuEventRecord");
         load(wait, "cuEventSynchronize");
         load(elapsed, "cuEventElapsedTime");
+        load(stream_new, "cuStreamCreate");
+        load(stream_free, "cuStreamDestroy_v2");
+        load(stream_wait_event, "cuStreamWaitEvent");
         load(error, "cuGetErrorString");
     }
     void check(Result status, const char *operation) const {

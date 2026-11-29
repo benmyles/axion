@@ -66,7 +66,7 @@ KERNEL void genesis_pop_init(GenesisDNA *dnas, CreatureState *creatures, u8 *nee
     creatures[i] = cr;
 }
 
-// 4a. Compact Active Morphogenesis Queue (1 CTA, ~2 us! Eliminates empty-tick scans & birthday-paradox serialization!)
+// 4a. Compact Active Morphogenesis Queue (1 CTA, ~2 us! Eliminates empty-tick scans & prepares layer-parallel wire queue!)
 KERNEL_LB(256, 1) void genesis_build_devlist(const CreatureState *creatures, u8 *needs_dev,
                                              u32 *dev_list, u32 *dev_meta, u32 pop_n) {
     u32 tid = tid_x();
@@ -76,7 +76,8 @@ KERNEL_LB(256, 1) void genesis_build_devlist(const CreatureState *creatures, u8 
     for (u32 cid = tid; cid < pop_n; cid += 256u) {
         u8 nd = needs_dev[cid];
         if (nd == 0u) continue;
-        if (creatures[cid].alive == 1u && creatures[cid].num_layers > 0u) {
+        u32 al = creatures[cid].alive;
+        if ((al == 1u || al == 3u) && creatures[cid].num_layers > 0u) {
             u32 slot = atomic_add_gen_u32(&s_cnt, 1u);
             dev_list[slot] = (cid << 2) | u32(nd & 3u);
         } else {
@@ -86,14 +87,17 @@ KERNEL_LB(256, 1) void genesis_build_devlist(const CreatureState *creatures, u8 
     sync_block();
     if (tid == 0u) {
         dev_meta[0] = s_cnt; // total pending developments
-        dev_meta[1] = 0u;    // dynamic work-stealing cursor
+        dev_meta[1] = 0u;    // dev_grow work-stealing cursor
+        dev_meta[2] = 0u;    // wire_list total (cid, tz) layers
+        dev_meta[3] = 0u;    // dev_wire work-stealing cursor
+        dev_meta[4] = 0u;    // dev_finish work-stealing cursor
     }
 }
 
-// 4b. Dynamic Work-Stealing Blackwell Unified CA-GRN Body+Brain Morphogenesis & Growth Cones Kernel!
-// Instant <3 us exit when dev_meta[0]==0; perfect 1-to-1 SM load balancing with zero bucket collisions!
-KERNEL_LB(256, 2) void genesis_develop(const GenesisDNA *dnas, BodyPhenotype *bodies, CreatureState *creatures,
-                                       TissuePool pool, u8 *needs_dev, const u32 *dev_list, u32 *dev_meta, u32 seed) {
+// 4b. Stage 1: Dynamic Work-Stealing CA-GRN Body+Tissue Growth (4 CTAs/SM, ~5.6 KiB shmem, enqueues all target layers tz!)
+KERNEL_LB(256, 4) void genesis_dev_grow(const GenesisDNA *dnas, BodyPhenotype *bodies, CreatureState *creatures,
+                                        TissuePool pool, const u32 *dev_list, u32 *wire_list, u32 *dev_meta, u32 seed) {
+    __attribute__((shared)) GrowSmem sm;
     __attribute__((shared)) u32 s_item;
     u32 total = ld_nc_u32(dev_meta);
     if (total == 0u) return;
@@ -106,9 +110,74 @@ KERNEL_LB(256, 2) void genesis_develop(const GenesisDNA *dnas, BodyPhenotype *bo
         u32 item = s_item;
         if (item == 0xffffffffu) break;
         u32 cid = item >> 2;
-        u32 nd = item & 3u;
-        develop_organism_block(dnas[cid], bodies[cid], creatures[cid], pool, (nd == 2u), nullptr, mix(seed ^ cid));
-        if (tid_x() == 0u) needs_dev[cid] = 0u;
+        bool is_mat = ((item & 3u) == 2u);
+        u32 final_L = 0u;
+        u64 tgt_mask = 0ull;
+        bool has_cones = false;
+        develop_grow_organism(dnas[cid], bodies[cid], creatures[cid], pool, is_mat, nullptr, mix(seed ^ cid),
+                              sm, final_L, tgt_mask, has_cones);
+        if (tid_x() == 0u && has_cones && tgt_mask != 0ull) {
+            u32 n_t = popc_u32(u32(tgt_mask)) + popc_u32(u32(tgt_mask >> 32));
+            u32 base = atomic_add_u32(dev_meta + 2, n_t);
+            u32 k = 0u;
+            u64 tm = tgt_mask;
+            while (tm != 0ull) {
+                u32 tz = u32(__builtin_ctzll(tm));
+                tm &= (tm - 1ull);
+                if (base + k < pool.max_layers)
+                    wire_list[base + k] = (cid << 8) | (tz << 1) | (is_mat ? 1u : 0u);
+                ++k;
+            }
+        }
+        sync_block();
+    }
+}
+
+// 4c. Stage 2: Layer-Parallel 3D Axon Growth Cones (1 CTA per target layer tz -> 4 CTAs/SM = 104 concurrent layers!)
+KERNEL_LB(256, 4) void genesis_dev_wire(const GenesisDNA *dnas, BodyPhenotype *bodies, const CreatureState *creatures,
+                                        TissuePool pool, const u32 *wire_list, u32 *dev_meta, u32 seed) {
+    __attribute__((shared)) WireSmem sm;
+    __attribute__((shared)) u32 s_item;
+    u32 total = min_u32(ld_nc_u32(dev_meta + 2), pool.max_layers);
+    if (total == 0u) return;
+    while (true) {
+        if (tid_x() == 0u) {
+            u32 idx = atomic_add_u32(dev_meta + 3, 1u);
+            s_item = (idx < total) ? ld_nc_u32(wire_list + idx) : 0xffffffffu;
+        }
+        sync_block();
+        u32 item = s_item;
+        if (item == 0xffffffffu) break;
+        u32 cid = item >> 8;
+        u32 tz = (item >> 1) & 0x3fu;
+        bool is_mat = (item & 1u) != 0u;
+        develop_wire_target_layer(dnas[cid], bodies[cid], creatures[cid], pool, tz, is_mat, mix(seed ^ cid), sm);
+        sync_block();
+    }
+}
+
+// 4d. Stage 3: Biomechanical Phenotype & Exact Layer-Tier Reduction + Hatching Commit (4 CTAs/SM, ~5.6 KiB shmem!)
+KERNEL_LB(256, 4) void genesis_dev_finish(BodyPhenotype *bodies, CreatureState *creatures, TissuePool pool,
+                                          u8 *needs_dev, const u32 *dev_list, u32 *dev_meta) {
+    __attribute__((shared)) FinishSmem sm;
+    __attribute__((shared)) u32 s_item;
+    u32 total = ld_nc_u32(dev_meta);
+    if (total == 0u) return;
+    while (true) {
+        if (tid_x() == 0u) {
+            u32 idx = atomic_add_u32(dev_meta + 4, 1u);
+            s_item = (idx < total) ? ld_nc_u32(dev_list + idx) : 0xffffffffu;
+        }
+        sync_block();
+        u32 item = s_item;
+        if (item == 0xffffffffu) break;
+        u32 cid = item >> 2;
+        develop_finish_organism(bodies[cid], creatures[cid], pool, sm);
+        if (tid_x() == 0u) {
+            needs_dev[cid] = 0u;
+            membar_gl();
+            if (creatures[cid].alive == 3u) atomic_exch_u32(&creatures[cid].alive, 1u);
+        }
         sync_block();
     }
 }
@@ -116,55 +185,103 @@ KERNEL_LB(256, 2) void genesis_develop(const GenesisDNA *dnas, BodyPhenotype *bo
 // 5. Single-Organism Unified Embryogenesis Snapshot Kernel (Captures Steps 0, 3, 6, 9 on 16x16 tissue!)
 KERNEL_LB(256, 2) void genesis_develop_trace(const GenesisDNA *dna, BodyPhenotype *body, CreatureState *cr,
                                              TissuePool pool, DevSnapshots *snaps, u32 seed) {
-    develop_organism_block(*dna, *body, *cr, pool, false, snaps, seed);
+    __attribute__((shared)) TraceSmem tsm;
+    develop_organism_block(*dna, *body, *cr, pool, false, snaps, seed, tsm);
 }
 
-// 6. Single-CTA Shared-Prefix Compact Active Tissue-Layer Worklist + Closed-Mass Planetary Ecology Meter on GPU!
-// Zeroes *pool.work_count on-device AND updates wb.eco_state[0..3] (alive, biomass ATP, closed-mass pp_scale) in ~0.2 us!
+// 6. Single-CTA Heavy-First Compact Active Tissue-Layer Worklist (Exact Per-Layer 3-Tier + Dynamic Cursors!)
 KERNEL_LB(256, 1) void genesis_build_worklist(const CreatureState *creatures, TissuePool pool, WorldBuffers wb, u32 pop_n) {
     u32 tid = tid_x();
     __attribute__((shared)) u32 s_total;
+    __attribute__((shared)) u32 s_total_64;
+    __attribute__((shared)) u32 s_total_warp;
     __attribute__((shared)) u32 s_alive;
     __attribute__((shared)) u32 s_atp_x100;
-    if (tid == 0u) { s_total = 0u; s_alive = 0u; s_atp_x100 = 0u; }
+    if (tid == 0u) { s_total = 0u; s_total_64 = 0u; s_total_warp = 0u; s_alive = 0u; s_atp_x100 = 0u; }
     sync_block();
 
+    // Pass 1: Enqueue Layer 0 (outer body surface: sensors + effectors + highest fan-in) FIRST for LPT work-stealing!
     for (u32 cid = tid; cid < pop_n; cid += 256u) {
         if (creatures[cid].alive != 1u || creatures[cid].num_layers == 0u) continue;
         atomic_add_gen_u32(&s_alive, 1u);
         atomic_add_gen_u32(&s_atp_x100, u32(clampf(creatures[cid].atp, 0.0f, 100.0f) * 100.0f));
-        u32 nl = min_u32(u32(creatures[cid].num_layers), MAX_LAYERS_PER_CREATURE);
-        u32 valid_cnt = 0u;
-        u64 valid_mask = 0ull;
-        for (u32 l = 0; l < nl; ++l) {
-            if (creatures[cid].layer_slabs[l] != INVALID_SLAB) {
-                valid_mask |= (1ull << l);
-                ++valid_cnt;
+        u32 sl0 = creatures[cid].layer_slabs[0];
+        if (sl0 != INVALID_SLAB && sl0 < pool.max_layers) {
+            u32 tier = layer_nact_tier(ld_nc_u16(pool.layer_n_act + sl0));
+            if (tier == 0u) {
+                u32 idx = atomic_add_gen_u32(&s_total_warp, 1u);
+                if (idx < pool.max_layers) pool.work_list_warp[idx] = (cid << 16);
+            } else if (tier == 1u) {
+                u32 idx = atomic_add_gen_u32(&s_total_64, 1u);
+                if (idx < pool.max_layers) pool.work_list_64[idx] = (cid << 16);
+            } else {
+                u32 idx = atomic_add_gen_u32(&s_total, 1u);
+                if (idx < pool.max_layers) pool.work_list[idx] = (cid << 16);
             }
         }
-        if (valid_cnt == 0u) continue;
-        u32 base = atomic_add_gen_u32(&s_total, valid_cnt);
-        u32 out_k = 0u;
-        for (u32 l = 0; l < nl; ++l) {
-            if ((valid_mask & (1ull << l)) != 0ull && base + out_k < pool.max_layers) {
-                pool.work_list[base + out_k] = (cid << 16) | l;
+    }
+    sync_block();
+
+    // Pass 2: Enqueue interior neural layers (l >= 1) after surface layers to eliminate tail stragglers!
+    for (u32 cid = tid; cid < pop_n; cid += 256u) {
+        if (creatures[cid].alive != 1u || creatures[cid].num_layers <= 1u) continue;
+        u32 nl = min_u32(u32(creatures[cid].num_layers), MAX_LAYERS_PER_CREATURE);
+        u64 m_w = 0ull, m_64 = 0ull, m_d = 0ull;
+        u32 c_w = 0u, c_64 = 0u, c_d = 0u;
+        for (u32 l = 1u; l < nl; ++l) {
+            u32 sl = creatures[cid].layer_slabs[l];
+            if (sl != INVALID_SLAB && sl < pool.max_layers) {
+                u32 tier = layer_nact_tier(ld_nc_u16(pool.layer_n_act + sl));
+                if (tier == 0u) { m_w |= (1ull << l); ++c_w; }
+                else if (tier == 1u) { m_64 |= (1ull << l); ++c_64; }
+                else { m_d |= (1ull << l); ++c_d; }
+            }
+        }
+        if (c_w > 0u) {
+            u32 base = atomic_add_gen_u32(&s_total_warp, c_w);
+            u32 out_k = 0u;
+            while (m_w != 0ull) {
+                u32 l = u32(__builtin_ctzll(m_w));
+                m_w &= (m_w - 1ull);
+                if (base + out_k < pool.max_layers) pool.work_list_warp[base + out_k] = (cid << 16) | l;
+                ++out_k;
+            }
+        }
+        if (c_64 > 0u) {
+            u32 base = atomic_add_gen_u32(&s_total_64, c_64);
+            u32 out_k = 0u;
+            while (m_64 != 0ull) {
+                u32 l = u32(__builtin_ctzll(m_64));
+                m_64 &= (m_64 - 1ull);
+                if (base + out_k < pool.max_layers) pool.work_list_64[base + out_k] = (cid << 16) | l;
+                ++out_k;
+            }
+        }
+        if (c_d > 0u) {
+            u32 base = atomic_add_gen_u32(&s_total, c_d);
+            u32 out_k = 0u;
+            while (m_d != 0ull) {
+                u32 l = u32(__builtin_ctzll(m_d));
+                m_d &= (m_d - 1ull);
+                if (base + out_k < pool.max_layers) pool.work_list[base + out_k] = (cid << 16) | l;
                 ++out_k;
             }
         }
     }
     sync_block();
     if (tid == 0u) {
-        *pool.work_count = min_u32(s_total, pool.max_layers);
+        pool.work_count[0] = min_u32(s_total, pool.max_layers);
+        pool.work_count[1] = 0u;
+        pool.work_count_64[0] = min_u32(s_total_64, pool.max_layers);
+        pool.work_count_64[1] = 0u;
+        pool.work_count_warp[0] = min_u32(s_total_warp, pool.max_layers);
+        pool.work_count_warp[1] = 0u;
         if (wb.eco_state) {
             float alive_f = float(s_alive);
             float sum_atp = float(s_atp_x100) * 0.01f;
             float cap_atp = float(pop_n) * 20.0f;
             if (cap_atp < 1.0f) cap_atp = 1.0f;
             float occ_frac = sum_atp / cap_atp;
-            // Strictly-Monotonic Smooth Closed-Mass Nutrient Regulation (ZERO lesion boost, ZERO boom-bust collapse!):
-            // - Below 36% biomass capacity: constant 1.00x solar/geothermal primary productivity
-            // - Above 36% capacity: dense populations deplete oligotrophic shelves smoothly down to 0.12x
-            //   while migrating nomadic reef oases stay lush (>= 0.58x) -> prevents passive chem-grazer saturation!
             float over = (occ_frac > 0.38f) ? (occ_frac - 0.38f) : 0.0f;
             float pp_scale = clampf(1.00f - 1.10f * over, 0.16f, 1.00f);
             wb.eco_state[0] = alive_f;
@@ -175,10 +292,22 @@ KERNEL_LB(256, 1) void genesis_build_worklist(const CreatureState *creatures, Ti
     }
 }
 
-// 7. Persistent Blackwell Grid-Stride Variable-Fan-In Spiking Brain Step!
-KERNEL_LB(256, 3) void genesis_brain_step(const GenesisDNA *dnas, const BodyPhenotype *bodies, CreatureState *creatures,
+// 7a. 1-Warp-Per-Sparse-Layer Blackwell Brain Engine (<=32 cells, 8 Concurrent Layers/CTA, 32 Layers/SM, Zero bar.sync!)
+KERNEL_LB(256, 4) void genesis_brain_step_warp(const GenesisDNA *dnas, const BodyPhenotype *bodies, CreatureState *creatures,
+                                               WorldBuffers wb, TissuePool pool, SimCounters *ctr, u32 tick, AblationFlags abl) {
+    brain_step_warp(dnas, bodies, creatures, wb, pool, ctr, tick, abl);
+}
+
+// 7b. 2-Warp Medium-Layer Blackwell Brain Engine (33..64 cells, 16 Concurrent Layers/SM!)
+KERNEL_LB(64, 16) void genesis_brain_step_64(const GenesisDNA *dnas, const BodyPhenotype *bodies, CreatureState *creatures,
+                                             WorldBuffers wb, TissuePool pool, SimCounters *ctr, u32 tick, AblationFlags abl) {
+    brain_step_block<64u>(dnas, bodies, creatures, wb, pool, ctr, tick, abl);
+}
+
+// 7c. Full 256-Thread Dense-Layer Blackwell Brain Engine (65..256 cells, 4 CTAs/SM, up to 16,384 neurons/creature!)
+KERNEL_LB(256, 4) void genesis_brain_step(const GenesisDNA *dnas, const BodyPhenotype *bodies, CreatureState *creatures,
                                           WorldBuffers wb, TissuePool pool, SimCounters *ctr, u32 tick, AblationFlags abl) {
-    brain_step_layer(dnas, bodies, creatures, wb, pool, ctr, tick, abl);
+    brain_step_block<256u>(dnas, bodies, creatures, wb, pool, ctr, tick, abl);
 }
 
 // 8. Embodied 256x256 Physics, Prey Hunting, Pod Cracking, Maturation & Natural Selection!
@@ -210,13 +339,16 @@ KERNEL void genesis_check_extinct(GenesisDNA *dnas, CreatureState *creatures, u8
     // Priority 2: any living evolved survivor (e.g. juveniles surviving a harsh Cryo-Eclipse!).
     // Priority 3: recently lived evolved genomes (generation > 1) — NEVER resets 250+ evolved generations back to Gen 1!
     for (u32 idx = tid; idx < pop_n; idx += 256u) {
-        if (creatures[idx].alive == 1u) {
+        u32 al = creatures[idx].alive;
+        if (al == 1u || al == 3u) {
             atomic_add_gen_u32(&s_alive_cnt, 1u);
-            u32 li = atomic_add_gen_u32(&s_live_cnt, 1u);
-            if (li < 64u) s_live_any[li] = idx;
-            if (creatures[idx].energy_gained > 4.0f || creatures[idx].offspring > 0u) {
-                u32 di = atomic_add_gen_u32(&s_donor_cnt, 1u);
-                if (di < 64u) s_donors[di] = idx;
+            if (al == 1u) {
+                u32 li = atomic_add_gen_u32(&s_live_cnt, 1u);
+                if (li < 64u) s_live_any[li] = idx;
+                if (creatures[idx].energy_gained > 4.0f || creatures[idx].offspring > 0u) {
+                    u32 di = atomic_add_gen_u32(&s_donor_cnt, 1u);
+                    if (di < 64u) s_donors[di] = idx;
+                }
             }
         } else if (creatures[idx].generation > 1u) {
             u32 hi = atomic_add_gen_u32(&s_hist_cnt, 1u);
@@ -255,7 +387,8 @@ KERNEL void genesis_check_extinct(GenesisDNA *dnas, CreatureState *creatures, u8
         if (ndon > 0u) donor = s_donors[(r ^ idx) % ndon];
         else if (nlive > 0u) donor = s_live_any[(r ^ idx) % nlive];
         else if (nhist > 0u) donor = s_hist[(r ^ idx) % nhist];
-        dnas[idx] = (donor != ~0u) ? mutate_dna(dnas[donor], dnas[donor], r, false) : make_founder_dna(r);
+        if (donor != ~0u) mutate_dna_into(dnas[idx], dnas[donor], dnas[donor], r, false);
+        else dnas[idx] = make_founder_dna(r);
 
         CreatureState cr{};
         for (u32 l = 0; l < MAX_LAYERS_PER_CREATURE; ++l) cr.layer_slabs[l] = INVALID_SLAB;
@@ -278,7 +411,7 @@ KERNEL void genesis_check_extinct(GenesisDNA *dnas, CreatureState *creatures, u8
         creatures[idx] = cr;
         needs_dev[idx] = 1u;
         membar_gl();
-        atomic_exch_u32(&creatures[idx].alive, 1u);
+        atomic_exch_u32(&creatures[idx].alive, 3u); // Gestate in parallel development wave!
     }
 }
 
@@ -311,7 +444,7 @@ KERNEL_LB(256, 4) void genesis_snn_bench_infer(const GenesisDNA *dnas, u64 *neur
     u32 syn_reg[SYN_PER_STRIPE];
     #pragma unroll
     for (u32 g = 0; g < QUADS_PER_STRIPE; ++g) {
-        ld_syn_quad(synapses + sbase + u64(g) * TISSUE_CELLS + tid,
+        ld_syn_quad(synapses + sbase + syn_quad_idx(tid, g),
                     syn_reg[g * 4u + 0u], syn_reg[g * 4u + 1u], syn_reg[g * 4u + 2u], syn_reg[g * 4u + 3u]);
     }
     if (syn_reg[0] == 0u) {
@@ -377,7 +510,7 @@ KERNEL_LB(256, 4) void genesis_snn_bench_plastic(const GenesisDNA *dnas, u64 *ne
     u32 syn_reg[SYN_PER_STRIPE];
     #pragma unroll
     for (u32 g = 0; g < QUADS_PER_STRIPE; ++g) {
-        ld_syn_quad(synapses + sbase + u64(g) * TISSUE_CELLS + tid,
+        ld_syn_quad(synapses + sbase + syn_quad_idx(tid, g),
                     syn_reg[g * 4u + 0u], syn_reg[g * 4u + 1u], syn_reg[g * 4u + 2u], syn_reg[g * 4u + 3u]);
     }
     if (syn_reg[0] == 0u) {
@@ -401,7 +534,7 @@ KERNEL_LB(256, 4) void genesis_snn_bench_plastic(const GenesisDNA *dnas, u64 *ne
     neurons[nbase + tid] = pack_neuron(vs, va, ua, ring, ema, tk, refrac, plat, slow, fastp);
     #pragma unroll
     for (u32 g = 0; g < QUADS_PER_STRIPE; ++g) {
-        st_syn_quad(synapses + sbase + u64(g) * TISSUE_CELLS + tid,
+        st_syn_quad(synapses + sbase + syn_quad_idx(tid, g),
                     syn_reg[g * 4u + 0u], syn_reg[g * 4u + 1u], syn_reg[g * 4u + 2u], syn_reg[g * 4u + 3u]);
     }
 

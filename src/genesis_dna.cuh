@@ -85,8 +85,9 @@ AX_FN u32 warp_ballot(bool pred, u32 mask = 0xffffffffu) {
 }
 
 // Blackwell L2-resident 128-bit vectorized loads & writeback stores (4 synapses per instruction!)
+// Note: no L2::256B prefetch so sparse neuron-contiguous 64B stripes never overfetch empty cells!
 AX_FN void ld_syn_quad(const SynQuad *ptr, u32 &x, u32 &y, u32 &z, u32 &w) {
-    asm("ld.global.L1::evict_last.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];"
+    asm("ld.global.L1::evict_normal.v4.u32 {%0, %1, %2, %3}, [%4];"
         : "=r"(x), "=r"(y), "=r"(z), "=r"(w) : "l"(ptr));
 }
 AX_FN void st_syn_quad(SynQuad *ptr, u32 x, u32 y, u32 z, u32 w) {
@@ -107,6 +108,11 @@ AX_FN u8 ld_nc_u8(const u8 *ptr) {
     u32 v;
     asm("ld.global.nc.L1::evict_last.u8 %0, [%1];" : "=r"(v) : "l"(ptr));
     return u8(v);
+}
+AX_FN u16 ld_nc_u16(const u16 *ptr) {
+    u32 v;
+    asm("ld.global.nc.L1::evict_last.u16 %0, [%1];" : "=r"(v) : "l"(ptr));
+    return u16(v);
 }
 AX_FN u32 ld_nc_u32(const u32 *ptr) {
     u32 v;
@@ -175,31 +181,43 @@ AX_FN u32 atomic_exch_u32(u32 *addr, u32 val) {
     return old;
 }
 AX_FN void membar_gl() { asm volatile("membar.gl;"); }
+AX_FN void sync_warp(u32 mask = 0xffffffffu) { asm volatile("bar.warp.sync %0;" :: "r"(mask) : "memory"); }
 AX_FN u32 warp_add_u32(u32 val, u32 mask = 0xffffffffu) {
     u32 sum;
     asm volatile("bar.warp.sync %2; redux.sync.add.u32 %0, %1, %2;" : "=r"(sum) : "r"(val), "r"(mask));
     return sum;
 }
+AX_FN u32 warp_or_u32(u32 val, u32 mask = 0xffffffffu) {
+    u32 out;
+    asm volatile("bar.warp.sync %2; redux.sync.or.b32 %0, %1, %2;" : "=r"(out) : "r"(val), "r"(mask));
+    return out;
+}
+AX_FN u32 warp_shfl_u32(u32 val, u32 src_lane, u32 mask = 0xffffffffu) {
+    u32 out;
+    asm volatile("shfl.sync.idx.b32 %0, %1, %2, 31, %3;" : "=r"(out) : "r"(val), "r"(src_lane), "r"(mask));
+    return out;
+}
 
-// Lock-free GPU Slab Allocator (32-bit slab IDs — scales to 262,144+ tissue & SynSlabs!)
+// Lock-free GPU Slab Allocator (32-bit slab IDs — zero integer division in probe loop!)
 AX_FN u32 alloc_slab(u32 *bitmap, u32 max_slabs, u32 hint) {
     u32 nwords = (max_slabs + 31u) >> 5;
     if (nwords == 0u) return INVALID_SLAB;
-    u32 start = hint % nwords;
-    for (u32 step = 0; step < nwords; ++step) {
-        u32 w = (start + step) % nwords;
+    u32 w = u32((u64(hint) * u64(nwords)) >> 32);
+    for (u32 step = 0u; step < nwords; ++step) {
         u32 cur = bitmap[w];
-        if (cur == 0xffffffffu) continue;
-        u32 inv = ~cur;
-        while (inv) {
-            u32 bit = u32(__builtin_ctz(inv));
-            u32 slot = (w << 5) | bit;
-            if (slot >= max_slabs) break;
-            u32 mask = 1u << bit;
-            u32 old = atomic_or_u32(bitmap + w, mask);
-            if ((old & mask) == 0u) return slot;
-            inv = ~old;
+        if (cur != 0xffffffffu) {
+            u32 inv = ~cur;
+            while (inv) {
+                u32 bit = u32(__builtin_ctz(inv));
+                u32 slot = (w << 5) | bit;
+                if (slot >= max_slabs) break;
+                u32 mask = 1u << bit;
+                u32 old = atomic_or_u32(bitmap + w, mask);
+                if ((old & mask) == 0u) return slot;
+                inv = ~old;
+            }
         }
+        if (++w == nwords) w = 0u;
     }
     return INVALID_SLAB;
 }
@@ -328,94 +346,107 @@ AX_FN GenesisDNA make_founder_dna(u32 seed) {
 }
 
 // ---------------------------------------------------------------------------
-// Biologically Realistic CA-Rulebook Mutation, Crossover & Gene Duplication!
+// Biologically Realistic In-Place CA-Rulebook Mutation, Crossover & Gene Duplication!
+// Writes directly to global `out` (ZERO 1.5 KiB local stack allocation in body_ecology!)
 // ---------------------------------------------------------------------------
-AX_FN GenesisDNA mutate_dna(const GenesisDNA &pa, const GenesisDNA &pb, u32 seed, bool crossover) {
-    GenesisDNA out = pa;
+AX_FN void mutate_dna_into(GenesisDNA &out, const GenesisDNA &pa, const GenesisDNA &pb, u32 seed, bool crossover) {
     u32 r = mix(seed ^ 0xa5a55a5au);
     u32 na = clamp_i32(i32(pa.num_rules), 6, i32(MAX_DNA_RULES));
     u32 nb = clamp_i32(i32(pb.num_rules), 6, i32(MAX_DNA_RULES));
+    u32 cut = crossover ? u32((u64(mix(r += 31u)) * u64(na)) >> 32) : na;
+    bool cross_meta = crossover && ((r & 1u) != 0u);
 
-    if (crossover) {
-        u32 cut = (mix(r += 31u) % na);
-        for (u32 i = cut; i < na; ++i) {
-            if (i < nb) out.rules[i] = pb.rules[i];
-        }
-        if ((r & 1u) != 0u) {
-            for (u32 i = 2u; i < 4u; ++i) out.plast_lut[i] = pb.plast_lut[i];
-            for (u32 i = 6u; i < 12u; ++i) out.bio_params[i] = pb.bio_params[i];
-        }
-    }
-
-    for (u32 i = 0; i < na; ++i) {
-        u8 *rb = reinterpret_cast<u8 *>(&out.rules[i]);
-        for (u32 b = 0; b < 16u; ++b) {
-            r = mix(r + i * 131u + b * 17u + 13u);
-            u32 roll = r & 511u;
-            if (roll < 7u) {
-                if (b == 1u) {
-                    rb[b] = u8((r >> 12) % 5u);
-                } else if (b == 6u) {
-                    if ((r >> 12) % 4u == 0u) rb[b] = u8((r >> 16) % 5u);
-                } else if (b == 8u && out.rules[i].opcode == OP_DIFF) {
-                    rb[b] = u8(TK_STRUCT + ((r >> 12) % (TK_TYPES - TK_STRUCT)));
-                } else if ((b >= 2u && b <= 5u) || b == 10u || b == 11u) {
-                    i32 delta = i32((r >> 10) % 19u) - 9;
-                    rb[b] = u8(clamp_i32(i32(i8(rb[b])) + delta, -124, 124));
-                } else {
-                    rb[b] ^= u8(1u << ((r >> 10) & 7u));
-                }
+    for (u32 i = 0u; i < na; ++i) {
+        CARule rl = (i >= cut && i < nb) ? pb.rules[i] : pa.rules[i];
+        r = mix(r + i * 131u + 13u);
+        // Equivalent ~19% per-rule mutation probability in 1 roll instead of 16 inner byte rolls!
+        if ((r & 63u) < 12u) {
+            u32 b = (r >> 6) & 15u;
+            u32 r2 = mix(r ^ 0x517cc1b7u);
+            if (b == 0u) {
+                rl.match_state ^= u8(1u << (r2 & 7u));
+            } else if (b == 1u) {
+                rl.match_tk = u8(u32((u64(r2) * 5ull) >> 32));
+            } else if (b == 2u) {
+                rl.chem_min[0] = i8(clamp_i32(i32(rl.chem_min[0]) + i32((r2 & 15u)) - 7, -124, 124));
+            } else if (b == 3u) {
+                rl.chem_max[0] = i8(clamp_i32(i32(rl.chem_max[0]) + i32((r2 & 15u)) - 7, -124, 124));
+            } else if (b == 4u) {
+                rl.chem_min[1] = i8(clamp_i32(i32(rl.chem_min[1]) + i32((r2 & 15u)) - 7, -124, 124));
+            } else if (b == 5u) {
+                rl.chem_max[1] = i8(clamp_i32(i32(rl.chem_max[1]) + i32((r2 & 15u)) - 7, -124, 124));
+            } else if (b == 6u) {
+                if ((r2 & 3u) == 0u) rl.opcode = u8(u32((u64(mix(r2 + 17u)) * 5ull) >> 32));
+            } else if (b == 7u) {
+                rl.dir_mask ^= u8(1u << (r2 & 7u));
+            } else if (b == 8u) {
+                if (rl.opcode == OP_DIFF) rl.arg_a = u8(TK_STRUCT + u32((u64(r2) * u64(TK_TYPES - TK_STRUCT)) >> 32));
+                else rl.arg_a ^= u8(1u << (r2 & 7u));
+            } else if (b == 9u) {
+                rl.arg_b ^= u8(1u << (r2 & 7u));
+            } else if (b == 10u) {
+                rl.param0 = i8(clamp_i32(i32(rl.param0) + i32((r2 & 15u)) - 7, -124, 124));
+            } else if (b == 11u) {
+                rl.param1 = i8(clamp_i32(i32(rl.param1) + i32((r2 & 15u)) - 7, -124, 124));
+            } else if (b == 12u) {
+                rl.chem_sel ^= u8(1u << (r2 & 7u));
+            } else if (b == 13u) {
+                rl.stage_pri ^= u8(1u << (r2 & 7u));
+            } else {
+                rl.tag_bits ^= u16(1u << (r2 & 15u));
             }
+            if (rl.chem_min[0] > rl.chem_max[0]) { i8 t = rl.chem_min[0]; rl.chem_min[0] = rl.chem_max[0]; rl.chem_max[0] = t; }
+            if (rl.chem_min[1] > rl.chem_max[1]) { i8 t = rl.chem_min[1]; rl.chem_min[1] = rl.chem_max[1]; rl.chem_max[1] = t; }
         }
-        if (out.rules[i].chem_min[0] > out.rules[i].chem_max[0]) {
-            i8 tmp = out.rules[i].chem_min[0]; out.rules[i].chem_min[0] = out.rules[i].chem_max[0]; out.rules[i].chem_max[0] = tmp;
-        }
-        if (out.rules[i].chem_min[1] > out.rules[i].chem_max[1]) {
-            i8 tmp = out.rules[i].chem_min[1]; out.rules[i].chem_min[1] = out.rules[i].chem_max[1]; out.rules[i].chem_max[1] = tmp;
-        }
+        out.rules[i] = rl;
     }
 
-    for (u32 i = 0; i < 4u; ++i) {
+    #pragma unroll
+    for (u32 i = 0u; i < 4u; ++i) {
+        u32 lv = (cross_meta && i >= 2u) ? pb.plast_lut[i] : pa.plast_lut[i];
         r = mix(r + 997u);
-        if ((r & 31u) < 4u) out.plast_lut[i] ^= (1u << ((r >> 8) & 31u));
+        if ((r & 31u) < 4u) lv ^= (1u << ((r >> 8) & 31u));
+        out.plast_lut[i] = lv;
     }
-    for (u32 i = 0; i < 12u; ++i) {
+    for (u32 i = 0u; i < 12u; ++i) {
+        i32 bv = i32((cross_meta && i >= 6u) ? pb.bio_params[i] : pa.bio_params[i]);
         r = mix(r + 313u);
-        if ((r & 63u) < 4u) {
-            i32 delta = i32((r >> 8) % 15u) - 7;
-            out.bio_params[i] = i8(clamp_i32(i32(out.bio_params[i]) + delta, -120, 120));
-        }
+        if ((r & 63u) < 4u) bv = clamp_i32(bv + i32((r >> 8) & 15u) - 7, -120, 120);
+        out.bio_params[i] = i8(bv);
     }
 
     // Ohno Gene Duplication + Divergence & Deletion of CA Rules (Unbounded Rulebook Evolution 8..96!)
     u32 groll = mix(r ^ 0x4cf5ad43u) & 255u;
     if (groll < 20u && na < MAX_DNA_RULES) {
-        u32 src = (groll % na);
+        u32 src = u32((u64(mix(r + 7u)) * u64(na)) >> 32);
         CARule dup = out.rules[src];
-        dup.chem_min[0] = i8(clamp_i32(i32(dup.chem_min[0]) + i32((r & 15u)) - 7, -124, 120));
-        dup.chem_max[0] = i8(clamp_i32(i32(dup.chem_max[0]) + i32(((r >> 4) & 15u)) - 7, -120, 124));
+        dup.chem_min[0] = i8(clamp_i32(i32(dup.chem_min[0]) + i32(r & 15u) - 7, -124, 120));
+        dup.chem_max[0] = i8(clamp_i32(i32(dup.chem_max[0]) + i32((r >> 4) & 15u) - 7, -120, 124));
         if (dup.opcode == OP_DIFF && ((r >> 8) & 3u) == 0u)
-            dup.arg_a = u8(TK_STRUCT + (((r >> 10)) % (TK_TYPES - TK_STRUCT)));
+            dup.arg_a = u8(TK_STRUCT + u32((u64(mix(r + 23u)) * u64(TK_TYPES - TK_STRUCT)) >> 32));
         else if (dup.opcode == OP_MITOSIS && ((r >> 8) & 3u) == 0u)
             dup.arg_b = u8((dup.arg_b + 1u) & 15u);
         dup.tag_bits ^= u16(1u << ((r >> 14) & 7u));
         out.rules[na++] = dup;
     } else if (groll >= 242u && na > 8u) {
-        u32 del = (groll % na);
+        u32 del = u32((u64(mix(r + 11u)) * u64(na)) >> 32);
         out.rules[del] = out.rules[--na];
     }
     out.num_rules = u8(na);
 
     // Tissue Depth Layer Gene Duplication / Pruning (1..MAX_LAYERS_PER_CREATURE = up to 16,384 cells!)
     u32 lroll = mix(r ^ 0x9e3779b9u) & 255u;
-    u32 ml = clamp_i32(i32(out.max_layers_gene), 1, i32(MAX_LAYERS_PER_CREATURE));
+    u32 ml = clamp_i32(i32(pa.max_layers_gene), 1, i32(MAX_LAYERS_PER_CREATURE));
     if (lroll < 18u && ml < MAX_LAYERS_PER_CREATURE) ++ml;
     else if (lroll >= 244u && ml > 1u) --ml;
     out.max_layers_gene = u8(ml);
 
-    if ((lroll & 15u) == 1u) out.birth_steps = u8(clamp_i32(i32(out.birth_steps) + ((lroll & 128u) ? 1 : -1), 6, 48));
-    if ((lroll & 63u) == 2u) out.adult_steps = u8(clamp_i32(i32(out.adult_steps) + ((lroll & 128u) ? 1 : -1), 1, 6));
-    return out;
+    i32 bs = i32(pa.birth_steps);
+    if ((lroll & 15u) == 1u) bs = clamp_i32(bs + ((lroll & 128u) ? 1 : -1), 6, 48);
+    out.birth_steps = u8(bs);
+    i32 as = i32(pa.adult_steps);
+    if ((lroll & 63u) == 2u) as = clamp_i32(as + ((lroll & 128u) ? 1 : -1), 1, 6);
+    out.adult_steps = u8(as);
 }
 
 // Helper: does cell `t` match rule condition `r` (state, tissue class, and Wolpert morphogen window)?
@@ -448,35 +479,84 @@ AX_FN bool rule_matches(const CARule &r, u64 t, u32 stage_flag) {
 // ZERO layer-index specialization, ZERO forced E/I ratios, ZERO hardcoded
 // brain nuclei or vocal/motor homing. Every layer 0..63 runs the exact same
 // local CA-GRN physics and 3D morphogen-guided axon growth cones.
+// Split into 3 composable stages with kernel-scoped shared memory structs so
+// LLVM never merges shared allocations across kernels (5.6 KiB / 22.8 KiB)!
 // ---------------------------------------------------------------------------
-AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, CreatureState &cr,
-                                  TissuePool pool, bool is_maturation, DevSnapshots *snap_out, u32 dev_seed) {
+struct GrowSmem {
+    CARule rules[MAX_DNA_RULES];
+    u64 tis[TISSUE_CELLS];
+    u64 nxt[TISSUE_CELLS];
+    u32 bud_flag;
+    u32 just_alloc;
+    u32 new_slab;
+    u32 warp_h[8];
+    u32 cr_slabs[MAX_LAYERS_PER_CREATURE];
+    u32 tz_room;
+    u8 sig_idx[MAX_DNA_RULES];
+    u8 diff_idx[MAX_DNA_RULES];
+    u8 mit_idx[MAX_DNA_RULES];
+    u32 op_cnt[4];
+    u32 tgt_lo;
+    u32 tgt_hi;
+};
+
+struct WireSmem {
+    CARule rules[MAX_DNA_RULES];
+    u64 tis[TISSUE_CELLS];
+    u64 nxt[TISSUE_CELLS];
+    u32 in_cnt[TISSUE_CELLS];
+    u32 in_syn[TISSUE_CELLS * SYN_PER_STRIPE];
+    u32 cr_slabs[MAX_LAYERS_PER_CREATURE];
+    u16 l_nact[MAX_LAYERS_PER_CREATURE];
+    u32 t_lss[MAX_STRIPES_PER_LAYER];
+    u8 cone_idx[MAX_DNA_RULES];
+    u8 sz_cones[MAX_DNA_RULES];
+    u32 ctrl[6]; // [0]=n_cone [1]=cone_z_mask [2]=tz_room [3]=need_slab [4]=n_sz_c [5]=pass_mask
+};
+
+struct FinishSmem {
+    u32 cr_slabs[MAX_LAYERS_PER_CREATURE];
+    u16 l_nact[MAX_LAYERS_PER_CREATURE];
+    u32 in_cnt[TISSUE_CELLS];
+    u32 tk_cnt[TK_TYPES];
+    u32 stat_u[8];
+    float stat_f[9];
+    u32 warp_h[8];
+    u32 scratch[896];
+};
+
+union TraceSmem {
+    GrowSmem g;
+    WireSmem w;
+    FinishSmem f;
+};
+
+AX_FN void develop_grow_organism(const GenesisDNA &dna, BodyPhenotype &body, CreatureState &cr,
+                                 TissuePool pool, bool is_maturation, DevSnapshots *snap_out, u32 dev_seed,
+                                 GrowSmem &sm, u32 &out_final_L, u64 &out_tgt_mask, bool &out_has_cones) {
     u32 tid = tid_x();
     u32 ux = tid & 15u;
     u32 uy = tid >> 4;
 
-    __attribute__((shared)) CARule s_rules[MAX_DNA_RULES];
-    __attribute__((shared)) u64 s_tis[TISSUE_CELLS];
-    __attribute__((shared)) u64 s_nxt[TISSUE_CELLS];
-    __attribute__((shared)) u32 s_in_cnt[TISSUE_CELLS];
-    __attribute__((shared)) u32 s_in_syn[TISSUE_CELLS * SYN_PER_STRIPE];
-    __attribute__((shared)) u32 s_bud_flag;
-    __attribute__((shared)) u32 s_need_slab;
-    __attribute__((shared)) u32 s_just_alloc;
-    __attribute__((shared)) u32 s_new_slab;
-    __attribute__((shared)) u32 s_warp_h[8];
-    __attribute__((shared)) u8 s_has_src[MAX_LAYERS_PER_CREATURE];
-    __attribute__((shared)) u8 s_has_tgt[MAX_LAYERS_PER_CREATURE];
-    __attribute__((shared)) u32 s_cr_slabs[MAX_LAYERS_PER_CREATURE];
-    __attribute__((shared)) u32 s_t_lss[MAX_STRIPES_PER_LAYER];
-    __attribute__((shared)) u32 s_tz_room;
-    __attribute__((shared)) u32 s_tk_cnt[TK_TYPES];
-    __attribute__((shared)) u32 s_stat_u[8];
-    __attribute__((shared)) float s_stat_f[9];
-    __attribute__((shared)) u8 s_noncone_idx[MAX_DNA_RULES];
-    __attribute__((shared)) u8 s_mit_idx[MAX_DNA_RULES];
-    __attribute__((shared)) u8 s_cone_idx[MAX_DNA_RULES];
-    __attribute__((shared)) u32 s_op_cnt[3];
+    auto &s_rules = sm.rules;
+    auto &s_tis = sm.tis;
+    auto &s_nxt = sm.nxt;
+    auto &s_bud_flag = sm.bud_flag;
+    auto &s_just_alloc = sm.just_alloc;
+    auto &s_new_slab = sm.new_slab;
+    auto &s_warp_h = sm.warp_h;
+    auto &s_cr_slabs = sm.cr_slabs;
+    auto &s_tz_room = sm.tz_room;
+    auto &s_sig_idx = sm.sig_idx;
+    auto &s_diff_idx = sm.diff_idx;
+    auto &s_mit_idx = sm.mit_idx;
+    auto &s_op_cnt = sm.op_cnt;
+    auto &s_tgt_lo = sm.tgt_lo;
+    auto &s_tgt_hi = sm.tgt_hi;
+
+    out_final_L = 0u;
+    out_tgt_mask = 0ull;
+    out_has_cones = false;
 
     u32 n_rules = min_u32(u32(dna.num_rules), MAX_DNA_RULES);
     if (tid < n_rules) s_rules[tid] = dna.rules[tid];
@@ -484,19 +564,24 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
     u32 max_layers = clamp_i32(i32(dna.max_layers_gene), 1, i32(MAX_LAYERS_PER_CREATURE));
     sync_block();
     if (tid == 0u) {
-        u32 n_nc = 0u, n_m = 0u, n_c = 0u;
+        u32 n_s = 0u, n_d = 0u, n_m = 0u, n_c = 0u;
         for (u32 ri = 0; ri < n_rules; ++ri) {
             u8 op = s_rules[ri].opcode;
-            if (op == OP_GROWTH_CONE) s_cone_idx[n_c++] = u8(ri);
-            else {
-                s_noncone_idx[n_nc++] = u8(ri);
-                if (op == OP_MITOSIS) s_mit_idx[n_m++] = u8(ri);
+            if (op == OP_GROWTH_CONE) {
+                ++n_c;
+            } else if (op == OP_DIFF) {
+                s_diff_idx[n_d++] = u8(ri);
+            } else if (op == OP_MITOSIS) {
+                s_mit_idx[n_m++] = u8(ri);
+            } else {
+                s_sig_idx[n_s++] = u8(ri); // OP_SIGNAL & OP_APOPTOSIS
             }
         }
-        s_op_cnt[0] = n_nc; s_op_cnt[1] = n_m; s_op_cnt[2] = n_c;
+        s_op_cnt[0] = n_s; s_op_cnt[1] = n_d; s_op_cnt[2] = n_m; s_op_cnt[3] = n_c;
+        s_tgt_lo = 0u; s_tgt_hi = 0u;
     }
     sync_block();
-    u32 n_noncone = s_op_cnt[0], n_mit = s_op_cnt[1], n_cone = s_op_cnt[2];
+    u32 n_sig = s_op_cnt[0], n_diff = s_op_cnt[1], n_mit = s_op_cnt[2], n_cone = s_op_cnt[3];
 
     // 1. Initialize Single Zygote Seed (8, 8, layer 0) at Hatching, OR Inject Activity Morphogen on Maturation!
     if (!is_maturation) {
@@ -507,6 +592,11 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
             cr.num_layers = 1u;
             for (u32 st = 0; st < MAX_STRIPES_PER_LAYER; ++st)
                 pool.layer_syn_slabs[u64(sl0) * MAX_STRIPES_PER_LAYER + st] = INVALID_SLAB;
+            pool.layer_n_act[sl0] = 0u;
+            pool.layer_active[sl0] = 0u;
+            pool.layer_active_next[sl0] = 0u;
+            body.cones_landed = 0u;
+            body.total_synapses = 0u;
         }
         bool is_zygote = (ux == 8u && uy == 8u);
         u64 zcell = is_zygote ? pack_tissue(TK_STEM, 0u, 14u, 0x0001u, 120, 0, 0, 32) : 0ull;
@@ -514,7 +604,8 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
         pool.neurons[u64(sl0) * TISSUE_CELLS + tid] = 0ull;
         pool.spike_ring[u64(sl0) * TISSUE_CELLS + tid] = 0u;
         pool.spike_ring_next[u64(sl0) * TISSUE_CELLS + tid] = 0u;
-        pool.cell_stripes[u64(sl0) * TISSUE_CELLS + tid] = 0u;
+        st_syn_quad(pool.cell_stripe_meta + u64(sl0) * TISSUE_CELLS + tid, 0u, 0u, 0u, 0u);
+        pool.layer_pos_to_c[u64(sl0) * TISSUE_CELLS + tid] = 255u;
         if (snap_out) snap_out->step0[tid] = is_zygote ? TK_STEM : TK_EMPTY;
     } else {
         // Post-natal maturation: feed each cell's real recent spiking rate (ema) into morphogen channel 3!
@@ -523,13 +614,19 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
             u32 sl = cr.layer_slabs[z];
             if (sl == INVALID_SLAB) continue;
             u64 t = pool.tissue[u64(sl) * TISSUE_CELLS + tid];
-            if (tis_kind(t) != TK_EMPTY) {
-                u32 ema = neu_ema(pool.neurons[u64(sl) * TISSUE_CELLS + tid]);
+            u8 tk_m = tis_kind(t);
+            if (tk_m != TK_EMPTY) {
+                u32 ema = 16u;
+                if (tk_is_excitable(tk_m)) {
+                    u8 c_m = pool.layer_pos_to_c[u64(sl) * TISSUE_CELLS + tid];
+                    if (u32(c_m) < layer_nact_cnt(pool.layer_n_act[sl]))
+                        ema = neu_ema(pool.neurons[u64(sl) * TISSUE_CELLS + c_m]);
+                }
                 i32 m3 = clamp_i32(tis_m(t, 3u) + (i32(ema) - 18), -124, 124);
                 u8 bud = tis_budget(t);
-                if (tis_kind(t) == TK_STEM && (bud & 0x0fu) < 6u) bud = u8((bud & 0xf0u) | ((bud & 0x0fu) + 4u));
+                if (tk_m == TK_STEM && (bud & 0x0fu) < 6u) bud = u8((bud & 0xf0u) | ((bud & 0x0fu) + 4u));
                 pool.tissue[u64(sl) * TISSUE_CELLS + tid] =
-                    pack_tissue(tis_kind(t), tis_state(t), bud, tis_tag(t),
+                    pack_tissue(tk_m, tis_state(t), bud, tis_tag(t),
                                 i8(tis_m(t, 0u)), i8(tis_m(t, 1u)), i8(tis_m(t, 2u)), i8(m3));
             }
         }
@@ -537,11 +634,14 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
     sync_block();
 
     // 2. UNIFORM DISCRETE CA-GRN CELLULAR GROWTH (Identical Schedule & Rules Across ALL Layers 0..63!)
-    u32 n_steps = is_maturation ? clamp_i32(i32(dna.adult_steps), 1, 6) : clamp_i32(i32(dna.birth_steps), 6, 48);
+    // Cap at 20 steps (> full 16x16 body diagonal) + split-opcode fast scans + early convergence exit!
+    u32 n_steps = is_maturation ? clamp_i32(i32(dna.adult_steps), 1, 6) : clamp_i32(i32(dna.birth_steps), 6, 20);
     u32 diff_start = is_maturation ? 1u : ((n_steps >= 4u) ? (n_steps - 3u) : 1u);
     u32 stage_flag = is_maturation ? 1u : 0u;
 
     for (u32 step = 0; step < n_steps; ++step) {
+        if (tid == 0u) s_tz_room = 0u; // Reuse s_tz_room as step-level tissue-changed flag for early exit!
+        sync_block();
         u32 cur_L = min_u32(u32(cr.num_layers), MAX_LAYERS_PER_CREATURE);
         for (u32 z = 0; z < cur_L; ++z) {
             u32 sl = cr.layer_slabs[z];
@@ -556,36 +656,38 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
             u8 my_st = tis_state(my_t);
             u8 my_bud = tis_budget(my_t);
             u16 my_tag = tis_tag(my_t);
-            i32 m[4] = {tis_m(my_t, 0u), tis_m(my_t, 1u), tis_m(my_t, 2u), tis_m(my_t, 3u)};
+            i32 m0 = tis_m(my_t, 0u), m1 = tis_m(my_t, 1u), m2 = tis_m(my_t, 2u), m3 = tis_m(my_t, 3u);
 
-            // 4-neighbor horizontal morphogen diffusion across the 16x16 tissue lattice
-            i32 n_id[4] = {
-                (ux + 1u < TISSUE_W) ? i32(tid + 1u) : -1,
-                (ux > 0u) ? i32(tid - 1u) : -1,
-                (uy + 1u < TISSUE_H) ? i32(tid + TISSUE_W) : -1,
-                (uy > 0u) ? i32(tid - TISSUE_W) : -1
-            };
-            i32 nbr_m[4]{0, 0, 0, 0};
+            // 4-neighbor horizontal morphogen diffusion across the 16x16 tissue lattice (zero .local arrays!)
+            i32 nm0 = 0, nm1 = 0, nm2 = 0, nm3 = 0;
             u32 nbr_alive = 0u;
+            u32 nbr_div = 0u;
+            #pragma unroll
             for (u32 d = 0; d < 4u; ++d) {
-                if (n_id[d] >= 0) {
-                    u64 nt = s_tis[n_id[d]];
+                i32 nid = (d == 0u) ? ((ux + 1u < TISSUE_W) ? i32(tid + 1u) : -1)
+                        : (d == 1u) ? ((ux > 0u) ? i32(tid - 1u) : -1)
+                        : (d == 2u) ? ((uy + 1u < TISSUE_H) ? i32(tid + TISSUE_W) : -1)
+                                    : ((uy > 0u) ? i32(tid - TISSUE_W) : -1);
+                if (nid >= 0) {
+                    u64 nt = s_tis[nid];
                     if (tis_kind(nt) != TK_EMPTY) {
                         ++nbr_alive;
-                        for (u32 c = 0; c < 4u; ++c) nbr_m[c] += tis_m(nt, c);
+                        if ((tis_budget(nt) & 0x0fu) > 0u) ++nbr_div;
+                        nm0 += tis_m(nt, 0u); nm1 += tis_m(nt, 1u);
+                        nm2 += tis_m(nt, 2u); nm3 += tis_m(nt, 3u);
                     }
                 }
             }
             if (my_tk != TK_EMPTY || nbr_alive > 0u) {
                 i32 ap_grad = (8 - i32(uy)) * 7;
                 i32 ml_grad = (bilateral ? (i32(ux) < 8 ? (8 - i32(ux)) : (i32(ux) - 8)) : (i32(ux) - 8)) * 7;
-                for (u32 c = 0; c < 4u; ++c) {
-                    i32 lap = nbr_m[c] - 4 * m[c];
-                    m[c] = clamp_i32(m[c] + (lap >> 3) - (m[c] >> 5), -124, 124);
-                }
+                m0 = clamp_i32(m0 + ((nm0 - 4 * m0) >> 3) - (m0 >> 5), -124, 124);
+                m1 = clamp_i32(m1 + ((nm1 - 4 * m1) >> 3) - (m1 >> 5), -124, 124);
+                m2 = clamp_i32(m2 + ((nm2 - 4 * m2) >> 3) - (m2 >> 5), -124, 124);
+                m3 = clamp_i32(m3 + ((nm3 - 4 * m3) >> 3) - (m3 >> 5), -124, 124);
                 if (my_tk != TK_EMPTY) {
-                    m[1] = clamp_i32(m[1] + (ap_grad >> 1), -124, 124);
-                    m[2] = clamp_i32(m[2] + (ml_grad >> 1), -124, 124);
+                    m1 = clamp_i32(m1 + (ap_grad >> 1), -124, 124);
+                    m2 = clamp_i32(m2 + (ml_grad >> 1), -124, 124);
                 }
             }
 
@@ -604,15 +706,25 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
                 u16 new_tag = my_tag;
                 bool do_apop = false;
 
-                for (u32 k_ri = 0; k_ri < n_noncone; ++k_ri) {
-                    const CARule &rl = s_rules[s_noncone_idx[k_ri]];
+                for (u32 k_s = 0; k_s < n_sig; ++k_s) {
+                    const CARule &rl = s_rules[s_sig_idx[k_s]];
                     if (!rule_matches(rl, my_t, stage_flag)) continue;
-
                     if (rl.opcode == OP_SIGNAL) {
                         u32 ch = rl.arg_a & 3u;
-                        m[ch] = clamp_i32(m[ch] + (i32(rl.param0) >> 1), -124, 124);
+                        i32 dm = i32(rl.param0) >> 1;
+                        if (ch == 0u) m0 = clamp_i32(m0 + dm, -124, 124);
+                        else if (ch == 1u) m1 = clamp_i32(m1 + dm, -124, 124);
+                        else if (ch == 2u) m2 = clamp_i32(m2 + dm, -124, 124);
+                        else m3 = clamp_i32(m3 + dm, -124, 124);
                         new_tag |= rl.tag_bits;
-                    } else if (rl.opcode == OP_DIFF && my_tk == TK_STEM && can_diff) {
+                    } else if (rl.opcode == OP_APOPTOSIS && step >= diff_start + 1u && !(ux == 8u && uy == 8u && z == 0u) && nbr_alive <= 2u) {
+                        do_apop = true;
+                    }
+                }
+                if (my_tk == TK_STEM && can_diff) {
+                    for (u32 k_d = 0; k_d < n_diff; ++k_d) {
+                        const CARule &rl = s_rules[s_diff_idx[k_d]];
+                        if (!rule_matches(rl, my_t, stage_flag)) continue;
                         i32 pri = i32(rl.stage_pri & 15u);
                         if (pri >= best_diff_pri) {
                             u8 cand_tk = u8(clamp_i32(i32(rl.arg_a), TK_STRUCT, TK_TYPES - 1));
@@ -627,31 +739,38 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
                             new_tau = u8((my_bud & 0x0fu) | ((rl.arg_b & 0x0fu) << 4));
                             new_tag |= rl.tag_bits;
                         }
-                    } else if (rl.opcode == OP_APOPTOSIS && step >= diff_start + 1u && !(ux == 8u && uy == 8u && z == 0u) && nbr_alive <= 2u) {
-                        do_apop = true;
-                    } else if (rl.opcode == OP_MITOSIS && can_divide && (my_bud & 0x0fu) > 0u) {
-                        if (!wants_bud_z && (rl.dir_mask & 0x10u) && z + 1u < max_layers && step >= 1u) {
-                            wants_bud_z = true;
-                            bud_child_st = rl.arg_b & 15u;
-                            bud_child_bud = (rl.param0 > 0) ? u8(clamp_i32(i32(rl.param0 & 15), 1, 14))
-                                                            : u8(max_u32(1u, u32(my_bud & 0x0fu) - 1u));
-                            bud_child_tag = rl.tag_bits | 0x0020u;
-                            bud_m1_shift = i32(rl.param1) >> 1;
-                        }
+                    }
+                }
+                if (can_divide && (my_bud & 0x0fu) > 0u && z + 1u < max_layers && step >= 1u) {
+                    for (u32 k_m = 0; k_m < n_mit; ++k_m) {
+                        const CARule &rl = s_rules[s_mit_idx[k_m]];
+                        if ((rl.dir_mask & 0x10u) == 0u) continue;
+                        if (!rule_matches(rl, my_t, stage_flag)) continue;
+                        wants_bud_z = true;
+                        bud_child_st = rl.arg_b & 15u;
+                        bud_child_bud = (rl.param0 > 0) ? u8(clamp_i32(i32(rl.param0 & 15), 1, 14))
+                                                        : u8(max_u32(1u, u32(my_bud & 0x0fu) - 1u));
+                        bud_child_tag = rl.tag_bits | 0x0020u;
+                        bud_m1_shift = i32(rl.param1) >> 1;
+                        break;
                     }
                 }
 
                 if (do_apop) {
                     s_nxt[tid] = 0ull;
                 } else {
-                    s_nxt[tid] = pack_tissue(new_tk, my_st, new_tau, new_tag, i8(m[0]), i8(m[1]), i8(m[2]), i8(m[3]));
+                    s_nxt[tid] = pack_tissue(new_tk, my_st, new_tau, new_tag, i8(m0), i8(m1), i8(m2), i8(m3));
                 }
-            } else if (can_divide && nbr_alive > 0u) {
+            } else if (can_divide && nbr_div > 0u) {
                 // Uniform pull-based horizontal mitosis strictly governed by DNA OP_MITOSIS rules!
                 bool spawned = false;
                 for (u32 d = 0; d < 4u; ++d) {
-                    if (n_id[d] < 0) continue;
-                    u64 pt = s_tis[n_id[d]];
+                    i32 nid = (d == 0u) ? ((ux + 1u < TISSUE_W) ? i32(tid + 1u) : -1)
+                            : (d == 1u) ? ((ux > 0u) ? i32(tid - 1u) : -1)
+                            : (d == 2u) ? ((uy + 1u < TISSUE_H) ? i32(tid + TISSUE_W) : -1)
+                                        : ((uy > 0u) ? i32(tid - TISSUE_W) : -1);
+                    if (nid < 0) continue;
+                    u64 pt = s_tis[nid];
                     if (tis_kind(pt) == TK_EMPTY || (tis_budget(pt) & 0x0fu) == 0u) continue;
                     u32 opp_bit = (d == 0u) ? 2u : (d == 1u ? 1u : (d == 2u ? 8u : 4u));
                     for (u32 k_m = 0; k_m < n_mit; ++k_m) {
@@ -672,8 +791,6 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
                     if (spawned) break;
                 }
             }
-            sync_block();
-
             // Update parent state/budget uniformly whenever it divided into an adjacent empty site
             u64 res = s_nxt[tid];
             bool had_empty_nbr = (nbr_alive < 4u);
@@ -689,30 +806,26 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
                     }
                 }
             }
-            s_nxt[tid] = res;
-            sync_block();
-
-            if (bilateral && ux > 8u) {
-                u32 mir = uy * TISSUE_W + (16u - ux);
-                if (mir < TISSUE_CELLS) s_nxt[tid] = s_nxt[mir];
-            }
-            sync_block();
-
-            // Left/Right spatial polarity tag (bit 8 = Left, bit 9 = Right)
-            {
-                u64 ct_lr = s_nxt[tid];
-                if (tis_kind(ct_lr) != TK_EMPTY) {
-                    u16 lr_tag = (tis_tag(ct_lr) & ~u16(0x0300u)) | (ux < 8u ? u16(0x0100u) : (ux > 8u ? u16(0x0200u) : u16(0u)));
-                    ct_lr = pack_tissue(tis_kind(ct_lr), tis_state(ct_lr), tis_budget(ct_lr), lr_tag,
-                                        i8(tis_m(ct_lr, 0u)), i8(tis_m(ct_lr, 1u)), i8(tis_m(ct_lr, 2u)), i8(tis_m(ct_lr, 3u)));
-                    s_nxt[tid] = ct_lr;
+            if (bilateral) {
+                s_nxt[tid] = res;
+                sync_block();
+                if (ux > 8u) {
+                    u32 mir = uy * TISSUE_W + (16u - ux);
+                    if (mir < TISSUE_CELLS) res = s_nxt[mir];
                 }
             }
-            pool.tissue[u64(sl) * TISSUE_CELLS + tid] = s_nxt[tid];
+
+            // Left/Right spatial polarity tag (bit 8 = Left, bit 9 = Right)
+            if (tis_kind(res) != TK_EMPTY) {
+                u16 lr_tag = (tis_tag(res) & ~u16(0x0300u)) | (ux < 8u ? u16(0x0100u) : (ux > 8u ? u16(0x0200u) : u16(0u)));
+                res = pack_tissue(tis_kind(res), tis_state(res), tis_budget(res), lr_tag,
+                                  i8(tis_m(res, 0u)), i8(tis_m(res, 1u)), i8(tis_m(res, 2u)), i8(tis_m(res, 3u)));
+            }
+            if (res != my_t) pool.tissue[u64(sl) * TISSUE_CELLS + tid] = res;
 
             // Vertical Layer Budding (+z): Lock-free GPU slab allocation for newly budded tissue layers!
-            if (wants_bud_z && cr.layer_slabs[z + 1u] == INVALID_SLAB) {
-                atomic_add_gen_u32(&s_bud_flag, 1u);
+            if (warp_ballot(wants_bud_z && cr.layer_slabs[z + 1u] == INVALID_SLAB) && lane_id() == 0u) {
+                atomic_or_gen_u32(&s_bud_flag, 1u);
             }
             sync_block();
 
@@ -727,6 +840,9 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
                             if (z + 2u > cr.num_layers) cr.num_layers = u16(z + 2u);
                             for (u32 st = 0; st < MAX_STRIPES_PER_LAYER; ++st)
                                 pool.layer_syn_slabs[u64(nsl) * MAX_STRIPES_PER_LAYER + st] = INVALID_SLAB;
+                            pool.layer_n_act[nsl] = 0u;
+                            pool.layer_active[nsl] = 0u;
+                            pool.layer_active_next[nsl] = 0u;
                             s_just_alloc = 1u;
                         }
                     }
@@ -740,48 +856,66 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
                         pool.neurons[u64(nsl) * TISSUE_CELLS + tid] = 0ull;
                         pool.spike_ring[u64(nsl) * TISSUE_CELLS + tid] = 0u;
                         pool.spike_ring_next[u64(nsl) * TISSUE_CELLS + tid] = 0u;
-                        pool.cell_stripes[u64(nsl) * TISSUE_CELLS + tid] = 0u;
+                        st_syn_quad(pool.cell_stripe_meta + u64(nsl) * TISSUE_CELLS + tid, 0u, 0u, 0u, 0u);
+                        pool.layer_pos_to_c[u64(nsl) * TISSUE_CELLS + tid] = 255u;
                     }
                     u64 existing = pool.tissue[u64(nsl) * TISSUE_CELLS + tid];
                     if (tis_kind(existing) == TK_EMPTY && wants_bud_z) {
                         u64 child_z = pack_tissue(TK_STEM, bud_child_st, bud_child_bud, bud_child_tag,
-                                                  i8(clamp_i32(m[0], -124, 124)),
-                                                  i8(clamp_i32(m[1] + bud_m1_shift, -124, 124)),
-                                                  i8(clamp_i32(m[2], -124, 124)),
-                                                  i8(clamp_i32(m[3] + 12, -124, 124)));
+                                                  i8(clamp_i32(m0, -124, 124)),
+                                                  i8(clamp_i32(m1 + bud_m1_shift, -124, 124)),
+                                                  i8(clamp_i32(m2, -124, 124)),
+                                                  i8(clamp_i32(m3 + 12, -124, 124)));
                         pool.tissue[u64(nsl) * TISSUE_CELLS + tid] = child_z;
-                        pool.neurons[u64(nsl) * TISSUE_CELLS + tid] = 0ull;
-                        pool.spike_ring[u64(nsl) * TISSUE_CELLS + tid] = 0u;
-                        pool.spike_ring_next[u64(nsl) * TISSUE_CELLS + tid] = 0u;
-                        pool.cell_stripes[u64(nsl) * TISSUE_CELLS + tid] = 0u;
                     }
                 }
+                sync_block();
             }
-            sync_block();
 
             if (snap_out && z == 0u) {
-                u8 st_tk = tis_kind(s_nxt[tid]);
+                u8 st_tk = tis_kind(res);
                 if (step == 2u) snap_out->step3[tid] = st_tk;
                 else if (step == 5u) snap_out->step6[tid] = st_tk;
                 else if (step + 1u == n_steps) snap_out->step9[tid] = st_tk;
             }
+            if (warp_ballot(tis_kind(res) != my_tk || wants_bud_z) && lane_id() == 0u) {
+                atomic_or_gen_u32(&s_tz_room, 1u);
+            }
+        }
+        sync_block();
+        u32 step_chg = s_tz_room;
+        sync_block();
+        if (!snap_out && step_chg == 0u) {
+            if (step > diff_start) break;
+            if (step >= 5u && step + 1u < diff_start) step = diff_start - 1u; // Skip idle post-growth mitosis wait!
         }
     }
 
-    // 3. Prune Empty Deep Slabs & Initialize Excitable Cells (ZERO Forced E/I Overwrites or Layer-Index Traits!)
+    // 3. Prune Empty Deep Slabs, Assign Deterministic Compact Active Indices (0..n_act-1) & Init Neurons!
+    if (tid < MAX_LAYERS_PER_CREATURE) s_cr_slabs[tid] = cr.layer_slabs[tid];
+    sync_block();
     u32 final_L = min_u32(u32(cr.num_layers), MAX_LAYERS_PER_CREATURE);
     u32 live_L = 1u;
     for (u32 z = 0; z < final_L; ++z) {
-        u32 sl = cr.layer_slabs[z];
+        u32 sl = s_cr_slabs[z];
         if (sl == INVALID_SLAB) continue;
         u64 t = pool.tissue[u64(sl) * TISSUE_CELLS + tid];
         u8 tk = tis_kind(t);
+        bool exc = tk_is_excitable(tk);
+        u32 exc_bm = warp_ballot(exc);
+        u32 w_off = popc_u32(exc_bm & ((1u << lane_id()) - 1u));
+        if (lane_id() == 0u) s_warp_h[tid >> 5] = popc_u32(exc_bm);
+        sync_block();
+        if (tid == 0u) {
+            u32 tot = 0u;
+            #pragma unroll
+            for (u32 w = 0; w < 8u; ++w) { u32 cnt = s_warp_h[w]; s_warp_h[w] = tot; tot += cnt; }
+            s_bud_flag = tot;
+        }
+        sync_block();
+        u32 tot_exc = s_bud_flag;
         if (z > 0u) {
-            if (tid == 0u) s_bud_flag = 0u;
-            sync_block();
-            if (warp_ballot(tk_is_excitable(tk)) && lane_id() == 0u) atomic_add_gen_u32(&s_bud_flag, 1u);
-            sync_block();
-            if (s_bud_flag == 0u) {
+            if (tot_exc == 0u) {
                 if (tid == 0u) {
                     for (u32 st = 0; st < MAX_STRIPES_PER_LAYER; ++st) {
                         u32 ss = pool.layer_syn_slabs[u64(sl) * MAX_STRIPES_PER_LAYER + st];
@@ -790,8 +924,12 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
                             pool.layer_syn_slabs[u64(sl) * MAX_STRIPES_PER_LAYER + st] = INVALID_SLAB;
                         }
                     }
+                    pool.layer_n_act[sl] = 0u;
+                    pool.layer_active[sl] = 0u;
+                    pool.layer_active_next[sl] = 0u;
                     free_slab(pool.layer_bitmap, sl);
                     cr.layer_slabs[z] = INVALID_SLAB;
+                    s_cr_slabs[z] = INVALID_SLAB;
                 }
                 sync_block();
                 continue;
@@ -802,101 +940,222 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
             body.surface[tid] = tk;
             if (snap_out) snap_out->step9[tid] = tk;
         }
-        u64 old_n = pool.neurons[u64(sl) * TISSUE_CELLS + tid];
+        // Record target-layer presence (any neuron or effector) to build layer-parallel wire queue!
+        u32 b_tgt = warp_ballot(tk_is_neuron(tk) || tk_is_effector(tk));
+        if (lane_id() == 0u && b_tgt != 0u) {
+            if (z < 32u) atomic_or_gen_u32(&s_tgt_lo, 1u << z);
+            else atomic_or_gen_u32(&s_tgt_hi, 1u << (z - 32u));
+        }
         // Pure DNA-evolved per-cell biophysical traits (from OP_DIFF arg_b — identical on every layer 0..63!)
         u32 slow_tau = (tis_budget(t) >> 4) & 1u;
         u32 fast_plast = (tis_budget(t) >> 5) & 1u;
-        if (!is_maturation || neu_tk(old_n) != tk) {
-            pool.neurons[u64(sl) * TISSUE_CELLS + tid] =
-                tk_is_excitable(tk) ? pack_neuron(0, 0, 0u, 0u, 16u, tk, 0u, 0u, slow_tau, fast_plast) : 0ull;
-            pool.spike_ring[u64(sl) * TISSUE_CELLS + tid] = 0u;
-            pool.spike_ring_next[u64(sl) * TISSUE_CELLS + tid] = 0u;
+        if (!is_maturation) {
+            if (tid == 0u) {
+                pool.layer_n_act[sl] = u16(tot_exc);
+                pool.layer_active[sl] = 0u;
+                pool.layer_active_next[sl] = 0u;
+            }
+            if (exc) {
+                u32 c = s_warp_h[tid >> 5] + w_off;
+                pool.layer_act_pos[u64(sl) * TISSUE_CELLS + c] = u8(tid);
+                pool.layer_pos_to_c[u64(sl) * TISSUE_CELLS + tid] = u8(c);
+                pool.neurons[u64(sl) * TISSUE_CELLS + c] = pack_neuron(0, 0, 0u, 0u, 16u, tk, 0u, 0u, slow_tau, fast_plast);
+                pool.spike_ring[u64(sl) * TISSUE_CELLS + c] = 0u;
+                pool.spike_ring_next[u64(sl) * TISSUE_CELLS + c] = 0u;
+                st_syn_quad(pool.cell_stripe_meta + u64(sl) * TISSUE_CELLS + c, 0u, 0u, 0u, 0u);
+            } else {
+                pool.layer_pos_to_c[u64(sl) * TISSUE_CELLS + tid] = 255u;
+            }
+        } else {
+            // Post-natal maturation: preserve EVERY existing compact index c; append newly differentiated cells at end!
+            u32 old_n = layer_nact_cnt(pool.layer_n_act[sl]);
+            u8 old_c = pool.layer_pos_to_c[u64(sl) * TISSUE_CELLS + tid];
+            bool had_c = (u32(old_c) < old_n && pool.layer_act_pos[u64(sl) * TISSUE_CELLS + old_c] == u8(tid));
+            if (had_c) {
+                if (!exc) {
+                    pool.neurons[u64(sl) * TISSUE_CELLS + old_c] = 0ull;
+                    pool.spike_ring[u64(sl) * TISSUE_CELLS + old_c] = 0u;
+                    pool.spike_ring_next[u64(sl) * TISSUE_CELLS + old_c] = 0u;
+                } else {
+                    u64 old_nw = pool.neurons[u64(sl) * TISSUE_CELLS + old_c];
+                    if (neu_tk(old_nw) != tk) {
+                        pool.neurons[u64(sl) * TISSUE_CELLS + old_c] = pack_neuron(0, 0, 0u, 0u, 16u, tk, 0u, 0u, slow_tau, fast_plast);
+                        pool.spike_ring[u64(sl) * TISSUE_CELLS + old_c] = 0u;
+                        pool.spike_ring_next[u64(sl) * TISSUE_CELLS + old_c] = 0u;
+                    }
+                }
+            }
+            bool need_new = (exc && !had_c);
+            u32 nbm = warp_ballot(need_new);
+            u32 nw_off = popc_u32(nbm & ((1u << lane_id()) - 1u));
+            if (lane_id() == 0u) s_warp_h[tid >> 5] = popc_u32(nbm);
+            sync_block();
+            if (tid == 0u) {
+                u32 tot_n = 0u;
+                #pragma unroll
+                for (u32 w = 0; w < 8u; ++w) { u32 cnt = s_warp_h[w]; s_warp_h[w] = tot_n; tot_n += cnt; }
+                s_bud_flag = tot_n;
+                u32 fin_n = min_u32(TISSUE_CELLS, old_n + tot_n);
+                pool.layer_n_act[sl] = u16(fin_n);
+            }
+            sync_block();
+            if (need_new) {
+                u32 c = old_n + s_warp_h[tid >> 5] + nw_off;
+                if (c < TISSUE_CELLS) {
+                    pool.layer_act_pos[u64(sl) * TISSUE_CELLS + c] = u8(tid);
+                    pool.layer_pos_to_c[u64(sl) * TISSUE_CELLS + tid] = u8(c);
+                    pool.neurons[u64(sl) * TISSUE_CELLS + c] = pack_neuron(0, 0, 0u, 0u, 16u, tk, 0u, 0u, slow_tau, fast_plast);
+                    pool.spike_ring[u64(sl) * TISSUE_CELLS + c] = 0u;
+                    pool.spike_ring_next[u64(sl) * TISSUE_CELLS + c] = 0u;
+                    st_syn_quad(pool.cell_stripe_meta + u64(sl) * TISSUE_CELLS + c, 0u, 0u, 0u, 0u);
+                }
+            }
         }
+        sync_block();
     }
     if (tid == 0u) cr.num_layers = u16(live_L);
-    final_L = live_L;
     sync_block();
+    out_final_L = live_L;
+    out_tgt_mask = u64(s_tgt_lo) | (u64(s_tgt_hi) << 32);
+    out_has_cones = (n_cone > 0u);
+}
 
-    // 4. 100% UNIFORM 3D CRAWLING AXON GROWTH CONES -> COALESCED BLACKWELL v4.u32 SLABS!
-    // Every layer tz receives axons from nearby physical layers sz (|sz - tz| <= 4, local sz==tz first!)
-    // steered strictly by DNA OP_GROWTH_CONE rules, morphogen gradients, and chemoaffinity tags.
-    if (tid < MAX_LAYERS_PER_CREATURE) {
-        s_has_src[tid] = 0u;
-        s_has_tgt[tid] = 0u;
-        s_cr_slabs[tid] = cr.layer_slabs[tid];
+// ---------------------------------------------------------------------------
+// Stage 2: Layer-Parallel 256-Thread 3D Crawling Axon Growth Cones (1 CTA per target layer tz!)
+// ---------------------------------------------------------------------------
+AX_FN void develop_wire_target_layer(const GenesisDNA &dna, BodyPhenotype &body, const CreatureState &cr,
+                                     TissuePool pool, u32 tz, bool is_maturation, u32 dev_seed, WireSmem &sm) {
+    u32 tid = tid_x();
+    u32 final_L = min_u32(u32(cr.num_layers), MAX_LAYERS_PER_CREATURE);
+    if (tz >= final_L) return;
+    u32 t_sl = cr.layer_slabs[tz];
+    if (t_sl == INVALID_SLAB) return;
+
+    auto &s_rules = sm.rules;
+    auto &s_tis = sm.tis;
+    auto &s_nxt = sm.nxt;
+    auto &s_in_cnt = sm.in_cnt;
+    auto &s_in_syn = sm.in_syn;
+    auto &s_cr_slabs = sm.cr_slabs;
+    auto &s_l_nact = sm.l_nact;
+    auto &s_t_lss = sm.t_lss;
+    auto &s_cone_idx = sm.cone_idx;
+    auto &s_sz_cones = sm.sz_cones;
+    auto &s_ctrl = sm.ctrl;
+
+    u32 n_rules = min_u32(u32(dna.num_rules), MAX_DNA_RULES);
+    if (tid < n_rules) s_rules[tid] = dna.rules[tid];
+    if (tid < final_L) {
+        u32 sl = cr.layer_slabs[tid];
+        s_cr_slabs[tid] = sl;
+        s_l_nact[tid] = (sl != INVALID_SLAB) ? u16(layer_nact_cnt(pool.layer_n_act[sl])) : u16(0u);
     }
-    sync_block();
-    for (u32 z = 0; z < final_L; ++z) {
-        u32 sl = s_cr_slabs[z];
-        if (sl == INVALID_SLAB) continue;
-        u8 zk = tis_kind(ld_nc_u64(pool.tissue + u64(sl) * TISSUE_CELLS + tid));
-        u32 b_src = warp_ballot(tk_is_sensor(zk) || tk_is_neuron(zk));
-        u32 b_tgt = warp_ballot(tk_is_neuron(zk) || tk_is_effector(zk));
-        if (lane_id() == 0u) {
-            if (b_src) s_has_src[z] = 1u;
-            if (b_tgt) s_has_tgt[z] = 1u;
-        }
-    }
+    if (tid < MAX_STRIPES_PER_LAYER) s_t_lss[tid] = pool.layer_syn_slabs[u64(t_sl) * MAX_STRIPES_PER_LAYER + tid];
     sync_block();
 
-    constexpr i32 SZ_OFFSETS[9] = {0, -1, 1, -2, 2, -3, 3, -4, 4};
-    u32 total_cones_landed = 0u;
-    for (u32 tz = 0; tz < final_L; ++tz) {
-        u32 t_sl = s_cr_slabs[tz];
-        if (t_sl == INVALID_SLAB || !s_has_tgt[tz]) continue;
-        u64 t_my_word = ld_nc_u64(pool.tissue + u64(t_sl) * TISSUE_CELLS + tid);
-        s_nxt[tid] = t_my_word;
-        if (tid < MAX_STRIPES_PER_LAYER) s_t_lss[tid] = pool.layer_syn_slabs[u64(t_sl) * MAX_STRIPES_PER_LAYER + tid];
-        u8 t_my_tk = tis_kind(t_my_word);
-        bool t_can_recv = (tk_is_neuron(t_my_tk) || tk_is_effector(t_my_tk));
-        u8 raw_cs = pool.cell_stripes[u64(t_sl) * TISSUE_CELLS + tid];
-        u8 my_st_idx = raw_cs & 0x0fu;
-        u32 my_exc_syn_tot = u32(raw_cs >> 4) << 3;
-
-        for (u32 oi = 0; oi < 9u; ++oi) {
-            i32 sz_i = i32(tz) + SZ_OFFSETS[oi];
-            if (sz_i < 0 || sz_i >= i32(final_L)) continue;
-            u32 sz = u32(sz_i);
-            u32 s_sl = s_cr_slabs[sz];
-            if (s_sl == INVALID_SLAB || !s_has_src[sz]) continue;
-
-            if (is_maturation) {
-                if (tid == 0u) s_tz_room = 0u;
-                sync_block();
-                if (warp_ballot(t_can_recv && my_st_idx < MAX_STRIPES_PER_LAYER) && lane_id() == 0u)
-                    atomic_add_gen_u32(&s_tz_room, 1u);
-                sync_block();
-                if (s_tz_room == 0u) break;
+    if (tid == 0u) {
+        u32 n_c = 0u, czm = 0u;
+        for (u32 ri = 0; ri < n_rules; ++ri) {
+            if (s_rules[ri].opcode == OP_GROWTH_CONE) {
+                s_cone_idx[n_c++] = u8(ri);
+                czm |= 1u | ((s_rules[ri].dir_mask & 0x10u) ? 2u : 0u) | ((s_rules[ri].dir_mask & 0x20u) ? 4u : 0u);
             }
+        }
+        s_ctrl[0] = n_c;
+        s_ctrl[1] = czm;
+    }
+    sync_block();
+    u32 n_cone = s_ctrl[0], cone_z_mask = s_ctrl[1];
+    if (n_cone == 0u || cone_z_mask == 0u) return;
 
-            s_in_cnt[tid] = 0u;
-            u64 s_t = (sz == tz) ? t_my_word : ld_nc_u64(pool.tissue + u64(s_sl) * TISSUE_CELLS + tid);
-            s_tis[tid] = s_t;
+    u32 stage_flag = is_maturation ? 1u : 0u;
+    u64 t_my_word = ld_nc_u64(pool.tissue + u64(t_sl) * TISSUE_CELLS + tid);
+    s_nxt[tid] = t_my_word;
+    u32 t_n_act = u32(s_l_nact[tz]);
+    u8 t_my_c = pool.layer_pos_to_c[u64(t_sl) * TISSUE_CELLS + tid];
+    u8 t_my_tk = tis_kind(t_my_word);
+    bool t_can_recv = (tk_is_neuron(t_my_tk) || tk_is_effector(t_my_tk)) && (u32(t_my_c) < t_n_act);
+    u32 my_m0 = 0u, my_m1 = 0u, my_m2 = 0u, my_m3 = 0u;
+    if (t_can_recv) ld_syn_quad(pool.cell_stripe_meta + u64(t_sl) * TISSUE_CELLS + t_my_c, my_m0, my_m1, my_m2, my_m3);
+    u8 raw_cs = u8(my_m3 & 0xffu);
+    u8 my_st_idx = raw_cs & 0x0fu;
+    u32 my_exc_syn_tot = u32(raw_cs >> 4) << 3;
+    bool my_meta_dirty = false;
+    u32 total_cones_landed = 0u;
+
+    // 4. 256-THREAD BRANCH-PARALLEL 3D CRAWLING AXON GROWTH CONES -> WARP-TILED v4.u32 SLABS!
+    constexpr i32 SZ_OFFSETS[9] = {0, -1, 1, -2, 2, -3, 3, -4, 4};
+    for (u32 oi = 0; oi < 9u; ++oi) {
+        i32 sz_i = i32(tz) + SZ_OFFSETS[oi];
+        if (sz_i < 0 || sz_i >= i32(final_L)) continue;
+        u32 sz = u32(sz_i);
+        if (tz > sz && (cone_z_mask & 2u) == 0u) continue;
+        if (tz < sz && (cone_z_mask & 4u) == 0u) continue;
+        u32 s_sl = s_cr_slabs[sz];
+        if (s_sl == INVALID_SLAB) continue;
+        u32 s_n_act = u32(s_l_nact[sz]);
+        if (s_n_act == 0u) continue;
+
+        bool check_room = (is_maturation || oi >= 2u);
+        sync_block();
+        if (tid == 0u) {
+            s_ctrl[2] = check_room ? 0u : 1u;
+            u32 n_sc = 0u;
+            for (u32 k_c = 0u; k_c < n_cone; ++k_c) {
+                u8 ridx = s_cone_idx[k_c];
+                const CARule &rl = s_rules[ridx];
+                if (tz > sz && (rl.dir_mask & 0x10u) == 0u) continue;
+                if (tz < sz && (rl.dir_mask & 0x20u) == 0u) continue;
+                if (tz > 0u && rl.arg_a == 2u) continue;
+                s_sz_cones[n_sc++] = ridx;
+            }
+            s_ctrl[4] = n_sc;
+        }
+        sync_block();
+        if (check_room && warp_ballot(t_can_recv && my_st_idx < MAX_STRIPES_PER_LAYER) && lane_id() == 0u)
+            atomic_or_gen_u32(&s_ctrl[2], 1u);
+        if (check_room) sync_block();
+        if (s_ctrl[2] == 0u) break;
+        u32 n_sz_c = s_ctrl[4];
+        if (n_sz_c == 0u) continue;
+
+        s_in_cnt[tid] = 0u;
+        s_tis[tid] = (sz == tz) ? t_my_word : ld_nc_u64(pool.tissue + u64(s_sl) * TISSUE_CELLS + tid);
+        sync_block();
+
+        // Distribute all active source cells' growth-cone branches across all 256 threads of the CTA!
+        u32 tps_sh = (s_n_act <= 16u) ? 4u : (s_n_act <= 32u ? 3u : (s_n_act <= 64u ? 2u : (s_n_act <= 128u ? 1u : 0u)));
+        u32 tps_mask = (1u << tps_sh) - 1u;
+        u32 my_sc = tid >> tps_sh;
+        u32 lane_b = tid & tps_mask;
+        if (my_sc < s_n_act) {
+            u32 s_pos = u32(ld_nc_u8(pool.layer_act_pos + u64(s_sl) * TISSUE_CELLS + my_sc));
+            u32 s_ux = s_pos & 15u;
+            u32 s_uy = s_pos >> 4;
+            u64 s_t = s_tis[s_pos];
             u8 s_tk = tis_kind(s_t);
-            sync_block();
-
             if (tk_is_sensor(s_tk) || tk_is_neuron(s_tk)) {
                 bool is_inh = tk_is_inhibitory(s_tk);
-                u32 rng = mix(dev_seed ^ (sz * 0x85ebca6bu) ^ (tz * 0x9e3779b9u) ^ (tid * 31337u));
+                u32 base_rng = mix(dev_seed ^ (sz * 0x85ebca6bu) ^ (tz * 0x9e3779b9u) ^ (s_pos * 31337u));
                 u32 cones_run = 0u;
+                u32 b_id = 0u;
 
-                for (u32 k_c = 0; k_c < n_cone && cones_run < 4u; ++k_c) {
-                    const CARule &rl = s_rules[s_cone_idx[k_c]];
-                    // Check vertical growth direction allowed by DNA dir_mask (bit 4: +z, bit 5: -z)
-                    if (tz > sz && (rl.dir_mask & 0x10u) == 0u) continue;
-                    if (tz < sz && (rl.dir_mask & 0x20u) == 0u) continue;
-                    if (tz > 0u && rl.arg_a == 2u) continue; // Interior layers hold no surface effectors
+                for (u32 k_c = 0; k_c < n_sz_c && cones_run < 3u; ++k_c) {
+                    const CARule &rl = s_rules[s_sz_cones[k_c]];
                     if (!rule_matches(rl, s_t, stage_flag)) continue;
                     ++cones_run;
 
-                    u32 n_br = is_maturation ? 2u : (2u + ((u32(rl.arg_b) >> 3) & 3u)); // DNA-evolved 2..5 axon collaterals!
+                    u32 n_br = is_maturation ? 2u : (2u + ((u32(rl.arg_b) >> 3) & 3u));
                     u32 max_land = 4u;
                     u32 steer_ch = rl.arg_b & 3u;
                     i32 steer_sign = (rl.arg_b & 4u) ? 1 : -1;
-                    u32 max_steps = 9u + (u32(rl.param0 < 0 ? -rl.param0 : rl.param0) & 7u);
+                    u32 max_steps = 7u + (u32(rl.param0 < 0 ? -rl.param0 : rl.param0) & 7u);
 
                     for (u32 br = 0; br < n_br; ++br) {
-                        i32 cx = i32(ux), cy = i32(uy), cz = i32(sz);
+                        u32 cur_bid = b_id++;
+                        if ((cur_bid & tps_mask) != lane_b) continue;
+                        u32 rng = mix(base_rng + cur_bid * 997u);
+                        i32 cx = i32(s_ux), cy = i32(s_uy), cz = i32(sz);
                         i32 prev_x = -1, prev_y = -1;
                         u32 landed_here = 0u;
                         u16 last_post = 0xffffu;
@@ -917,31 +1176,23 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
                                 if (nx < 0 || nx >= i32(TISSUE_W) || ny < 0 || ny >= i32(TISSUE_H)) continue;
                                 if (nz < 0 || nz >= i32(final_L)) continue;
                                 u32 npos = u32(ny) * TISSUE_W + u32(nx);
-                                u64 nt;
-                                if (nz == i32(tz)) nt = s_nxt[npos];
-                                else if (nz == i32(sz)) nt = s_tis[npos];
-                                else {
-                                    u32 nsl = s_cr_slabs[nz];
-                                    if (nsl == INVALID_SLAB) continue;
-                                    nt = ld_nc_u64(pool.tissue + u64(nsl) * TISSUE_CELLS + npos);
-                                }
+                                u64 nt = (nz == i32(tz)) ? s_nxt[npos] : s_tis[npos];
                                 i32 g = tis_m(nt, steer_ch) * steer_sign;
                                 if (tis_kind(nt) != TK_EMPTY) g += 20;
-                                if (nx == prev_x && ny == prev_y && nz == cz) g -= 48; // Cytoskeletal forward persistence
-                                if (dir == 4u) g += (nz == i32(tz) ? 48 : 34);         // Vertical layer guidance
-                                // Evolvable ipsilateral vs contralateral midline affinity via rl.param1!
-                                if (ux != 8u && nx != 8) {
-                                    bool same_hemi = ((ux < 8u) == (nx < 8));
+                                if (nx == prev_x && ny == prev_y && nz == cz) g -= 48;
+                                if (dir == 4u) g += (nz == i32(tz) ? 48 : 34);
+                                if (s_ux != 8u && nx != 8) {
+                                    bool same_hemi = ((s_ux < 8u) == (nx < 8));
                                     if (rl.param1 < -6) g += same_hemi ? 22 : -16;
                                     else if (rl.param1 > 6) g += same_hemi ? -16 : 22;
                                 }
-                                g += i32((step_r >> (dir * 5u)) & 31u) - 16; // Filopodial exploration
+                                g += i32((step_r >> (dir * 5u)) & 31u) - 16;
                                 if (g > best_g) { best_g = g; best_dx = nx - cx; best_dy = ny - cy; best_dz = nz - cz; }
                             }
                             if (best_dx == 0 && best_dy == 0 && best_dz == 0) break;
                             prev_x = cx; prev_y = cy;
                             cx += best_dx; cy += best_dy; cz += best_dz;
-                            if (cx == i32(ux) && cy == i32(uy) && cz == i32(sz)) continue;
+                            if (cx == i32(s_ux) && cy == i32(s_uy) && cz == i32(sz)) continue;
 
                             if (cz == i32(tz)) {
                                 u32 post = u32(cy) * TISSUE_W + u32(cx);
@@ -959,23 +1210,21 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
                                     s_in_cnt[post] < SYN_PER_STRIPE) {
                                     u32 dst_slot = atomic_add_gen_u32(&s_in_cnt[post], 1u);
                                     if (dst_slot < SYN_PER_STRIPE) {
-                                        // Physical conduction delay strictly proportional to crawled 3D axon length!
                                         u32 delay = u32(clamp_i32(i32((stp + 1u) >> 1), 0, 7));
                                         u32 comp = 0u;
                                         if (tk_is_effector(t_tk) || s_tk == TK_NEU_PV || tk_is_sensor(s_tk)) comp = 0u;
                                         else if (s_tk == TK_NEU_SST) comp = 1u;
-                                        else if (t_tk == TK_NEU_EXC) comp = (u32(rl.arg_b) >> 5) & 1u; // DNA-evolved basal vs apical!
+                                        else if (t_tk == TK_NEU_EXC) comp = (u32(rl.arg_b) >> 5) & 1u;
 
                                         i32 raw_m = i32(rl.param0 < 0 ? -rl.param0 : rl.param0) >> 2;
-                                        i32 jitter = i32((mix(rng ^ (tid * 997u) ^ (post * 313u)) & 15u)) - 7;
+                                        i32 jitter = i32((mix(rng ^ (s_pos * 997u) ^ (post * 313u)) & 15u)) - 7;
                                         i32 mag = clamp_i32(14 + raw_m + jitter, 6, 36);
                                         i32 w = is_inh ? -mag : mag;
                                         u32 rule_id = (u32(rl.stage_pri) >> 6) & 3u;
-                                        // Resting short-term vesicle pool determined purely by target cell's DNA STF/STD trait!
                                         u32 tgt_stf = (tis_budget(tgt) >> 5) & 1u;
                                         u32 init_stp = (tgt_stf != 0u && !is_inh) ? 2u : 6u;
                                         s_in_syn[post * SYN_PER_STRIPE + dst_slot] =
-                                            pack_synapse(tid, w, 0, delay, comp, rule_id, init_stp);
+                                            pack_synapse(my_sc, w, 0, delay, comp, rule_id, init_stp);
                                         last_post = u16(post);
                                         ++landed_here;
                                     }
@@ -985,90 +1234,130 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
                     }
                 }
             }
-            sync_block();
+        }
+        if (tid == 0u) { s_ctrl[3] = 0u; s_ctrl[5] = 0u; }
+        sync_block();
+        u32 raw_landed = min_u32(s_in_cnt[tid], SYN_PER_STRIPE);
+        if (warp_ballot(raw_landed != 0u) && lane_id() == 0u) atomic_or_gen_u32(&s_ctrl[3], 1u);
+        sync_block();
+        if (s_ctrl[3] == 0u) continue;
 
-            // 5. In-Place Shared-Memory Deduplication & Coalesced v4.u32 SynSlab Commit!
-            u32 raw_landed = min_u32(s_in_cnt[tid], SYN_PER_STRIPE);
-            u32 uniq = 0u;
-            u32 exc_landed = 0u;
-            u32 base_syn = tid * SYN_PER_STRIPE;
-            if (raw_landed > 0u) {
-                for (u32 k = 0; k < raw_landed; ++k) {
-                    u32 sw = s_in_syn[base_syn + k];
-                    i32 sw_w = syn_weight(sw);
-                    if (sw_w == 0) continue;
-                    u32 p_id = sw & 0xffu;
-                    bool dup = false;
-                    for (u32 j = 0; j < uniq; ++j) {
-                        if ((s_in_syn[base_syn + j] & 0xffu) == p_id) { dup = true; break; }
-                    }
-                    if (!dup && uniq < SYN_PER_STRIPE) {
-                        s_in_syn[base_syn + uniq++] = sw;
-                        if (sw_w > 0) ++exc_landed;
-                    }
+        // 5. In-Place Shared-Memory Deduplication & Compact 32-Cell-Tiled v4.u32 SynSlab Commit!
+        u32 uniq = 0u;
+        u32 exc_landed = 0u;
+        u32 base_syn = tid * SYN_PER_STRIPE;
+        if (raw_landed > 0u && t_can_recv) {
+            for (u32 k = 0; k < raw_landed; ++k) {
+                u32 sw = s_in_syn[base_syn + k];
+                i32 sw_w = syn_weight(sw);
+                if (sw_w == 0) continue;
+                u32 p_id = sw & 0xffu;
+                bool dup = false;
+                for (u32 j = 0; j < uniq; ++j) {
+                    if ((s_in_syn[base_syn + j] & 0xffu) == p_id) { dup = true; break; }
                 }
-                for (u32 k = uniq; k < SYN_PER_STRIPE; ++k) s_in_syn[base_syn + k] = 0u;
+                if (!dup && uniq < SYN_PER_STRIPE) {
+                    s_in_syn[base_syn + uniq++] = sw;
+                    if (sw_w > 0) ++exc_landed;
+                }
             }
-            u32 landed = uniq;
-            bool wants_write = (landed > 0u && my_st_idx < MAX_STRIPES_PER_LAYER);
+            for (u32 k = uniq; k < SYN_PER_STRIPE; ++k) s_in_syn[base_syn + k] = 0u;
+        }
+        u32 landed = uniq;
+        bool wants_write = (t_can_recv && landed > 0u && my_st_idx < MAX_STRIPES_PER_LAYER);
 
-            if (tid == 0u) s_need_slab = 0u;
-            sync_block();
-            if (wants_write) atomic_or_gen_u32(&s_need_slab, 1u << u32(my_st_idx));
-            sync_block();
-            u32 pass_mask = s_need_slab;
-            if (pass_mask == 0u) continue;
+        if (wants_write) atomic_or_gen_u32(&s_ctrl[5], 1u << u32(my_st_idx));
+        sync_block();
+        u32 pass_mask = s_ctrl[5];
+        if (pass_mask == 0u) continue;
 
-            u8 st_before = my_st_idx;
-            for (u32 st_pass = 0; st_pass < MAX_STRIPES_PER_LAYER; ++st_pass) {
-                if ((pass_mask & (1u << st_pass)) == 0u) continue;
-                bool me_this = wants_write && (u32(st_before) == st_pass);
-                if (s_t_lss[st_pass] == INVALID_SLAB) {
-                    if (tid == 0u) {
-                        u32 new_ss = alloc_slab(pool.syn_bitmap, pool.max_syn_slabs, dev_seed + tz * 53u + sz * 19u + st_pass);
-                        pool.layer_syn_slabs[u64(t_sl) * MAX_STRIPES_PER_LAYER + st_pass] = new_ss;
-                        s_t_lss[st_pass] = new_ss;
-                    }
-                    sync_block();
-                    u32 new_ss = s_t_lss[st_pass];
-                    if (new_ss != INVALID_SLAB) {
-                        u64 sb = u64(new_ss) * LAYER_SYN_QUADS;
-                        #pragma unroll
-                        for (u32 g = 0; g < QUADS_PER_STRIPE; ++g)
-                            st_syn_quad(pool.syn_slabs + sb + u64(g) * TISSUE_CELLS + tid, 0u, 0u, 0u, 0u);
-                        pool.stripe_src_layer[u64(new_ss) * TISSUE_CELLS + tid] = 0u;
-                    }
-                    sync_block();
+        u8 st_before = my_st_idx;
+        for (u32 st_pass = 0; st_pass < MAX_STRIPES_PER_LAYER; ++st_pass) {
+            if ((pass_mask & (1u << st_pass)) == 0u) continue;
+            bool me_this = wants_write && (u32(st_before) == st_pass);
+            if (s_t_lss[st_pass] == INVALID_SLAB) {
+                if (tid == 0u) {
+                    u32 new_ss = alloc_slab(pool.syn_bitmap, pool.max_syn_slabs, dev_seed + tz * 53u + sz * 19u + st_pass);
+                    pool.layer_syn_slabs[u64(t_sl) * MAX_STRIPES_PER_LAYER + st_pass] = new_ss;
+                    s_t_lss[st_pass] = new_ss;
                 }
-
-                if (me_this) {
-                    u32 ss = s_t_lss[st_pass];
-                    if (ss != INVALID_SLAB) {
-                        u64 sb = u64(ss) * LAYER_SYN_QUADS;
-                        #pragma unroll
-                        for (u32 g = 0; g < QUADS_PER_STRIPE; ++g) {
-                            st_syn_quad(pool.syn_slabs + sb + u64(g) * TISSUE_CELLS + tid,
-                                        s_in_syn[base_syn + g * 4u + 0u], s_in_syn[base_syn + g * 4u + 1u],
-                                        s_in_syn[base_syn + g * 4u + 2u], s_in_syn[base_syn + g * 4u + 3u]);
-                        }
-                        pool.stripe_src_layer[u64(ss) * TISSUE_CELLS + tid] = u8((encode_src_layer(tz, sz, final_L) & 0x1fu) | 0x40u);
-                        my_exc_syn_tot += exc_landed;
-                        u32 exc_q = min_u32(15u, (my_exc_syn_tot + 4u) >> 3);
-                        if (my_exc_syn_tot > 0u && exc_q == 0u) exc_q = 1u;
-                        my_st_idx = u8(st_pass + 1u);
-                        pool.cell_stripes[u64(t_sl) * TISSUE_CELLS + tid] = u8((exc_q << 4) | (my_st_idx & 0x0fu));
-                        total_cones_landed += landed;
-                    }
+                sync_block();
+                u32 new_ss = s_t_lss[st_pass];
+                if (new_ss != INVALID_SLAB && tid < t_n_act) {
+                    u64 sb = u64(new_ss) * LAYER_SYN_QUADS;
+                    #pragma unroll
+                    for (u32 g = 0; g < QUADS_PER_STRIPE; ++g)
+                        st_syn_quad(pool.syn_slabs + sb + syn_quad_idx(tid, g), 0u, 0u, 0u, 0u);
                 }
                 sync_block();
             }
+
+            if (me_this) {
+                u32 ss = s_t_lss[st_pass];
+                if (ss != INVALID_SLAB) {
+                    u64 sb = u64(ss) * LAYER_SYN_QUADS;
+                    u32 tc = u32(t_my_c);
+                    #pragma unroll
+                    for (u32 g = 0; g < QUADS_PER_STRIPE; ++g) {
+                        st_syn_quad(pool.syn_slabs + sb + syn_quad_idx(tc, g),
+                                    s_in_syn[base_syn + g * 4u + 0u], s_in_syn[base_syn + g * 4u + 1u],
+                                    s_in_syn[base_syn + g * 4u + 2u], s_in_syn[base_syn + g * 4u + 3u]);
+                    }
+                    meta_set_st(my_m0, my_m1, my_m2, st_pass, (encode_src_layer(tz, sz, final_L) & 0x1fu) | 0x40u);
+                    my_exc_syn_tot += exc_landed;
+                    u32 exc_q = min_u32(15u, (my_exc_syn_tot + 4u) >> 3);
+                    if (my_exc_syn_tot > 0u && exc_q == 0u) exc_q = 1u;
+                    my_st_idx = u8(st_pass + 1u);
+                    my_m3 = (exc_q << 4) | (u32(my_st_idx) & 0x0fu);
+                    my_meta_dirty = true;
+                    total_cones_landed += landed;
+                }
+            }
+            sync_block();
         }
     }
+    if (my_meta_dirty) {
+        st_syn_quad(pool.cell_stripe_meta + u64(t_sl) * TISSUE_CELLS + t_my_c, my_m0, my_m1, my_m2, my_m3);
+    }
+    sync_block();
+    if (tid == 0u) s_ctrl[3] = 0u;
+    sync_block();
+    u32 w_cones = warp_add_u32(total_cones_landed);
+    if (lane_id() == 0u && w_cones != 0u) atomic_add_gen_u32(&s_ctrl[3], w_cones);
+    sync_block();
+    if (tid == 0u && s_ctrl[3] != 0u) atomic_add_u32(&body.cones_landed, s_ctrl[3]);
+    sync_block();
+}
 
-    // 6. Parallel 256-Thread Biomechanical Phenotype & Connectome Reduction (Clean Linear Physical Upkeep!)
+// ---------------------------------------------------------------------------
+// Stage 3: 256-Thread Biomechanical Phenotype & Exact Layer-Tier Reduction!
+// ---------------------------------------------------------------------------
+AX_FN void develop_finish_organism(BodyPhenotype &body, const CreatureState &cr, TissuePool pool, FinishSmem &sm) {
+    u32 tid = tid_x();
+    u32 ux = tid & 15u;
+    u32 uy = tid >> 4;
+    if (cr.layer_slabs[0] == INVALID_SLAB) return;
+    u32 final_L = min_u32(u32(cr.num_layers), MAX_LAYERS_PER_CREATURE);
+
+    auto &s_cr_slabs = sm.cr_slabs;
+    auto &s_l_nact = sm.l_nact;
+    auto &s_in_cnt = sm.in_cnt;
+    auto &s_tk_cnt = sm.tk_cnt;
+    auto &s_stat_u = sm.stat_u;
+    auto &s_stat_f = sm.stat_f;
+    auto &s_warp_h = sm.warp_h;
+    auto &s_scratch = sm.scratch;
+
     if (tid < TK_TYPES) s_tk_cnt[tid] = 0u;
     if (tid < 8u) s_stat_u[tid] = 0u;
     if (tid < 9u) s_stat_f[tid] = 0.0f;
+    if (tid < final_L) {
+        u32 sl = cr.layer_slabs[tid];
+        s_cr_slabs[tid] = sl;
+        u32 zn = (sl != INVALID_SLAB) ? layer_nact_cnt(pool.layer_n_act[sl]) : 0u;
+        s_l_nact[tid] = u16(zn);
+        s_in_cnt[tid] = (zn > 64u) ? 2u : (zn > 32u ? 1u : 0u);
+    }
     sync_block();
 
     float px = float(i32(ux) - 8);
@@ -1081,8 +1370,28 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
     for (u32 z = 0; z < final_L; ++z) {
         u32 sl = s_cr_slabs[z];
         if (sl == INVALID_SLAB) continue;
+        u32 z_nact = u32(s_l_nact[z]);
         u8 tk = tis_kind(ld_nc_u64(pool.tissue + u64(sl) * TISSUE_CELLS + tid));
-        u32 st_c = u32(ld_nc_u8(pool.cell_stripes + u64(sl) * TISSUE_CELLS + tid)) & 0x0fu;
+        u32 st_c = 0u;
+        u32 my_req_n = z_nact;
+        if (tk_is_excitable(tk)) {
+            u8 cc = ld_nc_u8(pool.layer_pos_to_c + u64(sl) * TISSUE_CELLS + tid);
+            if (u32(cc) < z_nact) {
+                u32 qm0, qm1, qm2, qm3;
+                ld_syn_quad(pool.cell_stripe_meta + u64(sl) * TISSUE_CELLS + cc, qm0, qm1, qm2, qm3);
+                st_c = min_u32(qm3 & 0x0fu, MAX_STRIPES_PER_LAYER);
+                for (u32 st = 0u; st < st_c; ++st) {
+                    u32 src_l = decode_src_layer(z, meta_get_st(qm0, qm1, qm2, st) & 0x1fu, final_L);
+                    if (src_l < final_L) my_req_n = max_u32(my_req_n, u32(s_l_nact[src_l]));
+                }
+            }
+        }
+        u32 bm64 = warp_ballot(my_req_n > 32u);
+        u32 bm256 = warp_ballot(my_req_n > 64u);
+        if (lane_id() == 0u) {
+            if (bm256) atomic_or_gen_u32(&s_in_cnt[z], 2u);
+            else if (bm64) atomic_or_gen_u32(&s_in_cnt[z], 1u);
+        }
         if (z == 0u && tk != TK_EMPTY) my_bhash ^= mix((tid << 8) | u32(tk) | 0x13579b00u);
         if (tk != TK_EMPTY) {
             my_nhash ^= mix((z << 16) | (tid << 8) | u32(tk) | (st_c << 4));
@@ -1106,9 +1415,18 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
             my_cy += py * cm;
         }
     }
+    sync_block();
+    if (tid < final_L) {
+        u32 sl = s_cr_slabs[tid];
+        if (sl != INVALID_SLAB) {
+            u32 tf = s_in_cnt[tid];
+            u32 tier = (tf & 2u) ? 2u : (tf & 1u ? 1u : 0u);
+            pool.layer_n_act[sl] = pack_layer_nact(s_l_nact[tid], tier);
+        }
+    }
+    sync_block();
 
     s_in_cnt[tid] = u32(surf_tk);
-    u32 w_cones = warp_add_u32(total_cones_landed);
     u32 w_cells = warp_add_u32(my_cells);
     u32 w_neu = warp_add_u32(my_neu);
     u32 w_syn = warp_add_u32(my_syn);
@@ -1118,18 +1436,17 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
         if (w_neu) atomic_add_gen_u32(&s_stat_u[1], w_neu);
         if (w_syn) atomic_add_gen_u32(&s_stat_u[2], w_syn);
         if (w_surf) atomic_add_gen_u32(&s_stat_u[6], w_surf);
-        if (w_cones) atomic_add_gen_u32(&s_stat_u[7], w_cones);
     }
-    s_in_syn[tid] = my_mxf;
-    s_in_syn[256u + tid] = my_bhash;
-    s_in_syn[512u + tid] = my_nhash;
+    s_scratch[tid] = my_mxf;
+    s_scratch[256u + tid] = my_bhash;
+    s_scratch[512u + tid] = my_nhash;
     u32 w_mass_q = warp_add_u32(u32(my_mass * 256.0f + 0.5f));
     u32 w_cx_q = warp_add_u32(u32(i32(my_cx * 256.0f)));
     u32 w_cy_q = warp_add_u32(u32(i32(my_cy * 256.0f)));
     if (lane_id() == 0u) {
         s_warp_h[tid >> 5] = w_mass_q;
-        s_in_syn[768u + (tid >> 5)] = w_cx_q;
-        s_in_syn[776u + (tid >> 5)] = w_cy_q;
+        s_scratch[768u + (tid >> 5)] = w_cx_q;
+        s_scratch[776u + (tid >> 5)] = w_cy_q;
     }
     sync_block();
 
@@ -1151,8 +1468,8 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
         #pragma unroll
         for (u32 w = 0; w < 8u; ++w) {
             mq += s_warp_h[w];
-            cxq += i32(s_in_syn[768u + w]);
-            cyq += i32(s_in_syn[776u + w]);
+            cxq += i32(s_scratch[768u + w]);
+            cyq += i32(s_scratch[776u + w]);
         }
         float mass = float(mq) * (1.0f / 256.0f);
         if (mass < 1.0f) mass = 1.0f;
@@ -1188,31 +1505,31 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
     u32 war = warp_add_u32(u32(my_ar * 256.0f + 0.5f));
     if (lane_id() == 0u) {
         u32 w = tid >> 5;
-        s_in_syn[800u + w] = wi;
-        s_in_syn[808u + w] = wth;
-        s_in_syn[816u + w] = wtr;
-        s_in_syn[824u + w] = wgr;
-        s_in_syn[832u + w] = wgl;
-        s_in_syn[840u + w] = war;
+        s_scratch[800u + w] = wi;
+        s_scratch[808u + w] = wth;
+        s_scratch[816u + w] = wtr;
+        s_scratch[824u + w] = wgr;
+        s_scratch[832u + w] = wgl;
+        s_scratch[840u + w] = war;
     }
     sync_block();
 
     if (tid == 0u) {
         u32 mx_fan = 0u, bhash = 2166136261u, nhash = 2166136261u;
         for (u32 i = 0; i < TISSUE_CELLS; ++i) {
-            if (s_in_syn[i] > mx_fan) mx_fan = s_in_syn[i];
-            bhash ^= s_in_syn[256u + i];
-            nhash ^= s_in_syn[512u + i];
+            if (s_scratch[i] > mx_fan) mx_fan = s_scratch[i];
+            bhash ^= s_scratch[256u + i];
+            nhash ^= s_scratch[512u + i];
         }
         u32 iq = 0u, thq = 0u, trq = 0u, grq = 0u, glq = 0u, arq = 0u;
         #pragma unroll
         for (u32 w = 0; w < 8u; ++w) {
-            iq += s_in_syn[800u + w]; thq += s_in_syn[808u + w]; trq += s_in_syn[816u + w];
-            grq += s_in_syn[824u + w]; glq += s_in_syn[832u + w]; arq += s_in_syn[840u + w];
+            iq += s_scratch[800u + w]; thq += s_scratch[808u + w]; trq += s_scratch[816u + w];
+            grq += s_scratch[824u + w]; glq += s_scratch[832u + w]; arq += s_scratch[840u + w];
         }
         for (u32 k = 0; k < TK_TYPES; ++k) body.counts[k] = u16(s_tk_cnt[k]);
         u32 tot_cells = s_stat_u[0], act_neu = s_stat_u[1], tot_syn = s_stat_u[2];
-        u32 sym_m = s_stat_u[4], sym_p = s_stat_u[5], surf_cells = s_stat_u[6], cones_tot = s_stat_u[7];
+        u32 sym_m = s_stat_u[4], sym_p = s_stat_u[5], surf_cells = s_stat_u[6];
         float mass = s_stat_f[0];
         float inertia = 1.0f + float(iq) * (1.0f / 256.0f);
         float raw_thr = float(thq) * (1.0f / 256.0f);
@@ -1236,7 +1553,7 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
 
         body.total_cells = u16(min_u32(65535u, tot_cells));
         body.active_neurons = u16(min_u32(65535u, act_neu));
-        body.total_synapses = is_maturation ? (body.total_synapses + cones_tot) : cones_tot;
+        body.total_synapses = body.cones_landed;
         body.max_fanin = u16(mx_fan);
         body.grown_layers = u8(final_L);
         body.symmetry_pct = u8(sym_pct);
@@ -1253,9 +1570,25 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
         body.armor_factor = eff_ar;
         body.body_hash = bhash;
         body.brain_hash = nhash;
-        body.cones_landed = is_maturation ? (body.cones_landed + cones_tot) : cones_tot;
     }
     sync_block();
+}
+
+// Single-CTA trace wrapper (used only for visual embryogenesis step0/3/6/9 microscope strip!)
+AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, CreatureState &cr,
+                                  TissuePool pool, bool is_maturation, DevSnapshots *snap_out, u32 dev_seed,
+                                  TraceSmem &tsm) {
+    u32 final_L = 0u;
+    u64 tgt_mask = 0ull;
+    bool has_cones = false;
+    develop_grow_organism(dna, body, cr, pool, is_maturation, snap_out, dev_seed, tsm.g, final_L, tgt_mask, has_cones);
+    if (has_cones && tgt_mask != 0ull) {
+        for (u32 tz = 0u; tz < final_L; ++tz) {
+            if (tgt_mask & (1ull << tz))
+                develop_wire_target_layer(dna, body, cr, pool, tz, is_maturation, dev_seed, tsm.w);
+        }
+    }
+    develop_finish_organism(body, cr, pool, tsm.f);
 }
 
 } // namespace axion::genesis::gpu

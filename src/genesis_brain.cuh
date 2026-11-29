@@ -253,43 +253,148 @@ AX_FN void snn_run_single_stripe(const GenesisDNA &dna, u32 tid, u32 layer_idx, 
 }
 
 // ---------------------------------------------------------------------------
-// Persistent Blackwell Grid-Stride Unified-Tissue Brain Step (Pure Emergence!)
+// Shared Raw Physical Sensory & Interoceptive Transduction Helper
 // ---------------------------------------------------------------------------
-// Identical cellular biophysics across EVERY layer 0..63!
+AX_FN i32 eval_sensor_current(const GenesisDNA &dna, const BodyPhenotype &bp, const CreatureState &cr,
+                              const WorldBuffers &wb, u32 ux, u32 uy, u32 tk, u32 cidx_r, AblationFlags abl) {
+    u32 W = wb.w, H = wb.h, MX = wb.mask_x, MY = wb.mask_y, SY = wb.shift_y;
+    float WF = float(W), HF = float(H);
+    float x = cr.x, y = cr.y;
+    float ct = fast_cos(cr.theta), st = fast_sin(cr.theta);
+    float dx_b = float(i32(ux) - 8) - bp.com_x;
+    float dy_b = float(i32(uy) - 8) - bp.com_y;
+    float sg = clampf(0.82f + 0.005f * float(dna.bio_params[9]), 0.55f, 1.25f);
+    auto sample_idx = [&](float fx, float fy) __attribute__((always_inline)) -> u32 {
+        i32 ix = i32(fx + WF * 2.0f) & i32(MX);
+        i32 iy = i32(fy + HF * 2.0f) & i32(MY);
+        return (u32(iy) << SY) | u32(ix);
+    };
+    float v = 0.0f;
+    u32 ch = (ux + uy) & 3u;
+    if (tk == TK_EYE && !abl.blind_eyes) {
+        float ang_off = clampf(dx_b * 0.16f, -0.90f, 0.90f);
+        float foc = clampf(-dy_b * 0.30f, -1.0f, 1.4f);
+        float rct = fast_cos(cr.theta + ang_off);
+        float rst = fast_sin(cr.theta + ang_off);
+        float dist = 5.0f + foc;
+        float spr = 1.5f;
+        float wt = 1.0f;
+        #pragma nounroll
+        for (u32 step = 0u; step < 3u; ++step) {
+            if (step == 1u) { dist = 13.0f + foc * 2.0f; spr = 2.5f; wt = 0.80f; }
+            else if (step == 2u) { dist = 26.0f + foc * 3.0f; spr = 4.0f; wt = 0.50f; }
+            float px = fma_f32(rct, dist, x);
+            float py = fma_f32(rst, dist, y);
+            u32 wi = sample_idx(px, py);
+            u32 wL = sample_idx(px - rst * spr, py + rct * spr);
+            u32 wR = sample_idx(px + rst * spr, py - rct * spr);
+            float l = ld_nc_f32(wb.light + wi);
+            if (l >= 0.10f) {
+                float vl = clampf((l - 0.08f) * 1.45f, 0.0f, 2.2f);
+                u32 oid = wb.tile_obj_id[wi];
+                if (!oid) oid = wb.tile_obj_id[wL];
+                if (!oid) oid = wb.tile_obj_id[wR];
+                bool has_obj = (oid != 0u && wb.objects && (oid - 1u) < wb.max_objects);
+                u8 okind = has_obj ? wb.objects[oid - 1u].kind : 0xffu;
+                float cv = 0.0f;
+                if (ch == 0u) {
+                    float obj_r = (has_obj && okind != OBJ_APEX) ? 3.2f : 0.0f;
+                    cv = vl * (0.20f + ld_nc_f32(wb.chem_c + wi) * 1.5f + ld_nc_f32(wb.chem_b + wi) * 0.6f + obj_r);
+                } else if (ch == 1u) {
+                    float tw = ld_nc_f32(wb.temp + wi);
+                    float wh = (has_obj && okind == OBJ_PREY && (wb.objects[oid - 1u].flags & 8u) == 0u) ? 2.6f : 0.0f;
+                    cv = clampf(vl * (clampf(tw - 0.42f, 0.0f, 1.0f) * 2.4f + (wb.material[wi] == MAT_VENT ? 1.1f : 0.0f) + wh), 0.0f, 3.0f);
+                } else if (ch == 2u) {
+                    float chue = (has_obj && ((okind == OBJ_PREY && (wb.objects[oid - 1u].flags & 8u) != 0u) ||
+                                              okind == OBJ_STONE || okind == OBJ_SHARD || okind == OBJ_COMPOSITE)) ? 2.6f : 0.0f;
+                    cv = clampf(vl * (ld_nc_f32(wb.chem_a + wi) * 1.5f + (wb.material[wi] == MAT_ORE ? 0.9f : 0.0f) + chue), 0.0f, 3.0f);
+                } else {
+                    float apex_r = (has_obj && okind == OBJ_APEX) ? 3.2f : 0.0f;
+                    float wall_r = (ld_nc_f32(wb.terrain + wi) > 3.5f || wb.material[wi] == MAT_POLYMER) ? 1.2f : 0.0f;
+                    u32 occ_c = wb.cell_occ[wi] + wb.cell_occ[wL] + wb.cell_occ[wR];
+                    cv = clampf(vl * (float(occ_c) + apex_r + wall_r), 0.0f, 3.0f);
+                }
+                v += cv * wt;
+            }
+            if (step < 2u && (ld_nc_f32(wb.terrain + wi) > 3.5f || wb.material[wi] == MAT_POLYMER)) break;
+        }
+        v = clampf(v, 0.0f, 3.0f);
+    } else if (tk == TK_EAR && !abl.deaf_ears) {
+        float lat = clampf(dx_b * 0.65f, -2.5f, 2.5f);
+        u32 ie = sample_idx(x - st * lat, y + ct * lat);
+        if (ch == 0u) v = fabsf_dev(ld_nc_f32(wb.acoust_v0 + ie)) * 6.5f;
+        else if (ch == 1u) v = fabsf_dev(ld_nc_f32(wb.acoust_v1 + ie)) * 6.5f;
+        else if (ch == 2u) v = fabsf_dev(ld_nc_f32(wb.acoust_v2 + ie)) * 6.5f;
+        else {
+            float ap = fabsf_dev(ld_nc_f32(wb.acoust_p + ie));
+            float flow = fabsf_dev(ld_nc_f32(wb.vx + ie)) + fabsf_dev(ld_nc_f32(wb.vy + ie));
+            v = ap * 6.0f + flow * 0.35f;
+        }
+    } else if (tk == TK_CHEM) {
+        if (ch == 0u) {
+            v = clampf(ld_nc_f32(wb.chem_c + cidx_r) * 2.4f + ld_nc_f32(wb.chem_b + cidx_r) * 1.3f - 0.06f, 0.0f, 3.0f);
+        } else if (ch == 1u) {
+            float inj = (cr.last_d_hp < -0.05f) ? clampf(-cr.last_d_hp * 0.45f, 0.0f, 2.5f) : 0.0f;
+            float t_err = fabsf_dev(cr.body_temp - 0.50f);
+            float th_s = (t_err > 0.14f) ? (t_err - 0.14f) * 3.5f : 0.0f;
+            v = ld_nc_f32(wb.chem_d + cidx_r) * 3.5f + inj + th_s;
+        } else if (ch == 2u) {
+            v = (cr.last_d_atp > 0.02f) ? clampf(cr.last_d_atp * 1.4f, 0.0f, 2.5f) : 0.0f;
+        } else {
+            float hunger = (cr.atp < 14.0f) ? clampf((14.0f - cr.atp) * 0.14f, 0.0f, 2.0f) : 0.0f;
+            float touch = (cr.carried_obj != INVALID_OBJ ? 0.85f : 0.0f) + (wb.tile_obj_id[cidx_r] != 0u ? 0.75f : 0.0f);
+            v = hunger + touch;
+        }
+    }
+    return clamp_i32(i32(v * 920.0f * sg), -1500, 1900);
+}
+
 // ---------------------------------------------------------------------------
-AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies, CreatureState *creatures,
-                            WorldBuffers wb, TissuePool pool, SimCounters *ctr, u32 tick, AblationFlags abl) {
+// 1-WARP-PER-SPARSE-LAYER BLACKWELL SM 12.0 BRAIN ENGINE (8 LAYERS / CTA!)
+// ---------------------------------------------------------------------------
+// Runs 8 independent sparse layers (n_act <= 32) concurrently per 256-thread CTA!
+// - Warp-level dynamic work-stealing over heavy-first worklist (~95% SM utilization!)
+// - ZERO CTA bar.sync in the hot loop (1-cycle warp_ballot / warp_or / warp_add / warp_shfl!)
+// - Parallel 32-lane source-layer active discovery (zero serial lane-0 DRAM chases!)
+// - Fused single-pass external integration + STP + 4-tick biochemical consolidation
+// - Unrolled 4-way parallel quad spike check with silent-quad fast-skip
+// - Identical pure-emergence biophysics across EVERY layer 0..63, 0 B local spill!
+// ---------------------------------------------------------------------------
+AX_FN void brain_step_warp(const GenesisDNA *dnas, const BodyPhenotype *bodies, CreatureState *creatures,
+                           WorldBuffers wb, TissuePool pool, SimCounters *ctr, u32 tick, AblationFlags abl) {
+    u32 total_work = ld_nc_u32(pool.work_count_warp);
+    if (total_work == 0u) return;
+
     u32 tid = tid_x();
-    u32 ux = tid & 15u;
-    u32 uy = tid >> 4;
-    u32 total_work = *pool.work_count;
-    u32 grid_stride = ncta_x();
+    u32 wid = tid >> 5;
+    u32 lane = tid & 31u;
 
     constexpr u32 MAX_SRC_SLOTS = 16u;
-    __attribute__((shared)) u8 s_tk[TISSUE_CELLS];
-    __attribute__((shared)) u8 s_src_rings[MAX_SRC_SLOTS][TISSUE_CELLS];
-    __attribute__((shared)) u8 s_l_slot[MAX_LAYERS_PER_CREATURE];
-    __attribute__((shared)) u8 s_slot_z[MAX_SRC_SLOTS];
-    __attribute__((shared)) u32 s_l_spk[MAX_LAYERS_PER_CREATURE];
-    __attribute__((shared)) i32 s_mod_ch[4]; // 4 anonymous internal diffusible chemical channels!
-    __attribute__((shared)) u32 s_warp_spk[8];
-    __attribute__((shared)) u32 s_warp_ed[8];
-    __attribute__((shared)) u32 s_warp_rw[8];
-    __attribute__((shared)) float s_eff[16];
-    __attribute__((shared)) u32 s_lss[MAX_STRIPES_PER_LAYER];
-    __attribute__((shared)) u32 s_cr_slabs[MAX_LAYERS_PER_CREATURE];
-    __attribute__((shared)) u32 s_has_exc;
-    __attribute__((shared)) u32 s_has_mod;
-    __attribute__((shared)) u32 s_used_lo;
-    __attribute__((shared)) u32 s_used_hi;
-    __attribute__((shared)) u32 s_n_slots;
-    __attribute__((shared)) u32 s_layer_active;
+    __attribute__((shared)) u8 s_src_rings[8][MAX_SRC_SLOTS][32];
+    __attribute__((shared)) u8 s_tk[8][32];
+    __attribute__((shared)) u8 s_l_slot[8][MAX_LAYERS_PER_CREATURE];
+    __attribute__((shared)) u8 s_slot_z[8][MAX_SRC_SLOTS];
+    __attribute__((shared)) u32 s_lss[8][MAX_STRIPES_PER_LAYER];
+    __attribute__((shared)) u32 s_cr_slabs[8][MAX_LAYERS_PER_CREATURE];
+    __attribute__((shared)) u32 s_eff[8][16];
+    __attribute__((shared)) i32 s_mod_ch[8][4];
+    __attribute__((shared)) u32 s_n_slots[8];
+    __attribute__((shared)) u64 s_l_spk[8];
 
     u32 W = wb.w, H = wb.h, MX = wb.mask_x, MY = wb.mask_y, SY = wb.shift_y;
     float WF = float(W), HF = float(H);
+    u64 g_spk = 0ull, g_ed = 0ull;
+    u32 g_rw = 0u, g_imp = 0u;
+    bool do_bio_tick = ((tick & 3u) == 0u);
+    bool do_ltp = !abl.freeze_plasticity;
 
-    for (u32 wi = cta_x(); wi < total_work; wi += grid_stride) {
-        u32 item = pool.work_list[wi];
+    while (true) {
+        u32 wi = 0u;
+        if (lane == 0u) wi = atomic_add_u32(pool.work_count_warp + 1, 1u);
+        wi = warp_shfl_u32(wi, 0u);
+        if (wi >= total_work) break;
+
+        u32 item = ld_nc_u32(pool.work_list_warp + wi);
         u32 cid = item >> 16;
         u32 layer_idx = item & 0xffffu;
 
@@ -299,11 +404,18 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
         u32 slab = cr.layer_slabs[layer_idx];
         if (slab == INVALID_SLAB || slab >= pool.max_layers) continue;
 
+        u32 n_act = min_u32(layer_nact_cnt(ld_nc_u16(pool.layer_n_act + slab)), 32u);
+        if (n_act == 0u) {
+            if (lane == 0u) pool.layer_active_next[slab] = 0u;
+            continue;
+        }
+
         const BodyPhenotype &bp = bodies[cid];
         const GenesisDNA &dna = dnas[cid];
-
         u64 nbase = u64(slab) * TISSUE_CELLS;
-        u64 nword = ld_l2_u64(pool.neurons + nbase + tid);
+
+        bool in_act = (lane < n_act);
+        u64 nword = in_act ? ld_l2_u64(pool.neurons + nbase + lane) : 0ull;
         i32 vs = neu_vs(nword);
         i32 va = neu_va(nword);
         u32 ua = neu_ua(nword);
@@ -314,148 +426,50 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
         u32 refrac = neu_refrac(nword);
         u32 plat = neu_plat(nword);
         u32 slow_tau = neu_slow(nword);
-        bool my_exc = tk_is_excitable(u8(tk));
-        s_tk[tid] = u8(tk);
-        if (tid < 4u) s_mod_ch[tid] = 0;
-        if (tid < 16u) s_eff[tid] = 0.0f;
-        if (tid < MAX_STRIPES_PER_LAYER) s_lss[tid] = pool.layer_syn_slabs[u64(slab) * MAX_STRIPES_PER_LAYER + tid];
-        if (tid < MAX_LAYERS_PER_CREATURE) { s_cr_slabs[tid] = cr.layer_slabs[tid]; s_l_spk[tid] = 0u; s_l_slot[tid] = 255u; }
-        if (tid == 0u) {
-            s_has_exc = 0u; s_has_mod = 0u; s_used_lo = 0u; s_used_hi = 0u; s_n_slots = 0u; s_layer_active = 0u;
+        bool my_exc = in_act && tk_is_excitable(u8(tk));
+        u32 my_pos = my_exc ? u32(ld_nc_u8(pool.layer_act_pos + nbase + lane)) : 0u;
+        u32 ux = my_pos & 15u;
+        u32 uy = my_pos >> 4;
+
+        s_tk[wid][lane] = u8(tk);
+        if (lane < 4u) s_mod_ch[wid][lane] = 0;
+        if (lane < 16u) s_eff[wid][lane] = 0u;
+        if (lane < MAX_STRIPES_PER_LAYER) s_lss[wid][lane] = pool.layer_syn_slabs[u64(slab) * MAX_STRIPES_PER_LAYER + lane];
+        for (u32 z = lane; z < num_layers; z += 32u) {
+            s_cr_slabs[wid][z] = cr.layer_slabs[z];
+            s_l_slot[wid][z] = 255u;
         }
-        sync_block();
+        sync_warp();
+
         u32 exc_bm = warp_ballot(my_exc);
-        if (exc_bm && lane_id() == 0u) atomic_add_gen_u32(&s_has_exc, popc_u32(exc_bm));
-        if (warp_ballot(tk == TK_NEU_MOD) && lane_id() == 0u) atomic_or_gen_u32(&s_has_mod, 1u);
-        sync_block();
-        if (s_has_exc == 0u) { pool.spike_ring_next[nbase + tid] = 0u; sync_block(); continue; }
-        bool layer_has_mod = (s_has_mod != 0u);
-        bool warp_has_exc = (exc_bm != 0u);
-        u8 *s_ring = s_src_rings[0];
+        if (exc_bm == 0u) {
+            if (in_act) pool.spike_ring_next[nbase + lane] = 0u;
+            if (lane == 0u) pool.layer_active_next[slab] = 0u;
+            continue;
+        }
+        bool layer_has_mod = (warp_ballot(my_exc && tk == TK_NEU_MOD) != 0u);
+        u8 *s_ring = s_src_rings[wid][0];
 
-        u32 cidx_r = (u32(i32(cr.y + HF * 2.0f) & i32(MY)) << SY) |
-                     u32(i32(cr.x + WF * 2.0f) & i32(MX));
-
-        // 1. RAW PHYSICAL SENSING & INTEROCEPTION (Zero Mind-Reading, Zero Magic GPS, Zero Dark Vision!)
         i32 sens_curr = 0;
-        if (tk_is_sensor(u8(tk))) {
-            float x = cr.x, y = cr.y;
-            float ct = fast_cos(cr.theta), st = fast_sin(cr.theta);
-            float dx_b = float(i32(ux) - 8) - bp.com_x;
-            float dy_b = float(i32(uy) - 8) - bp.com_y;
-            float sg = clampf(0.82f + 0.005f * float(dna.bio_params[9]), 0.55f, 1.25f);
-            auto sample_idx = [&](float fx, float fy) -> u32 {
-                i32 ix = i32(fx + WF * 2.0f) & i32(MX);
-                i32 iy = i32(fy + HF * 2.0f) & i32(MY);
-                return (u32(iy) << SY) | u32(ix);
-            };
-            float v = 0.0f;
-            u32 ch = (ux + uy) & 3u;
-            if (tk == TK_EYE && !abl.blind_eyes) {
-                // Physical optical lens aperture: each photoreceptor integrates an angular cone (center + L/R edges)
-                float ang_off = clampf(dx_b * 0.16f, -0.90f, 0.90f);
-                float foc = clampf(-dy_b * 0.30f, -1.0f, 1.4f);
-                float d1 = 5.0f + foc, d2 = 13.0f + foc * 2.0f, d3 = 26.0f + foc * 3.0f;
-                float rct = fast_cos(cr.theta + ang_off);
-                float rst = fast_sin(cr.theta + ang_off);
-                u32 i1 = sample_idx(fma_f32(rct, d1, x), fma_f32(rst, d1, y));
-                u32 i1L = sample_idx(fma_f32(rct, d1, x) - rst * 1.5f, fma_f32(rst, d1, y) + rct * 1.5f);
-                u32 i1R = sample_idx(fma_f32(rct, d1, x) + rst * 1.5f, fma_f32(rst, d1, y) - rct * 1.5f);
-                u32 i2 = sample_idx(fma_f32(rct, d2, x), fma_f32(rst, d2, y));
-                u32 i2L = sample_idx(fma_f32(rct, d2, x) - rst * 2.5f, fma_f32(rst, d2, y) + rct * 2.5f);
-                u32 i2R = sample_idx(fma_f32(rct, d2, x) + rst * 2.5f, fma_f32(rst, d2, y) - rct * 2.5f);
-                u32 i3 = sample_idx(fma_f32(rct, d3, x), fma_f32(rst, d3, y));
-                u32 i3L = sample_idx(fma_f32(rct, d3, x) - rst * 4.0f, fma_f32(rst, d3, y) + rct * 4.0f);
-                u32 i3R = sample_idx(fma_f32(rct, d3, x) + rst * 4.0f, fma_f32(rst, d3, y) - rct * 4.0f);
-                bool blk1 = (ld_nc_f32(wb.terrain + i1) > 3.5f || wb.material[i1] == MAT_POLYMER);
-                bool blk2 = blk1 || (ld_nc_f32(wb.terrain + i2) > 3.5f || wb.material[i2] == MAT_POLYMER);
-
-                auto vis_l = [&](u32 wi) -> float {
-                    float l = ld_nc_f32(wb.light + wi);
-                    return (l < 0.10f) ? 0.0f : clampf((l - 0.08f) * 1.45f, 0.0f, 2.2f);
-                };
-                auto first_obj = [&](u32 a, u32 b, u32 c) -> u32 {
-                    u32 o = wb.tile_obj_id[a];
-                    if (o) return o;
-                    o = wb.tile_obj_id[b];
-                    return o ? o : wb.tile_obj_id[c];
-                };
-                auto sample_cone = [&](u32 wi, u32 wL, u32 wR) -> float {
-                    float l = vis_l(wi);
-                    if (l <= 0.0f) return 0.0f;
-                    u32 oid = first_obj(wi, wL, wR);
-                    if (ch == 0u) {
-                        float obj_r = (oid != 0u && wb.objects && (oid - 1u) < wb.max_objects &&
-                                       wb.objects[oid - 1u].kind != OBJ_APEX) ? 3.2f : 0.0f;
-                        return l * (0.20f + ld_nc_f32(wb.chem_c + wi) * 1.5f + ld_nc_f32(wb.chem_b + wi) * 0.6f + obj_r);
-                    } else if (ch == 1u) {
-                        float tw = ld_nc_f32(wb.temp + wi);
-                        float wh = (oid != 0u && wb.objects && (oid - 1u) < wb.max_objects &&
-                                    wb.objects[oid - 1u].kind == OBJ_PREY && (wb.objects[oid - 1u].flags & 8u) == 0u) ? 2.6f : 0.0f;
-                        return clampf(l * (clampf(tw - 0.42f, 0.0f, 1.0f) * 2.4f + (wb.material[wi] == MAT_VENT ? 1.1f : 0.0f) + wh), 0.0f, 3.0f);
-                    } else if (ch == 2u) {
-                        float chue = (oid != 0u && wb.objects && (oid - 1u) < wb.max_objects &&
-                                      ((wb.objects[oid - 1u].kind == OBJ_PREY && (wb.objects[oid - 1u].flags & 8u) != 0u) ||
-                                       wb.objects[oid - 1u].kind == OBJ_STONE || wb.objects[oid - 1u].kind == OBJ_SHARD ||
-                                       wb.objects[oid - 1u].kind == OBJ_COMPOSITE)) ? 2.6f : 0.0f;
-                        return clampf(l * (ld_nc_f32(wb.chem_a + wi) * 1.5f + (wb.material[wi] == MAT_ORE ? 0.9f : 0.0f) + chue), 0.0f, 3.0f);
-                    } else {
-                        float apex_r = (oid != 0u && wb.objects && (oid - 1u) < wb.max_objects &&
-                                        wb.objects[oid - 1u].kind == OBJ_APEX) ? 3.2f : 0.0f;
-                        float wall_r = (ld_nc_f32(wb.terrain + wi) > 3.5f || wb.material[wi] == MAT_POLYMER) ? 1.2f : 0.0f;
-                        u32 occ_c = wb.cell_occ[wi] + wb.cell_occ[wL] + wb.cell_occ[wR];
-                        return clampf(l * (float(occ_c) * 1.0f + apex_r + wall_r), 0.0f, 3.0f);
-                    }
-                };
-                v = clampf(sample_cone(i1, i1L, i1R) + (blk1 ? 0.0f : sample_cone(i2, i2L, i2R) * 0.80f) +
-                           (blk2 ? 0.0f : sample_cone(i3, i3L, i3R) * 0.50f), 0.0f, 3.0f);
-            } else if (tk == TK_EAR && !abl.deaf_ears) {
-                float lat = clampf(dx_b * 0.65f, -2.5f, 2.5f);
-                u32 ie = sample_idx(x - st * lat, y + ct * lat);
-                if (ch == 0u) v = fabsf_dev(ld_nc_f32(wb.acoust_v0 + ie)) * 6.5f;
-                else if (ch == 1u) v = fabsf_dev(ld_nc_f32(wb.acoust_v1 + ie)) * 6.5f;
-                else if (ch == 2u) v = fabsf_dev(ld_nc_f32(wb.acoust_v2 + ie)) * 6.5f;
-                else {
-                    float ap = fabsf_dev(ld_nc_f32(wb.acoust_p + ie));
-                    float flow = fabsf_dev(ld_nc_f32(wb.vx + ie)) + fabsf_dev(ld_nc_f32(wb.vy + ie));
-                    v = ap * 6.0f + flow * 0.35f;
-                }
-            } else if (tk == TK_CHEM) {
-                // Local external chemoreception (actual organic nutrients & toxins — NOT inert background seawater chem_a!)
-                // + raw physical somatic interoception (ATP gain, injury, thermal stress, hunger/touch)!
-                if (ch == 0u) {
-                    v = clampf(ld_nc_f32(wb.chem_c + cidx_r) * 2.4f + ld_nc_f32(wb.chem_b + cidx_r) * 1.3f - 0.06f, 0.0f, 3.0f);
-                } else if (ch == 1u) {
-                    float inj = (cr.last_d_hp < -0.05f) ? clampf(-cr.last_d_hp * 0.45f, 0.0f, 2.5f) : 0.0f;
-                    float t_err = fabsf_dev(cr.body_temp - 0.50f);
-                    float th_s = (t_err > 0.14f) ? (t_err - 0.14f) * 3.5f : 0.0f;
-                    v = ld_nc_f32(wb.chem_d + cidx_r) * 3.5f + inj + th_s;
-                } else if (ch == 2u) {
-                    v = (cr.last_d_atp > 0.02f) ? clampf(cr.last_d_atp * 1.4f, 0.0f, 2.5f) : 0.0f;
-                } else {
-                    float hunger = (cr.atp < 14.0f) ? clampf((14.0f - cr.atp) * 0.14f, 0.0f, 2.0f) : 0.0f;
-                    float touch = (cr.carried_obj != INVALID_OBJ ? 0.85f : 0.0f) + (wb.tile_obj_id[cidx_r] != 0u ? 0.75f : 0.0f);
-                    v = hunger + touch;
-                }
-            }
-            sens_curr = clamp_i32(i32(v * 920.0f * sg), -1500, 1900);
+        if (my_exc && tk_is_sensor(u8(tk))) {
+            u32 cidx_r = (u32(i32(cr.y + HF * 2.0f) & i32(MY)) << SY) |
+                         u32(i32(cr.x + WF * 2.0f) & i32(MX));
+            sens_curr = eval_sensor_current(dna, bp, cr, wb, ux, uy, tk, cidx_r, abl);
         }
 
-        // 2. UNIFORM VARIABLE FAN-IN COALESCED BLACKWELL SPIKING STEP (Identical Across Layers 0..63!)
-        u8 raw_cs_b = my_exc ? ld_nc_u8(pool.cell_stripes + nbase + tid) : 0u;
+        u32 meta0 = 0u, meta1 = 0u, meta2 = 0u, meta3 = 0u;
+        if (my_exc) ld_syn_quad(pool.cell_stripe_meta + nbase + lane, meta0, meta1, meta2, meta3);
+        bool meta_dirty = false;
+        u8 raw_cs_b = u8(meta3 & 0xffu);
         u32 my_stripes = min_u32(u32(raw_cs_b & 0x0fu), MAX_STRIPES_PER_LAYER);
         u32 my_exc_cnt = max_u32(8u, u32(raw_cs_b >> 4) << 3);
-        u32 ss0 = s_lss[0];
         u32 spk_acc = 0u, edit_acc = 0u, rewire_acc = 0u;
 
-        // Read the 4 anonymous internal diffusible chemical channels (0 when silence_neuromod is ablated)
-        i32 sig_q[4];
-        #pragma unroll
-        for (u32 c = 0; c < 4u; ++c) {
-            sig_q[c] = abl.silence_neuromod ? 0 : clamp_i32(i32(cr.chem_sig[c] * 64.0f), -64, 64);
-        }
+        i32 sig_q0 = abl.silence_neuromod ? 0 : clamp_i32(i32(cr.chem_sig[0] * 64.0f), -64, 64);
+        i32 sig_q1 = abl.silence_neuromod ? 0 : clamp_i32(i32(cr.chem_sig[1] * 64.0f), -64, 64);
+        i32 sig_q2 = abl.silence_neuromod ? 0 : clamp_i32(i32(cr.chem_sig[2] * 64.0f), -64, 64);
+        i32 sig_q3 = abl.silence_neuromod ? 0 : clamp_i32(i32(cr.chem_sig[3] * 64.0f), -64, 64);
 
-        u32 syn_reg[SYN_PER_STRIPE];
         {
             i32 soma_leak_shift = 2 + (dna.bio_params[0] & 3) + (slow_tau ? 1 : 0);
             i32 apic_leak_shift = 2 + (dna.bio_params[1] & 3) + (slow_tau ? 1 : 0);
@@ -464,6 +478,805 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
             i32 bac_gain = clamp_i32(300 + i32(dna.bio_params[4]) * 3, 120, 560);
             i32 adapt_inc = 20 + ((dna.bio_params[5] + 64) & 31);
             u32 target_ema = 18u + u32((dna.bio_params[6] + 64) & 31);
+            u32 plast_lut0 = dna.plast_lut[0];
+            u32 plast_lut1 = dna.plast_lut[1];
+            u32 plast_lut2 = dna.plast_lut[2];
+            u32 plast_lut3 = dna.plast_lut[3];
+
+            bool is_excitable = my_exc;
+            bool is_pyr = (tk == TK_NEU_EXC);
+            bool is_pv = (tk == TK_NEU_PV);
+            bool is_mod = (tk == TK_NEU_MOD);
+            bool is_sens = tk_is_sensor(u8(tk));
+            bool is_eff = tk_is_effector(u8(tk));
+
+            i32 dyn_thresh = soma_thresh;
+            if (is_pyr && ema > target_ema + 24u)
+                dyn_thresh += clamp_i32(i32(ema - target_ema - 24u) * 6, 0, 200);
+            if (is_pv) dyn_thresh = (dyn_thresh * 3) >> 2;
+            if (is_eff) dyn_thresh = (dyn_thresh * 7) >> 3;
+
+            u32 local_mask = 0u;
+            u32 loc_pre_mask = 0u;
+            u32 ext_need_bio = 0u;
+            u32 ext_stp_done = 0u;
+            u32 ext_pre_mask = 0u;
+            i32 ext_tot0 = 0, ext_tot1 = 0, ext_tot2 = 0, ext_tot3 = 0;
+            i32 ext_apic0 = 0, ext_apic1 = 0, ext_apic2 = 0, ext_apic3 = 0;
+
+            // Phase 2a: Parallel 32-lane source-layer discovery (ZERO serial DRAM chases in lane 0!)
+            u64 my_src_mask = 0ull;
+            if (is_excitable && !is_sens) {
+                for (u32 st = 0u; st < my_stripes; ++st) {
+                    u32 ss = s_lss[wid][st];
+                    if (ss == INVALID_SLAB || ss >= pool.max_syn_slabs) { my_stripes = st; break; }
+                    u32 raw_sl = meta_get_st(meta0, meta1, meta2, st);
+                    u32 sl_i = decode_src_layer(layer_idx, raw_sl & 0x1fu, num_layers);
+                    my_src_mask |= (1ull << sl_i);
+                }
+            }
+            u32 used_lo = warp_or_u32(u32(my_src_mask));
+            u32 used_hi = warp_or_u32(u32(my_src_mask >> 32));
+            u32 loc_spk_bm = warp_ballot(my_exc && ring != 0u);
+            u64 um_ext = (u64(used_lo) | (u64(used_hi) << 32)) & ~(1ull << layer_idx);
+
+            // Check pool.layer_active[zsl] across all 32 lanes in parallel!
+            bool z_act_lo = false;
+            if (lane < num_layers && ((um_ext & (1ull << lane)) != 0ull)) {
+                u32 zsl = s_cr_slabs[wid][lane];
+                if (zsl != INVALID_SLAB && zsl < pool.max_layers && ld_nc_u8(pool.layer_active + zsl) != 0u)
+                    z_act_lo = true;
+            }
+            u32 act_lo = warp_ballot(z_act_lo);
+            u32 act_hi = 0u;
+            if (num_layers > 32u && used_hi != 0u) {
+                u32 zhi = lane + 32u;
+                bool z_act_hi = false;
+                if (zhi < num_layers && ((um_ext & (1ull << zhi)) != 0ull)) {
+                    u32 zsl = s_cr_slabs[wid][zhi];
+                    if (zsl != INVALID_SLAB && zsl < pool.max_layers && ld_nc_u8(pool.layer_active + zsl) != 0u)
+                        z_act_hi = true;
+                }
+                act_hi = warp_ballot(z_act_hi);
+            }
+            if (lane == 0u) {
+                s_l_slot[wid][layer_idx] = 0u;
+                s_slot_z[wid][0] = u8(layer_idx);
+                u64 spk_m = (loc_spk_bm != 0u) ? (1ull << layer_idx) : 0ull;
+                u64 act_m = u64(act_lo) | (u64(act_hi) << 32);
+                u32 ns = 1u;
+                while (act_m != 0ull && ns < MAX_SRC_SLOTS) {
+                    u32 zl = u32(__builtin_ctzll(act_m));
+                    act_m &= (act_m - 1ull);
+                    s_l_slot[wid][zl] = u8(ns);
+                    s_slot_z[wid][ns] = u8(zl);
+                    spk_m |= (1ull << zl);
+                    ++ns;
+                }
+                s_n_slots[wid] = ns;
+                s_l_spk[wid] = spk_m;
+            }
+            sync_warp();
+            u32 n_src_slots = s_n_slots[wid];
+            u64 l_spk_mask = s_l_spk[wid];
+            s_ring[lane] = my_exc ? u8(ring) : 0u;
+            for (u32 sl_k = 1u; sl_k < n_src_slots; ++sl_k) {
+                u32 zl = u32(s_slot_z[wid][sl_k]);
+                u32 zsl = s_cr_slabs[wid][zl];
+                s_src_rings[wid][sl_k][lane] = ld_nc_u8(pool.spike_ring + u64(zsl) * TISSUE_CELLS + lane);
+            }
+            sync_warp();
+
+            auto apply_bio = [&](u32 s, bool pre_hit, bool do_dec_rec) __attribute__((always_inline)) -> u32 {
+                if (s == 0u) return 0u;
+                i32 w = bfe_s32(s, 8u, 8u);
+                if (w == 0) return s;
+                bool pre_inh = (w < 0);
+                i32 elig = i32((s >> 16) & 0x7fu) - 64;
+                if (do_ltp && elig != 0) {
+                    i32 dw = 0;
+                    if (elig > 6 || elig < -6) {
+                        u32 rid = (s >> 27) & 3u;
+                        u32 lut = (rid == 0u) ? plast_lut0 : (rid == 1u ? plast_lut1 : (rid == 2u ? plast_lut2 : plast_lut3));
+                        i32 sq = (rid == 0u) ? sig_q0 : (rid == 1u ? sig_q1 : (rid == 2u ? sig_q2 : sig_q3));
+                        bool sig_act = (sq > 6 || sq < -6);
+                        u32 lidx = (elig > 0 ? 1u : 0u) | ((plat & 1u) << 1) | (sig_act ? 4u : 0u) |
+                                   ((sig_act ? (sq > 0) : (ema > target_ema)) ? 8u : 0u);
+                        u32 code = (lut >> (lidx << 1)) & 3u;
+                        dw = (code == 1u) ? 1 : ((code == 2u) ? -1 : 0);
+                        if (dw != 0) {
+                            i32 abs_w = (w < 0) ? -w : w;
+                            u32 pre = s & 31u;
+                            if (dw > 0 && abs_w > 34) dw = (((tick + pre) & 3u) == 0u && abs_w < 54) ? 1 : 0;
+                            else if (dw < 0 && abs_w < 10) dw = (((tick + pre) & 1u) == 0u) ? -1 : 0;
+                            i32 abs_sq = (sq < 0) ? -sq : sq;
+                            if (dw != 0 && (abs_sq > 24 || fast_plast) && abs_w < 32) dw += (dw > 0 ? 1 : -1);
+                            elig = 0;
+                        }
+                    }
+                    if (do_dec_rec) {
+                        if (elig > 0) elig -= slow_tau ? ((elig + 3) >> 2) : ((elig + 1) >> 1);
+                        else if (elig < 0) elig += slow_tau ? (((-elig) + 3) >> 2) : (((-elig) + 1) >> 1);
+                    }
+                    i32 signed_dw = pre_inh ? -dw : dw;
+                    if (signed_dw != 0) {
+                        i32 nw = pre_inh ? clamp_i32(w + signed_dw, -64, -2) : clamp_i32(w + signed_dw, 2, 64);
+                        if (nw != w) { w = nw; ++edit_acc; }
+                    }
+                }
+                u32 stp_cur = s >> 29;
+                u32 stp_nxt = stp_cur;
+                if (fast_plast && !pre_inh) {
+                    if (pre_hit) stp_nxt = min_u32(7u, stp_cur + 2u);
+                    else if (do_dec_rec && stp_cur > 2u) stp_nxt = (stp_cur > 3u) ? (stp_cur - 2u) : 2u;
+                } else {
+                    if (pre_hit) stp_nxt = (stp_cur > 1u) ? (stp_cur - 1u) : 1u;
+                    else if (do_dec_rec && stp_cur < 7u) stp_nxt = min_u32(7u, stp_cur + 2u);
+                }
+                return (s & 0x1f8000ffu) | (stp_nxt << 29) | ((u32(w) & 0xffu) << 8) | ((u32(elig + 64) & 0x7fu) << 16);
+            };
+            // Meta flag bits: 0x20 = hot elig (|elig|>6, expresses immediately on sig_any),
+            // 0x80 = cold tail elig (1..6, decays on 4-tick bio clock), 0x40 = STP displaced from rest
+            auto syn_flags = [&](u32 nw) __attribute__((always_inline)) -> u32 {
+                if (nw == 0u) return 0u;
+                bool pre_inh = bfe_s32(nw, 8u, 8u) < 0;
+                u32 rest_stp = (fast_plast && !pre_inh) ? 2u : 7u;
+                u32 dep_f = ((nw >> 29) != rest_stp) ? 0x40u : 0u;
+                i32 el = i32((nw >> 16) & 0x7fu) - 64;
+                u32 el_f = (el > 6 || el < -6) ? 0x20u : ((el != 0) ? 0x80u : 0u);
+                return el_f | dep_f;
+            };
+            bool sig_any = (sig_q0 > 6 || sig_q0 < -6 || sig_q1 > 6 || sig_q1 < -6 ||
+                            sig_q2 > 6 || sig_q2 < -6 || sig_q3 > 6 || sig_q3 < -6);
+
+            // Phase 2b: Fused External Pre-Integration + Unrolled 4-Way Silent-Quad Skip + Immediate Hot-Tag Expression!
+            if (is_excitable && !is_sens) {
+                for (u32 st = 0u; st < my_stripes; ++st) {
+                    u32 raw_sl = meta_get_st(meta0, meta1, meta2, st);
+                    u32 src_code = raw_sl & 0x1fu;
+                    u32 src_l = decode_src_layer(layer_idx, src_code, num_layers);
+                    if (src_l == layer_idx) {
+                        local_mask |= (1u << st);
+                    } else if (s_cr_slabs[wid][src_l] != INVALID_SLAB) {
+                        bool has_hot = (raw_sl & 0x20u) != 0u;
+                        bool has_d = (raw_sl & 0x40u) != 0u;
+                        bool has_tail = (raw_sl & 0x80u) != 0u;
+                        bool want_bio = (do_bio_tick && (has_d || (do_ltp && (has_hot || has_tail)))) ||
+                                        (do_ltp && has_hot && sig_any);
+                        if ((l_spk_mask & (1ull << src_l)) == 0ull) {
+                            if (want_bio) ext_need_bio |= (1u << st);
+                            continue;
+                        }
+                        u32 src_slot = u32(s_l_slot[wid][src_l]);
+                        if (src_slot >= MAX_SRC_SLOTS) continue;
+                        const u8 *src_rp = s_src_rings[wid][src_slot];
+                        u64 sbase = u64(s_lss[wid][st]) * LAYER_SYN_QUADS;
+                        bool do_bio_st = want_bio;
+                        u32 st_had_pre = 0u;
+                        u32 st_new_f = do_bio_st ? 0u : (raw_sl & 0xe0u);
+                        #pragma nounroll
+                        for (u32 g = 0u; g < QUADS_PER_STRIPE; ++g) {
+                            u32 q0, q1, q2, q3;
+                            ld_syn_quad(pool.syn_slabs + sbase + syn_quad_idx(lane, g), q0, q1, q2, q3);
+                            if ((q0 | q1 | q2 | q3) == 0u) break;
+                            u32 w0 = q0 ? ((u32(src_rp[q0 & 31u]) >> (abl.zero_delays ? 3u : min_u32((q0 >> 23) & 7u, 4u))) & 0x0fu) : 0u;
+                            u32 w1 = q1 ? ((u32(src_rp[q1 & 31u]) >> (abl.zero_delays ? 3u : min_u32((q1 >> 23) & 7u, 4u))) & 0x0fu) : 0u;
+                            u32 w2 = q2 ? ((u32(src_rp[q2 & 31u]) >> (abl.zero_delays ? 3u : min_u32((q2 >> 23) & 7u, 4u))) & 0x0fu) : 0u;
+                            u32 w3 = q3 ? ((u32(src_rp[q3 & 31u]) >> (abl.zero_delays ? 3u : min_u32((q3 >> 23) & 7u, 4u))) & 0x0fu) : 0u;
+                            u32 w_any = w0 | w1 | w2 | w3;
+                            if (w_any == 0u && !do_bio_st) { if (q3 == 0u) break; continue; }
+
+                            u32 q_dirty = 0u;
+                            if (w_any != 0u) {
+                                st_had_pre |= w_any;
+                                i32 br0 = 0, br1 = 0, br2 = 0, br3 = 0;
+                                u32 br_hits = 0u;
+                                auto hit_ext = [&](u32 &q, u32 win) __attribute__((always_inline)) {
+                                    if (win == 0u) return;
+                                    i32 sw_i = i32(i8(q >> 8));
+                                    u32 stp_cur = q >> 29;
+                                    i32 curr = sw_i * i32(stp_cur + 2u);
+                                    bool is_ap = (q & 0x04000000u) != 0u;
+                                    i32 ac = is_ap ? curr : 0;
+                                    i32 bc = is_ap ? 0 : curr;
+                                    if (!is_ap && sw_i > 0) ++br_hits;
+                                    if (win & 8u) { ext_tot0 += bc; ext_apic0 += ac; br0 += bc; }
+                                    if (win & 4u) { ext_tot1 += bc; ext_apic1 += ac; br1 += bc; }
+                                    if (win & 2u) { ext_tot2 += bc; ext_apic2 += ac; br2 += bc; }
+                                    if (win & 1u) { ext_tot3 += bc; ext_apic3 += ac; br3 += bc; }
+                                    if (!do_bio_st) {
+                                        bool pre_inh = (sw_i < 0);
+                                        u32 stp_nxt = (fast_plast && !pre_inh) ? min_u32(7u, stp_cur + 2u)
+                                                                               : ((stp_cur > 1u) ? (stp_cur - 1u) : 1u);
+                                        if (stp_nxt != stp_cur) {
+                                            q = (q & 0x1fffffffu) | (stp_nxt << 29);
+                                            q_dirty = 1u;
+                                            st_new_f |= 0x40u;
+                                        }
+                                    }
+                                };
+                                hit_ext(q0, w0); hit_ext(q1, w1); hit_ext(q2, w2); hit_ext(q3, w3);
+                                if (is_pyr && br_hits >= 2u) {
+                                    i32 br_sum = br0 + br1 + br2 + br3;
+                                    if (br_sum > 280) {
+                                        if (br0 > 0) ext_tot0 += (br0 >> 2);
+                                        if (br1 > 0) ext_tot1 += (br1 >> 2);
+                                        if (br2 > 0) ext_tot2 += (br2 >> 2);
+                                        if (br3 > 0) ext_tot3 += (br3 >> 2);
+                                    }
+                                }
+                            }
+                            if (do_bio_st) {
+                                u32 wm = (w0 ? 1u : 0u) | (w1 ? 2u : 0u) | (w2 ? 4u : 0u) | (w3 ? 8u : 0u);
+                                #pragma nounroll
+                                for (u32 j = 0u; j < 4u; ++j) {
+                                    u32 cur = q0;
+                                    u32 nxt = apply_bio(cur, (wm & 1u) != 0u, do_bio_tick);
+                                    st_new_f |= syn_flags(nxt);
+                                    q_dirty |= (nxt ^ cur);
+                                    wm >>= 1;
+                                    q0 = q1; q1 = q2; q2 = q3; q3 = nxt;
+                                }
+                            }
+                            if (q_dirty != 0u) st_syn_quad(pool.syn_slabs + sbase + syn_quad_idx(lane, g), q0, q1, q2, q3);
+                            if (q3 == 0u) break;
+                        }
+                        ext_stp_done |= (1u << st);
+                        if (st_had_pre) ext_pre_mask |= (1u << st);
+                        u32 cur_b = (src_code & 0x1fu) | st_new_f;
+                        if (cur_b != raw_sl) { meta_set_st(meta0, meta1, meta2, st, cur_b); meta_dirty = true; }
+                    }
+                }
+            }
+
+            // Phase 2c: Bit-exact silent-layer fast-path + unrolled 4-way parallel local quad skip!
+            u32 any_loc_spk = (loc_spk_bm != 0u) ? 1u : 0u;
+            bool my_layer_act = (sens_curr != 0) || (any_loc_spk != 0u) ||
+                                ((ext_tot0 | ext_tot1 | ext_tot2 | ext_tot3 |
+                                  ext_apic0 | ext_apic1 | ext_apic2 | ext_apic3) != 0) ||
+                                (is_excitable && (plat != 0u || va >= apic_thresh - 160 || vs >= dyn_thresh - 120));
+            u32 mod_spk_acc = 0u;
+            if (warp_ballot(my_layer_act) == 0u) {
+                if (is_excitable) {
+                    #pragma nounroll
+                    for (u32 sub = 0u; sub < SUBSTEPS_PER_TICK; ++sub) {
+                        if (is_pyr) { va = clamp_i32(va - (va >> apic_leak_shift), -1500, 1500); plat = (va >= apic_thresh) ? 1u : 0u; }
+                        if (refrac > 0u) { --refrac; vs = vs - (vs >> 2); }
+                        else { vs = clamp_i32(vs - (vs >> soma_leak_shift) - i32(ua) * 3, -4000, 4000); }
+                        if (ua > 0u) ua = ua - ((ua + 7u) >> 3);
+                        ring = (ring << 1) & 0xffu;
+                        ema = (ema * 31u) >> 5;
+                    }
+                }
+            } else {
+                i32 norm_num = clamp_i32(i32(256.0f * fast_rcp(fast_sqrt(float(my_exc_cnt) * (1.0f / 16.0f)))), 96, 256);
+                i32 apic_mask = abl.silence_apical ? 0 : -1;
+
+                #pragma nounroll
+                for (u32 sub = 0u; sub < SUBSTEPS_PER_TICK; ++sub) {
+                    s_ring[lane] = my_exc ? u8(ring) : 0u;
+                    sync_warp();
+
+                    i32 i_basal = (sub == 0u) ? ext_tot0 : (sub == 1u ? ext_tot1 : (sub == 2u ? ext_tot2 : ext_tot3));
+                    i32 i_apical = (sub == 0u) ? ext_apic0 : (sub == 1u ? ext_apic1 : (sub == 2u ? ext_apic2 : ext_apic3));
+                    if (is_excitable && !is_sens && any_loc_spk != 0u && local_mask != 0u) {
+                        u32 lm = local_mask;
+                        while (lm != 0u) {
+                            u32 st = u32(__builtin_ctz(lm));
+                            lm &= (lm - 1u);
+                            u64 sbase = u64(s_lss[wid][st]) * LAYER_SYN_QUADS;
+                            #pragma nounroll
+                            for (u32 g = 0u; g < QUADS_PER_STRIPE; ++g) {
+                                u32 q0, q1, q2, q3;
+                                ld_syn_quad(pool.syn_slabs + sbase + syn_quad_idx(lane, g), q0, q1, q2, q3);
+                                if ((q0 | q1 | q2 | q3) == 0u) break;
+                                u32 h0 = q0 ? ((u32(s_ring[q0 & 31u]) >> (abl.zero_delays ? 3u : ((q0 >> 23) & 7u))) & 1u) : 0u;
+                                u32 h1 = q1 ? ((u32(s_ring[q1 & 31u]) >> (abl.zero_delays ? 3u : ((q1 >> 23) & 7u))) & 1u) : 0u;
+                                u32 h2 = q2 ? ((u32(s_ring[q2 & 31u]) >> (abl.zero_delays ? 3u : ((q2 >> 23) & 7u))) & 1u) : 0u;
+                                u32 h3 = q3 ? ((u32(s_ring[q3 & 31u]) >> (abl.zero_delays ? 3u : ((q3 >> 23) & 7u))) & 1u) : 0u;
+                                if ((h0 | h1 | h2 | h3) == 0u) { if (q3 == 0u) break; continue; }
+                                loc_pre_mask |= (1u << st);
+                                i32 br_b = 0;
+                                u32 br_hits = 0u;
+                                auto hit_loc = [&](u32 q, u32 h) __attribute__((always_inline)) {
+                                    if (h == 0u) return;
+                                    i32 sw_i = i32(i8(q >> 8));
+                                    i32 curr = sw_i * i32((q >> 29) + 2u);
+                                    if (q & 0x04000000u) i_apical += curr;
+                                    else {
+                                        i_basal += curr;
+                                        if (sw_i > 0) { br_b += curr; ++br_hits; }
+                                    }
+                                };
+                                hit_loc(q0, h0); hit_loc(q1, h1); hit_loc(q2, h2); hit_loc(q3, h3);
+                                if (is_pyr && br_hits >= 2u && br_b > 280) i_basal += (br_b >> 2);
+                                if (q3 == 0u) break;
+                            }
+                        }
+                    }
+
+                    i_basal = (i_basal * norm_num) >> 7;
+                    i_apical = ((i_apical * norm_num) >> 7) & apic_mask;
+
+                    u32 fired = 0u;
+                    if (is_excitable) {
+                        if (is_pyr) {
+                            va = clamp_i32(va - (va >> apic_leak_shift) + (i_apical >> 1), -1500, 1500);
+                            plat = (va >= apic_thresh) ? 1u : 0u;
+                        } else {
+                            va = 0; plat = 0u;
+                        }
+                        i32 bac_curr = plat ? ((i_basal <= 40) ? (bac_gain >> 3) : bac_gain) : 0;
+                        i32 inp = is_sens ? sens_curr : (i_basal + bac_curr + (is_eff ? (i_apical >> 2) : 0));
+
+                        if (refrac > 0u) {
+                            --refrac; vs = vs - (vs >> 2);
+                        } else {
+                            vs = clamp_i32(vs - (vs >> soma_leak_shift) + inp - i32(ua) * 3, -4000, 4000);
+                            if (vs >= dyn_thresh) {
+                                fired = 1u;
+                                vs = -160;
+                                if (plat) va = (va >> 1);
+                                ua = min_u32(127u, ua + u32(is_pv ? (adapt_inc >> 2) : adapt_inc));
+                                refrac = (is_pv || is_eff) ? 1u : 2u;
+                                ++spk_acc;
+                                if (is_mod) ++mod_spk_acc;
+                            }
+                        }
+                        if (!fired && ua > 0u) ua = ua - ((ua + 7u) >> 3);
+                        ring = ((ring << 1) | fired) & 0xffu;
+                        ema = (ema * 31u + (fired ? 255u : 0u)) >> 5;
+                    }
+                    if (warp_ballot(fired != 0u) != 0u) any_loc_spk = 1u;
+                }
+            }
+
+            // Phase 2d: Anonymous internal diffusible signal secretion (channels 0..3)
+            if (layer_has_mod && !abl.silence_neuromod && is_mod && mod_spk_acc > 0u) {
+                i32 sign_m = ((my_pos & 4u) != 0u) ? -1 : 1;
+                atomic_add_gen_u32(reinterpret_cast<u32 *>(&s_mod_ch[wid][my_pos & 3u]), u32(sign_m * i32(mod_spk_acc)));
+            }
+            s_ring[lane] = my_exc ? u8(ring) : 0u;
+            sync_warp();
+
+            if (layer_has_mod && !abl.silence_neuromod) {
+                sig_q0 = clamp_i32(sig_q0 + s_mod_ch[wid][0] * 4, -64, 64);
+                sig_q1 = clamp_i32(sig_q1 + s_mod_ch[wid][1] * 4, -64, 64);
+                sig_q2 = clamp_i32(sig_q2 + s_mod_ch[wid][2] * 4, -64, 64);
+                sig_q3 = clamp_i32(sig_q3 + s_mod_ch[wid][3] * 4, -64, 64);
+                sig_any = (sig_q0 > 6 || sig_q0 < -6 || sig_q1 > 6 || sig_q1 < -6 ||
+                           sig_q2 > 6 || sig_q2 < -6 || sig_q3 > 6 || sig_q3 < -6);
+            }
+
+            // Phase 2e: Ultra-Slim STDP Coincidence + Local STP + Immediate Hot-Tag Expression!
+            if (is_excitable && !is_sens && my_stripes > 0u) {
+                u32 post4 = ring & 0x0fu;
+                u32 post_c = post4 | (post4 << 1) | (post4 << 2);
+                u32 post_a = (post4 >> 1) | (post4 >> 2);
+                i32 e_inc = fast_plast ? (plat ? 18 : 12) : (plat ? 12 : 8);
+                i32 e_dec = fast_plast ? 8 : 5;
+
+                for (u32 st = 0u; st < my_stripes; ++st) {
+                    u32 raw_sl = meta_get_st(meta0, meta1, meta2, st);
+                    u32 src_code = raw_sl & 0x1fu;
+                    u32 src_l = decode_src_layer(layer_idx, src_code, num_layers);
+                    bool is_ext_st = (src_l != layer_idx && s_cr_slabs[wid][src_l] != INVALID_SLAB);
+                    bool has_hot = (raw_sl & 0x20u) != 0u;
+                    bool has_d = (raw_sl & 0x40u) != 0u;
+                    bool has_tail = (raw_sl & 0x80u) != 0u;
+                    u32 mode = 0u; // 1=ext STDP-only, 2=silent ext bio-only, 3=local full
+                    bool loc_bio = false;
+                    if (is_ext_st) {
+                        if ((ext_stp_done & (1u << st)) != 0u) {
+                            if (do_ltp && post4 != 0u && ((ext_pre_mask & (1u << st)) != 0u)) mode = 1u;
+                            else continue;
+                        } else if ((ext_need_bio & (1u << st)) != 0u) {
+                            mode = 2u;
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        bool loc_hit = ((loc_pre_mask & (1u << st)) != 0u) || (post4 != 0u && any_loc_spk != 0u);
+                        loc_bio = (do_bio_tick && (has_d || (do_ltp && (has_hot || has_tail)))) ||
+                                  (do_ltp && has_hot && sig_any);
+                        if (!loc_hit && !loc_bio) continue;
+                        mode = 3u;
+                    }
+
+                    u64 sbase = u64(s_lss[wid][st]) * LAYER_SYN_QUADS;
+                    const u8 *rp = nullptr;
+                    if (mode == 1u) {
+                        u32 s_sl = u32(s_l_slot[wid][src_l]);
+                        if (s_sl >= MAX_SRC_SLOTS) continue;
+                        rp = s_src_rings[wid][s_sl];
+                    } else if (mode == 3u) {
+                        rp = s_ring;
+                    }
+                    u32 new_f = (mode == 1u || (mode == 3u && !loc_bio)) ? (raw_sl & 0xe0u) : 0u;
+
+                    #pragma nounroll
+                    for (u32 g = 0u; g < QUADS_PER_STRIPE; ++g) {
+                        u32 q0, q1, q2, q3;
+                        ld_syn_quad(pool.syn_slabs + sbase + syn_quad_idx(lane, g), q0, q1, q2, q3);
+                        if ((q0 | q1 | q2 | q3) == 0u) break;
+                        u32 q_dirty = 0u;
+                        if (mode == 1u) {
+                            // Fast STDP-only coincidence bump for spiking external stripe (ZERO LUT/decay/STP!)
+                            auto stdp_bump = [&](u32 &q) __attribute__((always_inline)) {
+                                if (q == 0u) return;
+                                u32 pre = q & 31u;
+                                u32 delay = abl.zero_delays ? 3u : min_u32((q >> 23) & 7u, 4u);
+                                u32 pre4 = (u32(rp[pre]) >> delay) & 0x0fu;
+                                if (pre4 == 0u) return;
+                                i32 delta = ((pre4 & post_c) != 0u) ? e_inc : (((pre4 & post_a) != 0u) ? -e_dec : 0);
+                                if (delta != 0) {
+                                    i32 elig = clamp_i32(i32((q >> 16) & 0x7fu) - 64 + delta, -63, 63);
+                                    q = (q & 0xff80ffffu) | ((u32(elig + 64) & 0x7fu) << 16);
+                                    q_dirty = 1u;
+                                    if (elig > 6 || elig < -6) new_f |= 0x20u;
+                                    else if (elig != 0) new_f |= 0x80u;
+                                }
+                            };
+                            stdp_bump(q0); stdp_bump(q1); stdp_bump(q2); stdp_bump(q3);
+                        } else {
+                            #pragma nounroll
+                            for (u32 j = 0u; j < 4u; ++j) {
+                                u32 cur = q0;
+                                u32 nxt = cur;
+                                if (cur != 0u) {
+                                    if (mode == 2u) {
+                                        nxt = apply_bio(cur, false, do_bio_tick);
+                                        new_f |= syn_flags(nxt);
+                                    } else {
+                                        u32 pre = cur & 31u;
+                                        u32 delay = abl.zero_delays ? 3u : ((cur >> 23) & 7u);
+                                        u32 pre4 = (u32(rp[pre]) >> delay) & 0x0fu;
+                                        bool pre_hit = (pre4 != 0u);
+                                        if (loc_bio) {
+                                            nxt = apply_bio(cur, pre_hit, do_bio_tick);
+                                        } else if (pre_hit) {
+                                            bool pre_inh = bfe_s32(cur, 8u, 8u) < 0;
+                                            u32 stp_cur = cur >> 29;
+                                            u32 stp_nxt = (fast_plast && !pre_inh) ? min_u32(7u, stp_cur + 2u)
+                                                                                   : ((stp_cur > 1u) ? (stp_cur - 1u) : 1u);
+                                            if (stp_nxt != stp_cur) { nxt = (cur & 0x1fffffffu) | (stp_nxt << 29); new_f |= 0x40u; }
+                                        }
+                                        if (do_ltp && post4 != 0u && pre_hit) {
+                                            i32 delta = ((pre4 & post_c) != 0u) ? e_inc : (((pre4 & post_a) != 0u) ? -e_dec : 0);
+                                            if (delta != 0) {
+                                                i32 elig = clamp_i32(i32((nxt >> 16) & 0x7fu) - 64 + delta, -63, 63);
+                                                nxt = (nxt & 0xff80ffffu) | ((u32(elig + 64) & 0x7fu) << 16);
+                                                if (!loc_bio) {
+                                                    if (elig > 6 || elig < -6) new_f |= 0x20u;
+                                                    else if (elig != 0) new_f |= 0x80u;
+                                                }
+                                            }
+                                        }
+                                        if (loc_bio) new_f |= syn_flags(nxt);
+                                    }
+                                    q_dirty |= (nxt ^ cur);
+                                }
+                                q0 = q1; q1 = q2; q2 = q3; q3 = nxt;
+                            }
+                        }
+                        if (q_dirty != 0u) st_syn_quad(pool.syn_slabs + sbase + syn_quad_idx(lane, g), q0, q1, q2, q3);
+                        if (q3 == 0u) break;
+                    }
+                    u32 cur_b = (src_code & 0x1fu) | new_f;
+                    if (cur_b != raw_sl) { meta_set_st(meta0, meta1, meta2, st, cur_b); meta_dirty = true; }
+                }
+
+                if (do_ltp && local_mask != 0u && post4 != 0u && ((tick & 63u) == 0u) && n_act > 1u) {
+                    u32 cand = u32((u64(mix(tick * 2654435761u + my_pos * 31337u + layer_idx * 97u)) * u64(n_act)) >> 32);
+                    if (cand != lane && (s_ring[cand] & 0x0fu) != 0u) {
+                        u8 pt = s_tk[wid][cand];
+                        bool pre_ok = is_eff ? (pt == TK_NEU_EXC) : (tk_is_sensor(pt) || tk_is_neuron(pt));
+                        if (pre_ok) {
+                            u32 sp_st = u32(__builtin_ctz(local_mask));
+                            u64 sp_base = u64(s_lss[wid][sp_st]) * LAYER_SYN_QUADS;
+                            #pragma nounroll
+                            for (u32 g = 0u; g < QUADS_PER_STRIPE; ++g) {
+                                u32 q0, q1, q2, q3;
+                                ld_syn_quad(pool.syn_slabs + sp_base + syn_quad_idx(lane, g), q0, q1, q2, q3);
+                                u32 slot_j = (q0 == 0u) ? 0u : (q1 == 0u ? 1u : (q2 == 0u ? 2u : (q3 == 0u ? 3u : 4u)));
+                                if (slot_j < 4u) {
+                                    bool pre_inh = tk_is_inhibitory(pt);
+                                    u32 c_pos = u32(ld_nc_u8(pool.layer_act_pos + nbase + cand));
+                                    i32 ddx = i32(ux) - i32(c_pos & 15u);
+                                    i32 ddy = i32(uy) - i32(c_pos >> 4);
+                                    u32 delay = u32(clamp_i32(i32(fast_sqrt(float(ddx * ddx + ddy * ddy)) * 0.45f), 0, 7));
+                                    u32 empty_slot = (g << 2) | slot_j;
+                                    u32 comp = (pt == TK_NEU_SST) ? 1u : (pt == TK_NEU_PV ? 0u : (empty_slot & 1u));
+                                    u32 sp_stp = (fast_plast && !pre_inh) ? 2u : 6u;
+                                    u32 ns = pack_synapse(cand, pre_inh ? -16 : 14, 0, delay, comp, (my_pos + empty_slot) & 3u, sp_stp);
+                                    if (slot_j == 0u) q0 = ns;
+                                    else if (slot_j == 1u) q1 = ns;
+                                    else if (slot_j == 2u) q2 = ns;
+                                    else q3 = ns;
+                                    st_syn_quad(pool.syn_slabs + sp_base + syn_quad_idx(lane, g), q0, q1, q2, q3);
+                                    u32 raw_sp = meta_get_st(meta0, meta1, meta2, sp_st);
+                                    if ((raw_sp & 0x40u) == 0u) { meta_set_st(meta0, meta1, meta2, sp_st, raw_sp | 0x40u); meta_dirty = true; }
+                                    ++rewire_acc;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (meta_dirty) st_syn_quad(pool.cell_stripe_meta + nbase + lane, meta0, meta1, meta2, meta3);
+        }
+
+        if (my_exc) {
+            pool.neurons[nbase + lane] = pack_neuron(vs, va, ua, ring, ema, tk, refrac, plat, slow_tau, fast_plast);
+        }
+        if (in_act) {
+            pool.spike_ring_next[nbase + lane] = my_exc ? u8(ring) : 0u;
+        }
+        u32 next_act_bm = warp_ballot(my_exc && ring != 0u);
+        if (lane == 0u) pool.layer_active_next[slab] = (next_act_bm != 0u) ? 1u : 0u;
+
+        // 3. Direct Physical Effector Transduction on Outer Body Surface (z == 0)
+        if (layer_idx == 0u && my_exc && tk_is_effector(u8(tk))) {
+            u32 n_spk = popc_u32(ring & 0x0fu);
+            float m_act = float(n_spk) * 0.25f;
+            if (tk == TK_GLAND) {
+                u32 band = (ux + uy) % 3u;
+                atomic_add_gen_u32(&s_eff[wid][10u + band], 1u);
+                if (m_act > 0.0f) {
+                    u32 v_amp = u32(m_act * 100.0f);
+                    if (band == 0u) atomic_add_gen_u32(&s_eff[wid][6], v_amp);
+                    else if (band == 1u) atomic_add_gen_u32(&s_eff[wid][7], v_amp);
+                    else atomic_add_gen_u32(&s_eff[wid][9], v_amp);
+                    atomic_add_gen_u32(&s_eff[wid][5], v_amp);
+                    atomic_add_gen_u32(&s_eff[wid][8], v_amp);
+                }
+            } else if (tk == TK_GRASP) {
+                bool g_eat = (uy <= 8u);
+                bool g_dig = (ux < 8u || (ux == 8u && uy > 8u && ((uy & 1u) == 0u)));
+                bool g_bld = (ux > 8u || (ux == 8u && uy > 8u && ((uy & 1u) == 1u)));
+                if (g_dig) atomic_add_gen_u32(&s_eff[wid][13], 1u);
+                if (g_bld) atomic_add_gen_u32(&s_eff[wid][14], 1u);
+                if (g_eat) atomic_add_gen_u32(&s_eff[wid][15], 1u);
+                if (m_act > 0.0f) {
+                    u32 g_amp = u32(m_act * 100.0f);
+                    if (g_eat) atomic_add_gen_u32(&s_eff[wid][4], g_amp);
+                    if (g_dig) atomic_add_gen_u32(&s_eff[wid][2], g_amp);
+                    if (g_bld) atomic_add_gen_u32(&s_eff[wid][3], g_amp);
+                }
+            } else if (m_act > 0.0f && tk == TK_MUSCLE) {
+                float dx_b = float(i32(ux) - 8) - bp.com_x;
+                atomic_add_gen_u32(&s_eff[wid][0], u32(m_act * 100.0f));
+                i32 trq_i = i32(m_act * (-dx_b) * 110.0f);
+                atomic_add_gen_u32(&s_eff[wid][1], u32(trq_i));
+            }
+        }
+
+        u32 tot_spk = warp_add_u32(spk_acc);
+        u32 tot_ed = abl.freeze_plasticity ? 0u : warp_add_u32(edit_acc);
+        u32 tot_rw = abl.freeze_plasticity ? 0u : warp_add_u32(rewire_acc);
+        u32 tot_exc_l = popc_u32(exc_bm);
+        sync_warp();
+
+        if (lane == 0u) {
+            if (tot_spk) atomic_add_u64(&cr.spikes_total, u64(tot_spk));
+            if (tot_ed) atomic_add_u32(&cr.plast_edits, tot_ed);
+            if (tot_rw) atomic_add_u32(&cr.syn_rewires, tot_rw);
+            if (layer_has_mod && !abl.silence_neuromod) {
+                #pragma unroll
+                for (u32 c = 0u; c < 4u; ++c) {
+                    if (s_mod_ch[wid][c] != 0)
+                        atomic_add_f32(&cr.chem_sig[c], clampf(float(s_mod_ch[wid][c]) * 0.06f, -0.35f, 0.35f));
+                }
+            }
+            if (tot_spk) {
+                u32 healthy_cap = max_u32(32u, (tot_exc_l * 5u) >> 1);
+                float seizure_pen = (tot_spk > healthy_cap) ? (0.0010f * float(tot_spk - healthy_cap)) : 0.0f;
+                atomic_add_f32(&cr.atp, -(0.000018f * float(tot_spk) + seizure_pen));
+            }
+            if (layer_idx == 0u) {
+                float inv_nm = fast_rcp(float(max_u32(1u, u32(bp.counts[TK_MUSCLE]))));
+                float inv_nl = fast_rcp(float(max_u32(1u, u32(bp.counts[TK_GLAND]))));
+                u32 *eu = s_eff[wid];
+                i32 *ei = reinterpret_cast<i32 *>(s_eff[wid]);
+                cr.mot_thrust = clampf(float(eu[0]) * (0.01f * inv_nm), 0.0f, 1.0f);
+                cr.mot_turn = clampf(float(ei[1]) * ((1.0f / 45.0f) * inv_nm), -1.0f, 1.0f);
+                cr.mot_dig = clampf(float(eu[2]) * ((1.0f / 85.0f) * fast_rcp(float(max_u32(1u, eu[13])))), 0.0f, 1.0f);
+                cr.mot_build = clampf(float(eu[3]) * ((1.0f / 85.0f) * fast_rcp(float(max_u32(1u, eu[14])))), 0.0f, 1.0f);
+                cr.mot_eat = clampf(float(eu[4]) * ((1.0f / 75.0f) * fast_rcp(float(max_u32(1u, eu[15])))), 0.0f, 1.0f);
+                cr.mot_catalyze = clampf(float(eu[5]) * ((1.0f / 85.0f) * inv_nl), 0.0f, 1.0f);
+                cr.mot_vocal0 = clampf(float(eu[6]) * ((1.0f / 95.0f) * fast_rcp(float(max_u32(1u, eu[10])))), 0.0f, 1.0f);
+                cr.mot_vocal1 = clampf(float(eu[7]) * ((1.0f / 95.0f) * fast_rcp(float(max_u32(1u, eu[11])))), 0.0f, 1.0f);
+                cr.mot_vocal2 = clampf(float(eu[9]) * ((1.0f / 95.0f) * fast_rcp(float(max_u32(1u, eu[12])))), 0.0f, 1.0f);
+                cr.mot_secrete = clampf(float(eu[8]) * ((1.0f / 85.0f) * inv_nl), 0.0f, 1.0f);
+            }
+            g_spk += u64(tot_spk);
+            g_ed += u64(tot_ed);
+            g_rw += tot_rw;
+            if (cr.age < 120u) g_imp += tot_ed;
+        }
+        sync_warp();
+    }
+
+    // Single CTA-level flush to global SimCounters (50x less L2 atomic contention!)
+    if (ctr) {
+        if (lane == 0u) {
+            s_l_spk[wid] = g_spk;
+            s_eff[wid][0] = u32(g_ed);
+            s_eff[wid][1] = u32(g_ed >> 32);
+            s_eff[wid][2] = g_rw;
+            s_eff[wid][3] = g_imp;
+        }
+        sync_block();
+        if (tid == 0u) {
+            u64 ts = 0ull, te = 0ull;
+            u32 tr = 0u, ti = 0u;
+            #pragma unroll
+            for (u32 w = 0u; w < 8u; ++w) {
+                ts += s_l_spk[w];
+                te += u64(s_eff[w][0]) | (u64(s_eff[w][1]) << 32);
+                tr += s_eff[w][2];
+                ti += s_eff[w][3];
+            }
+            if (ts) atomic_add_u64(&ctr->total_spikes, ts);
+            if (te) atomic_add_u64(&ctr->total_edits, te);
+            if (tr) atomic_add_u32(&ctr->total_rewires, tr);
+            if (ti) atomic_add_u32(&ctr->total_imprint_edits, ti);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Persistent Dynamic Work-Stealing Block Brain Engine (MAX_C = 64 or 256!)
+// ---------------------------------------------------------------------------
+// Identical cellular biophysics across EVERY layer 0..63!
+// ---------------------------------------------------------------------------
+template <u32 MAX_C>
+AX_FN void brain_step_block(const GenesisDNA *dnas, const BodyPhenotype *bodies, CreatureState *creatures,
+                            WorldBuffers wb, TissuePool pool, SimCounters *ctr, u32 tick, AblationFlags abl) {
+    u32 *wc_ptr = (MAX_C == 64u) ? pool.work_count_64 : pool.work_count;
+    u32 total_work = ld_nc_u32(wc_ptr);
+    if (total_work == 0u) return;
+    const u32 *wl_ptr = (MAX_C == 64u) ? pool.work_list_64 : pool.work_list;
+
+    u32 tid = tid_x();
+    constexpr u32 N_WARPS = MAX_C >> 5;
+    constexpr u32 PRE_MASK = MAX_C - 1u;
+
+    constexpr u32 MAX_SRC_SLOTS = 16u;
+    __attribute__((shared)) u8 s_tk[MAX_C];
+    __attribute__((shared)) u8 s_src_rings[MAX_SRC_SLOTS][MAX_C];
+    __attribute__((shared)) u8 s_l_slot[MAX_LAYERS_PER_CREATURE];
+    __attribute__((shared)) u8 s_slot_z[MAX_SRC_SLOTS];
+    __attribute__((shared)) u64 s_l_spk;
+    __attribute__((shared)) i32 s_mod_ch[4];
+    __attribute__((shared)) u32 s_warp_spk[N_WARPS];
+    __attribute__((shared)) u32 s_warp_ed[N_WARPS];
+    __attribute__((shared)) u32 s_warp_rw[N_WARPS];
+    __attribute__((shared)) float s_eff[16];
+    __attribute__((shared)) u32 s_lss[MAX_STRIPES_PER_LAYER];
+    __attribute__((shared)) u32 s_cr_slabs[MAX_LAYERS_PER_CREATURE];
+    __attribute__((shared)) u32 s_has_exc;
+    __attribute__((shared)) u32 s_has_mod;
+    __attribute__((shared)) u32 s_used_lo;
+    __attribute__((shared)) u32 s_used_hi;
+    __attribute__((shared)) u32 s_act_lo;
+    __attribute__((shared)) u32 s_act_hi;
+    __attribute__((shared)) u32 s_n_slots;
+    __attribute__((shared)) u32 s_layer_active;
+    __attribute__((shared)) u32 s_next_active;
+    __attribute__((shared)) u32 s_loc_spk_any;
+    __attribute__((shared)) u32 s_wi;
+
+    u32 W = wb.w, H = wb.h, MX = wb.mask_x, MY = wb.mask_y, SY = wb.shift_y;
+    float WF = float(W), HF = float(H);
+    u64 g_spk = 0ull, g_ed = 0ull;
+    u32 g_rw = 0u, g_imp = 0u;
+    bool do_bio_tick = ((tick & 3u) == 0u);
+    bool do_ltp = !abl.freeze_plasticity;
+
+    while (true) {
+        if (tid == 0u) s_wi = atomic_add_u32(wc_ptr + 1, 1u);
+        sync_block();
+        u32 wi = s_wi;
+        if (wi >= total_work) break;
+
+        u32 item = ld_nc_u32(wl_ptr + wi);
+        u32 cid = item >> 16;
+        u32 layer_idx = item & 0xffffu;
+
+        CreatureState &cr = creatures[cid];
+        u32 num_layers = min_u32(u32(cr.num_layers), MAX_LAYERS_PER_CREATURE);
+        if (cr.alive != 1u || num_layers == 0u || layer_idx >= num_layers) { sync_block(); continue; }
+        u32 slab = cr.layer_slabs[layer_idx];
+        if (slab == INVALID_SLAB || slab >= pool.max_layers) { sync_block(); continue; }
+
+        u32 n_act = min_u32(layer_nact_cnt(ld_nc_u16(pool.layer_n_act + slab)), MAX_C);
+        if (n_act == 0u) {
+            if (tid == 0u) pool.layer_active_next[slab] = 0u;
+            sync_block();
+            continue;
+        }
+
+        const BodyPhenotype &bp = bodies[cid];
+        const GenesisDNA &dna = dnas[cid];
+
+        u64 nbase = u64(slab) * TISSUE_CELLS;
+        bool in_act = (tid < n_act);
+        u64 nword = in_act ? ld_l2_u64(pool.neurons + nbase + tid) : 0ull;
+        i32 vs = neu_vs(nword);
+        i32 va = neu_va(nword);
+        u32 ua = neu_ua(nword);
+        u32 fast_plast = neu_fastp(nword);
+        u32 ring = neu_ring(nword);
+        u32 ema = neu_ema(nword);
+        u32 tk = neu_tk(nword);
+        u32 refrac = neu_refrac(nword);
+        u32 plat = neu_plat(nword);
+        u32 slow_tau = neu_slow(nword);
+        bool my_exc = in_act && tk_is_excitable(u8(tk));
+        u32 my_pos = my_exc ? u32(ld_nc_u8(pool.layer_act_pos + nbase + tid)) : 0u;
+        u32 ux = my_pos & 15u;
+        u32 uy = my_pos >> 4;
+        s_tk[tid] = u8(tk);
+        if (tid < 4u) s_mod_ch[tid] = 0;
+        if (tid < 16u) s_eff[tid] = 0.0f;
+        if (tid < MAX_STRIPES_PER_LAYER) s_lss[tid] = pool.layer_syn_slabs[u64(slab) * MAX_STRIPES_PER_LAYER + tid];
+        if (tid < MAX_LAYERS_PER_CREATURE) { s_cr_slabs[tid] = cr.layer_slabs[tid]; s_l_slot[tid] = 255u; }
+        if (tid == 0u) {
+            s_has_exc = 0u; s_has_mod = 0u; s_used_lo = 0u; s_used_hi = 0u; s_act_lo = 0u; s_act_hi = 0u;
+            s_n_slots = 0u; s_layer_active = 0u; s_next_active = 0u; s_loc_spk_any = 0u; s_l_spk = 0ull;
+        }
+        sync_block();
+        u32 exc_bm = warp_ballot(my_exc);
+        if (exc_bm && lane_id() == 0u) atomic_add_gen_u32(&s_has_exc, popc_u32(exc_bm));
+        if (warp_ballot(my_exc && tk == TK_NEU_MOD) && lane_id() == 0u) atomic_or_gen_u32(&s_has_mod, 1u);
+        if (warp_ballot(my_exc && ring != 0u) && lane_id() == 0u) atomic_or_gen_u32(&s_loc_spk_any, 1u);
+        sync_block();
+        if (s_has_exc == 0u) {
+            if (in_act) pool.spike_ring_next[nbase + tid] = 0u;
+            if (tid == 0u) pool.layer_active_next[slab] = 0u;
+            sync_block();
+            continue;
+        }
+        bool layer_has_mod = (s_has_mod != 0u);
+        bool warp_has_exc = (exc_bm != 0u);
+        u8 *s_ring = s_src_rings[0];
+
+        // 1. RAW PHYSICAL SENSING & INTEROCEPTION
+        i32 sens_curr = 0;
+        if (my_exc && tk_is_sensor(u8(tk))) {
+            u32 cidx_r = (u32(i32(cr.y + HF * 2.0f) & i32(MY)) << SY) |
+                         u32(i32(cr.x + WF * 2.0f) & i32(MX));
+            sens_curr = eval_sensor_current(dna, bp, cr, wb, ux, uy, tk, cidx_r, abl);
+        }
+
+        // 2. UNIFORM VARIABLE FAN-IN COALESCED BLACKWELL SPIKING STEP (Identical Across Layers 0..63!)
+        u32 meta0 = 0u, meta1 = 0u, meta2 = 0u, meta3 = 0u;
+        if (my_exc) ld_syn_quad(pool.cell_stripe_meta + nbase + tid, meta0, meta1, meta2, meta3);
+        bool meta_dirty = false;
+        u8 raw_cs_b = u8(meta3 & 0xffu);
+        u32 my_stripes = min_u32(u32(raw_cs_b & 0x0fu), MAX_STRIPES_PER_LAYER);
+        u32 my_exc_cnt = max_u32(8u, u32(raw_cs_b >> 4) << 3);
+        u32 spk_acc = 0u, edit_acc = 0u, rewire_acc = 0u;
+
+        i32 sig_q0 = abl.silence_neuromod ? 0 : clamp_i32(i32(cr.chem_sig[0] * 64.0f), -64, 64);
+        i32 sig_q1 = abl.silence_neuromod ? 0 : clamp_i32(i32(cr.chem_sig[1] * 64.0f), -64, 64);
+        i32 sig_q2 = abl.silence_neuromod ? 0 : clamp_i32(i32(cr.chem_sig[2] * 64.0f), -64, 64);
+        i32 sig_q3 = abl.silence_neuromod ? 0 : clamp_i32(i32(cr.chem_sig[3] * 64.0f), -64, 64);
+
+        {
+            i32 soma_leak_shift = 2 + (dna.bio_params[0] & 3) + (slow_tau ? 1 : 0);
+            i32 apic_leak_shift = 2 + (dna.bio_params[1] & 3) + (slow_tau ? 1 : 0);
+            i32 soma_thresh = clamp_i32(680 + i32(dna.bio_params[2]) * 4, 480, 920);
+            i32 apic_thresh = clamp_i32(360 + i32(dna.bio_params[3]) * 2, 200, 480);
+            i32 bac_gain = clamp_i32(300 + i32(dna.bio_params[4]) * 3, 120, 560);
+            i32 adapt_inc = 20 + ((dna.bio_params[5] + 64) & 31);
+            u32 target_ema = 18u + u32((dna.bio_params[6] + 64) & 31);
+            u32 plast_lut0 = dna.plast_lut[0];
+            u32 plast_lut1 = dna.plast_lut[1];
+            u32 plast_lut2 = dna.plast_lut[2];
+            u32 plast_lut3 = dna.plast_lut[3];
 
             bool is_excitable = my_exc;
             bool is_pyr = (tk == TK_NEU_EXC);
@@ -479,203 +1292,231 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
             if (is_pv) dyn_thresh = (dyn_thresh * 3) >> 2;
             if (is_eff) dyn_thresh = (dyn_thresh * 7) >> 3;
 
-            bool do_rec_tick = ((tick & 1u) == 0u);
-            bool do_dec_tick = !slow_tau || ((tick & 1u) == 0u);
-            bool sig_any = (sig_q[0] > 6 || sig_q[0] < -6 || sig_q[1] > 6 || sig_q[1] < -6 ||
-                            sig_q[2] > 6 || sig_q[2] < -6 || sig_q[3] > 6 || sig_q[3] < -6);
+            u32 local_mask = 0u;
+            u32 loc_pre_mask = 0u;
+            u32 ext_need_bio = 0u;
+            u32 ext_stp_done = 0u;
+            u32 ext_pre_mask = 0u;
+            i32 ext_tot0 = 0, ext_tot1 = 0, ext_tot2 = 0, ext_tot3 = 0;
+            i32 ext_apic0 = 0, ext_apic1 = 0, ext_apic2 = 0, ext_apic3 = 0;
 
-            u64 packed_src_l = 0ull;
-            u32 st_flags_mask = 0u;
-            u32 local_extra_mask = 0u;
-            u32 ext_need_mask = 0u;
-            u32 st0_qcnt = 0u;
-            u32 st0_ext_need = 0u;
-            i32 ext_tot[4] = {0, 0, 0, 0};
-            i32 ext_apic[4] = {0, 0, 0, 0};
-            bool has_st0 = (is_excitable && !is_sens && my_stripes > 0u && ss0 != INVALID_SLAB && ss0 < pool.max_syn_slabs);
-            u32 src_code0 = 0u, src_l0 = 0u;
-            bool st0_ext = false, st0_local = false, st0_loaded = false;
-
-            // Phase 2a: Discover connected source layers & cache compact 16-slot spike rings in shared memory
+            // Phase 2a: Parallel CTA source-layer discovery (ZERO serial DRAM chases in tid 0!)
             u64 my_src_mask = 0ull;
             if (is_excitable && !is_sens) {
-                for (u32 st = 0; st < my_stripes; ++st) {
+                for (u32 st = 0u; st < my_stripes; ++st) {
                     u32 ss = s_lss[st];
                     if (ss == INVALID_SLAB || ss >= pool.max_syn_slabs) { my_stripes = st; break; }
-                    u32 raw_sl = u32(pool.stripe_src_layer[u64(ss) * TISSUE_CELLS + tid]);
-                    u32 raw_c = raw_sl & 0x1fu;
-                    u32 sl_i = decode_src_layer(layer_idx, raw_c, num_layers);
-                    packed_src_l |= (u64(raw_c) << (st * 5u));
+                    u32 raw_sl = meta_get_st(meta0, meta1, meta2, st);
+                    u32 sl_i = decode_src_layer(layer_idx, raw_sl & 0x1fu, num_layers);
                     my_src_mask |= (1ull << sl_i);
-                    if (raw_sl & 0x20u) st_flags_mask |= (1u << st);
-                    if (raw_sl & 0x40u) st_flags_mask |= (1u << (st + 12u));
                 }
             }
             if (u32(my_src_mask) != 0u) atomic_or_gen_u32(&s_used_lo, u32(my_src_mask));
             if (u32(my_src_mask >> 32) != 0u) atomic_or_gen_u32(&s_used_hi, u32(my_src_mask >> 32));
             sync_block();
+            u64 um_ext = (u64(s_used_lo) | (u64(s_used_hi) << 32)) & ~(1ull << layer_idx);
+            if (tid < num_layers && ((um_ext & (1ull << tid)) != 0ull)) {
+                u32 zsl = s_cr_slabs[tid];
+                if (zsl != INVALID_SLAB && zsl < pool.max_layers && ld_nc_u8(pool.layer_active + zsl) != 0u) {
+                    if (tid < 32u) atomic_or_gen_u32(&s_act_lo, 1u << tid);
+                    else atomic_or_gen_u32(&s_act_hi, 1u << (tid - 32u));
+                }
+            }
+            sync_block();
             if (tid == 0u) {
-                u64 um = u64(s_used_lo) | (u64(s_used_hi) << 32);
                 s_l_slot[layer_idx] = 0u;
                 s_slot_z[0] = u8(layer_idx);
+                u64 spk_m = (s_loc_spk_any != 0u) ? (1ull << layer_idx) : 0ull;
+                u64 act_m = u64(s_act_lo) | (u64(s_act_hi) << 32);
                 u32 ns = 1u;
-                um &= ~(1ull << layer_idx);
-                while (um != 0ull && ns < MAX_SRC_SLOTS) {
-                    u32 zl = u32(__builtin_ctzll(um));
-                    um &= (um - 1ull);
-                    if (zl < num_layers) {
-                        s_l_slot[zl] = u8(ns);
-                        s_slot_z[ns] = u8(zl);
-                        ++ns;
-                    }
+                while (act_m != 0ull && ns < MAX_SRC_SLOTS) {
+                    u32 zl = u32(__builtin_ctzll(act_m));
+                    act_m &= (act_m - 1ull);
+                    s_l_slot[zl] = u8(ns);
+                    s_slot_z[ns] = u8(zl);
+                    spk_m |= (1ull << zl);
+                    ++ns;
                 }
                 s_n_slots = ns;
+                s_l_spk = spk_m;
             }
             sync_block();
             u32 n_src_slots = s_n_slots;
-            for (u32 sl_k = 0u; sl_k < n_src_slots; ++sl_k) {
+            u64 l_spk_mask = s_l_spk;
+            s_ring[tid] = my_exc ? u8(ring) : 0u;
+            for (u32 sl_k = 1u; sl_k < n_src_slots; ++sl_k) {
                 u32 zl = u32(s_slot_z[sl_k]);
                 u32 zsl = s_cr_slabs[zl];
-                u8 r_val = (zl == layer_idx)
-                               ? (my_exc ? u8(ring) : 0u)
-                               : ((zsl != INVALID_SLAB && zsl < pool.max_layers)
-                                      ? ld_nc_u8(pool.spike_ring + u64(zsl) * TISSUE_CELLS + tid)
-                                      : 0u);
-                s_src_rings[sl_k][tid] = r_val;
-                if (warp_ballot(r_val != 0u) && lane_id() == 0u) atomic_or_gen_u32(&s_l_spk[zl], 1u);
+                u32 zn = min_u32(layer_nact_cnt(ld_nc_u16(pool.layer_n_act + zsl)), MAX_C);
+                s_src_rings[sl_k][tid] = (tid < zn) ? ld_nc_u8(pool.spike_ring + u64(zsl) * TISSUE_CELLS + tid) : 0u;
             }
             sync_block();
 
-            // Phase 2b: Pre-integrate external stripes (100% uniform across all layers!)
-            if (is_excitable && !is_sens && has_st0) {
-                src_code0 = u32(packed_src_l & 31ull);
-                src_l0 = decode_src_layer(layer_idx, src_code0, num_layers);
-                st0_ext = (src_l0 != layer_idx && s_cr_slabs[src_l0] != INVALID_SLAB);
-                st0_local = !st0_ext;
-                if (st0_local || s_l_spk[src_l0] != 0u) {
-                    u64 sb0 = u64(ss0) * LAYER_SYN_QUADS;
-                    st0_loaded = true;
-                    #pragma unroll
-                    for (u32 g = 0; g < QUADS_PER_STRIPE; ++g) {
-                        u32 q0, q1, q2, q3;
-                        ld_syn_quad(pool.syn_slabs + sb0 + u64(g) * TISSUE_CELLS + tid, q0, q1, q2, q3);
-                        syn_reg[g * 4u + 0u] = q0; syn_reg[g * 4u + 1u] = q1;
-                        syn_reg[g * 4u + 2u] = q2; syn_reg[g * 4u + 3u] = q3;
-                        if ((q0 | q1 | q2 | q3) == 0u) break;
-                        st0_qcnt = g + 1u;
+            auto apply_bio = [&](u32 s, bool pre_hit, bool do_dec_rec) __attribute__((always_inline)) -> u32 {
+                if (s == 0u) return 0u;
+                i32 w = bfe_s32(s, 8u, 8u);
+                if (w == 0) return s;
+                bool pre_inh = (w < 0);
+                i32 elig = i32((s >> 16) & 0x7fu) - 64;
+                if (do_ltp && elig != 0) {
+                    i32 dw = 0;
+                    if (elig > 6 || elig < -6) {
+                        u32 rid = (s >> 27) & 3u;
+                        u32 lut = (rid == 0u) ? plast_lut0 : (rid == 1u ? plast_lut1 : (rid == 2u ? plast_lut2 : plast_lut3));
+                        i32 sq = (rid == 0u) ? sig_q0 : (rid == 1u ? sig_q1 : (rid == 2u ? sig_q2 : sig_q3));
+                        bool sig_act = (sq > 6 || sq < -6);
+                        u32 lidx = (elig > 0 ? 1u : 0u) | ((plat & 1u) << 1) | (sig_act ? 4u : 0u) |
+                                   ((sig_act ? (sq > 0) : (ema > target_ema)) ? 8u : 0u);
+                        u32 code = (lut >> (lidx << 1)) & 3u;
+                        dw = (code == 1u) ? 1 : ((code == 2u) ? -1 : 0);
+                        if (dw != 0) {
+                            i32 abs_w = (w < 0) ? -w : w;
+                            u32 pre = s & PRE_MASK;
+                            if (dw > 0 && abs_w > 34) dw = (((tick + pre) & 3u) == 0u && abs_w < 54) ? 1 : 0;
+                            else if (dw < 0 && abs_w < 10) dw = (((tick + pre) & 1u) == 0u) ? -1 : 0;
+                            i32 abs_sq = (sq < 0) ? -sq : sq;
+                            if (dw != 0 && (abs_sq > 24 || fast_plast) && abs_w < 32) dw += (dw > 0 ? 1 : -1);
+                            elig = 0;
+                        }
+                    }
+                    if (do_dec_rec) {
+                        if (elig > 0) elig -= slow_tau ? ((elig + 3) >> 2) : ((elig + 1) >> 1);
+                        else if (elig < 0) elig += slow_tau ? (((-elig) + 3) >> 2) : (((-elig) + 1) >> 1);
+                    }
+                    i32 signed_dw = pre_inh ? -dw : dw;
+                    if (signed_dw != 0) {
+                        i32 nw = pre_inh ? clamp_i32(w + signed_dw, -64, -2) : clamp_i32(w + signed_dw, 2, 64);
+                        if (nw != w) { w = nw; ++edit_acc; }
                     }
                 }
-                for (u32 st = 1u; st < my_stripes; ++st) {
-                    u32 src_code = u32((packed_src_l >> (st * 5u)) & 31ull);
+                u32 stp_cur = s >> 29;
+                u32 stp_nxt = stp_cur;
+                if (fast_plast && !pre_inh) {
+                    if (pre_hit) stp_nxt = min_u32(7u, stp_cur + 2u);
+                    else if (do_dec_rec && stp_cur > 2u) stp_nxt = (stp_cur > 3u) ? (stp_cur - 2u) : 2u;
+                } else {
+                    if (pre_hit) stp_nxt = (stp_cur > 1u) ? (stp_cur - 1u) : 1u;
+                    else if (do_dec_rec && stp_cur < 7u) stp_nxt = min_u32(7u, stp_cur + 2u);
+                }
+                return (s & 0x1f8000ffu) | (stp_nxt << 29) | ((u32(w) & 0xffu) << 8) | ((u32(elig + 64) & 0x7fu) << 16);
+            };
+            auto syn_flags = [&](u32 nw) __attribute__((always_inline)) -> u32 {
+                if (nw == 0u) return 0u;
+                bool pre_inh = bfe_s32(nw, 8u, 8u) < 0;
+                u32 rest_stp = (fast_plast && !pre_inh) ? 2u : 7u;
+                u32 dep_f = ((nw >> 29) != rest_stp) ? 0x40u : 0u;
+                i32 el = i32((nw >> 16) & 0x7fu) - 64;
+                u32 el_f = (el > 6 || el < -6) ? 0x20u : ((el != 0) ? 0x80u : 0u);
+                return el_f | dep_f;
+            };
+            bool sig_any = (sig_q0 > 6 || sig_q0 < -6 || sig_q1 > 6 || sig_q1 < -6 ||
+                            sig_q2 > 6 || sig_q2 < -6 || sig_q3 > 6 || sig_q3 < -6);
+
+            // Phase 2b: Fused External Pre-Integration + Unrolled 4-Way Silent-Quad Skip + Immediate Hot-Tag Expression!
+            if (is_excitable && !is_sens) {
+                for (u32 st = 0u; st < my_stripes; ++st) {
+                    u32 raw_sl = meta_get_st(meta0, meta1, meta2, st);
+                    u32 src_code = raw_sl & 0x1fu;
                     u32 src_l = decode_src_layer(layer_idx, src_code, num_layers);
                     if (src_l == layer_idx) {
-                        local_extra_mask |= (1u << st);
+                        local_mask |= (1u << st);
                     } else if (s_cr_slabs[src_l] != INVALID_SLAB) {
-                        if (s_l_spk[src_l] == 0u) {
-                            bool has_e = (st_flags_mask & (1u << st)) != 0u;
-                            bool has_d = (st_flags_mask & (1u << (st + 12u))) != 0u;
-                            if ((has_d && do_rec_tick) || (has_e && (do_dec_tick || sig_any))) ext_need_mask |= (1u << st);
+                        bool has_hot = (raw_sl & 0x20u) != 0u;
+                        bool has_d = (raw_sl & 0x40u) != 0u;
+                        bool has_tail = (raw_sl & 0x80u) != 0u;
+                        bool want_bio = (do_bio_tick && (has_d || (do_ltp && (has_hot || has_tail)))) ||
+                                        (do_ltp && has_hot && sig_any);
+                        if ((l_spk_mask & (1ull << src_l)) == 0ull) {
+                            if (want_bio) ext_need_bio |= (1u << st);
                             continue;
                         }
                         u32 src_slot = u32(s_l_slot[src_l]);
                         if (src_slot >= MAX_SRC_SLOTS) continue;
+                        const u8 *src_rp = s_src_rings[src_slot];
                         u64 sbase = u64(s_lss[st]) * LAYER_SYN_QUADS;
-                        u32 sq[4];
-                        u32 st_need = 0u;
-                        #pragma unroll
-                        for (u32 g = 0; g < QUADS_PER_STRIPE; ++g) {
-                            ld_syn_quad(pool.syn_slabs + sbase + u64(g) * TISSUE_CELLS + tid, sq[0], sq[1], sq[2], sq[3]);
-                            if ((sq[0] | sq[1] | sq[2] | sq[3]) == 0u) break;
-                            i32 br_b[4] = {0, 0, 0, 0};
-                            u32 br_hits = 0u;
-                            #pragma unroll
-                            for (u32 j = 0; j < 4u; ++j) {
-                                u32 s = sq[j];
-                                if (s == 0u) break;
-                                u32 pre = s & 0xffu;
-                                u32 delay = abl.zero_delays ? 3u : min_u32((s >> 23) & 7u, 4u);
-                                u32 win = (u32(s_src_rings[src_slot][pre]) >> delay) & 0x0fu;
-                                u32 elig_nz = (((s >> 16) & 0x7fu) ^ 64u);
-                                st_need |= win | ((do_dec_tick || sig_any) ? elig_nz : 0u) |
-                                           ((do_rec_tick && ((s >> 29) != (fast_plast ? 2u : 7u))) ? 1u : 0u);
-                                if (win != 0u) {
-                                    i32 sw_i = i32(i8(s >> 8));
-                                    i32 curr = sw_i * i32((s >> 29) + 2u);
-                                    bool is_ap = (s & 0x04000000u) != 0u;
+                        bool do_bio_st = want_bio;
+                        u32 st_had_pre = 0u;
+                        u32 st_new_f = do_bio_st ? 0u : (raw_sl & 0xe0u);
+                        #pragma nounroll
+                        for (u32 g = 0u; g < QUADS_PER_STRIPE; ++g) {
+                            u32 q0, q1, q2, q3;
+                            ld_syn_quad(pool.syn_slabs + sbase + syn_quad_idx(tid, g), q0, q1, q2, q3);
+                            if ((q0 | q1 | q2 | q3) == 0u) break;
+                            u32 w0 = q0 ? ((u32(src_rp[q0 & PRE_MASK]) >> (abl.zero_delays ? 3u : min_u32((q0 >> 23) & 7u, 4u))) & 0x0fu) : 0u;
+                            u32 w1 = q1 ? ((u32(src_rp[q1 & PRE_MASK]) >> (abl.zero_delays ? 3u : min_u32((q1 >> 23) & 7u, 4u))) & 0x0fu) : 0u;
+                            u32 w2 = q2 ? ((u32(src_rp[q2 & PRE_MASK]) >> (abl.zero_delays ? 3u : min_u32((q2 >> 23) & 7u, 4u))) & 0x0fu) : 0u;
+                            u32 w3 = q3 ? ((u32(src_rp[q3 & PRE_MASK]) >> (abl.zero_delays ? 3u : min_u32((q3 >> 23) & 7u, 4u))) & 0x0fu) : 0u;
+                            u32 w_any = w0 | w1 | w2 | w3;
+                            if (w_any == 0u && !do_bio_st) { if (q3 == 0u) break; continue; }
+
+                            u32 q_dirty = 0u;
+                            if (w_any != 0u) {
+                                st_had_pre |= w_any;
+                                i32 br0 = 0, br1 = 0, br2 = 0, br3 = 0;
+                                u32 br_hits = 0u;
+                                auto hit_ext = [&](u32 &q, u32 win) __attribute__((always_inline)) {
+                                    if (win == 0u) return;
+                                    i32 sw_i = i32(i8(q >> 8));
+                                    u32 stp_cur = q >> 29;
+                                    i32 curr = sw_i * i32(stp_cur + 2u);
+                                    bool is_ap = (q & 0x04000000u) != 0u;
                                     i32 ac = is_ap ? curr : 0;
                                     i32 bc = is_ap ? 0 : curr;
                                     if (!is_ap && sw_i > 0) ++br_hits;
-                                    if (win & 8u) { ext_tot[0] += bc; ext_apic[0] += ac; br_b[0] += bc; }
-                                    if (win & 4u) { ext_tot[1] += bc; ext_apic[1] += ac; br_b[1] += bc; }
-                                    if (win & 2u) { ext_tot[2] += bc; ext_apic[2] += ac; br_b[2] += bc; }
-                                    if (win & 1u) { ext_tot[3] += bc; ext_apic[3] += ac; br_b[3] += bc; }
+                                    if (win & 8u) { ext_tot0 += bc; ext_apic0 += ac; br0 += bc; }
+                                    if (win & 4u) { ext_tot1 += bc; ext_apic1 += ac; br1 += bc; }
+                                    if (win & 2u) { ext_tot2 += bc; ext_apic2 += ac; br2 += bc; }
+                                    if (win & 1u) { ext_tot3 += bc; ext_apic3 += ac; br3 += bc; }
+                                    if (!do_bio_st) {
+                                        bool pre_inh = (sw_i < 0);
+                                        u32 stp_nxt = (fast_plast && !pre_inh) ? min_u32(7u, stp_cur + 2u)
+                                                                               : ((stp_cur > 1u) ? (stp_cur - 1u) : 1u);
+                                        if (stp_nxt != stp_cur) {
+                                            q = (q & 0x1fffffffu) | (stp_nxt << 29);
+                                            q_dirty = 1u;
+                                            st_new_f |= 0x40u;
+                                        }
+                                    }
+                                };
+                                hit_ext(q0, w0); hit_ext(q1, w1); hit_ext(q2, w2); hit_ext(q3, w3);
+                                if (is_pyr && br_hits >= 2u) {
+                                    i32 br_sum = br0 + br1 + br2 + br3;
+                                    if (br_sum > 280) {
+                                        if (br0 > 0) ext_tot0 += (br0 >> 2);
+                                        if (br1 > 0) ext_tot1 += (br1 >> 2);
+                                        if (br2 > 0) ext_tot2 += (br2 >> 2);
+                                        if (br3 > 0) ext_tot3 += (br3 >> 2);
+                                    }
                                 }
                             }
-                            if (is_pyr && br_hits >= 2u) {
-                                i32 br_sum = br_b[0] + br_b[1] + br_b[2] + br_b[3];
-                                if (br_sum > 280) {
-                                    #pragma unroll
-                                    for (u32 sb = 0; sb < 4u; ++sb)
-                                        if (br_b[sb] > 0) ext_tot[sb] += (br_b[sb] >> 2);
+                            if (do_bio_st) {
+                                u32 wm = (w0 ? 1u : 0u) | (w1 ? 2u : 0u) | (w2 ? 4u : 0u) | (w3 ? 8u : 0u);
+                                #pragma nounroll
+                                for (u32 j = 0u; j < 4u; ++j) {
+                                    u32 cur = q0;
+                                    u32 nxt = apply_bio(cur, (wm & 1u) != 0u, do_bio_tick);
+                                    st_new_f |= syn_flags(nxt);
+                                    q_dirty |= (nxt ^ cur);
+                                    wm >>= 1;
+                                    q0 = q1; q1 = q2; q2 = q3; q3 = nxt;
                                 }
                             }
+                            if (q_dirty != 0u) st_syn_quad(pool.syn_slabs + sbase + syn_quad_idx(tid, g), q0, q1, q2, q3);
+                            if (q3 == 0u) break;
                         }
-                        if (st_need != 0u) ext_need_mask |= (1u << st);
-                    }
-                }
-            }
-            if (st0_ext) {
-                if (s_l_spk[src_l0] == 0u) {
-                    bool has_e0 = (st_flags_mask & 1u) != 0u;
-                    bool has_d0 = (st_flags_mask & (1u << 12)) != 0u;
-                    if ((has_d0 && do_rec_tick) || (has_e0 && (do_dec_tick || sig_any))) st0_ext_need = 1u;
-                } else {
-                    u32 src_slot0 = u32(s_l_slot[src_l0]);
-                    if (src_slot0 < MAX_SRC_SLOTS) {
-                        for (u32 g = 0; g < st0_qcnt; ++g) {
-                            i32 br_b[4] = {0, 0, 0, 0};
-                            u32 br_hits = 0u;
-                            #pragma unroll
-                            for (u32 j = 0; j < 4u; ++j) {
-                                u32 s = syn_reg[g * 4u + j];
-                                if (s == 0u) break;
-                                u32 pre = s & 0xffu;
-                                u32 delay = abl.zero_delays ? 3u : min_u32((s >> 23) & 7u, 4u);
-                                u32 win = (u32(s_src_rings[src_slot0][pre]) >> delay) & 0x0fu;
-                                u32 elig_nz = (((s >> 16) & 0x7fu) ^ 64u);
-                                st0_ext_need |= win | ((do_dec_tick || sig_any) ? elig_nz : 0u) |
-                                                ((do_rec_tick && ((s >> 29) != (fast_plast ? 2u : 7u))) ? 1u : 0u);
-                                if (win != 0u) {
-                                    i32 sw_i = i32(i8(s >> 8));
-                                    i32 curr = sw_i * i32((s >> 29) + 2u);
-                                    bool is_ap = (s & 0x04000000u) != 0u;
-                                    i32 ac = is_ap ? curr : 0;
-                                    i32 bc = is_ap ? 0 : curr;
-                                    if (!is_ap && sw_i > 0) ++br_hits;
-                                    if (win & 8u) { ext_tot[0] += bc; ext_apic[0] += ac; br_b[0] += bc; }
-                                    if (win & 4u) { ext_tot[1] += bc; ext_apic[1] += ac; br_b[1] += bc; }
-                                    if (win & 2u) { ext_tot[2] += bc; ext_apic[2] += ac; br_b[2] += bc; }
-                                    if (win & 1u) { ext_tot[3] += bc; ext_apic[3] += ac; br_b[3] += bc; }
-                                }
-                            }
-                            if (is_pyr && br_hits >= 2u) {
-                                i32 br_sum = br_b[0] + br_b[1] + br_b[2] + br_b[3];
-                                if (br_sum > 280) {
-                                    #pragma unroll
-                                    for (u32 sb = 0; sb < 4u; ++sb)
-                                        if (br_b[sb] > 0) ext_tot[sb] += (br_b[sb] >> 2);
-                                }
-                            }
-                        }
+                        ext_stp_done |= (1u << st);
+                        if (st_had_pre) ext_pre_mask |= (1u << st);
+                        u32 cur_b = (src_code & 0x1fu) | st_new_f;
+                        if (cur_b != raw_sl) { meta_set_st(meta0, meta1, meta2, st, cur_b); meta_dirty = true; }
                     }
                 }
             }
 
-            // Phase 2c: Bit-exact silent-layer fast-path (skips 4x substep barriers when quiet!)
-            u32 any_loc_spk = s_l_spk[layer_idx];
+            // Phase 2c: Bit-exact silent-layer fast-path + unrolled 4-way parallel local quad skip!
+            u32 any_loc_spk = s_loc_spk_any;
             bool my_layer_act = (sens_curr != 0) || (any_loc_spk != 0u) ||
-                                ((ext_tot[0] | ext_tot[1] | ext_tot[2] | ext_tot[3] |
-                                  ext_apic[0] | ext_apic[1] | ext_apic[2] | ext_apic[3]) != 0) ||
+                                ((ext_tot0 | ext_tot1 | ext_tot2 | ext_tot3 |
+                                  ext_apic0 | ext_apic1 | ext_apic2 | ext_apic3) != 0) ||
                                 (is_excitable && (plat != 0u || va >= apic_thresh - 160 || vs >= dyn_thresh - 120));
             if (warp_ballot(my_layer_act) && lane_id() == 0u) atomic_or_gen_u32(&s_layer_active, 1u);
             sync_block();
@@ -683,8 +1524,8 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
             u32 mod_spk_acc = 0u;
             if (s_layer_active == 0u) {
                 if (is_excitable) {
-                    #pragma unroll
-                    for (u32 sub = 0; sub < SUBSTEPS_PER_TICK; ++sub) {
+                    #pragma nounroll
+                    for (u32 sub = 0u; sub < SUBSTEPS_PER_TICK; ++sub) {
                         if (is_pyr) { va = clamp_i32(va - (va >> apic_leak_shift), -1500, 1500); plat = (va >= apic_thresh) ? 1u : 0u; }
                         if (refrac > 0u) { --refrac; vs = vs - (vs >> 2); }
                         else { vs = clamp_i32(vs - (vs >> soma_leak_shift) - i32(ua) * 3, -4000, 4000); }
@@ -694,64 +1535,48 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                     }
                 }
             } else {
-                // Uniform 1/sqrt(K) cable-conductance normalization so variable fan-in hubs stay well-scaled
                 i32 norm_num = clamp_i32(i32(256.0f * fast_rcp(fast_sqrt(float(my_exc_cnt) * (1.0f / 16.0f)))), 96, 256);
                 i32 apic_mask = abl.silence_apical ? 0 : -1;
 
-                for (u32 sub = 0; sub < SUBSTEPS_PER_TICK; ++sub) {
+                #pragma nounroll
+                for (u32 sub = 0u; sub < SUBSTEPS_PER_TICK; ++sub) {
                     s_ring[tid] = my_exc ? u8(ring) : 0u;
                     sync_block();
 
-                    i32 i_basal = ext_tot[sub];
-                    i32 i_apical = ext_apic[sub];
-                    if (is_excitable && !is_sens && any_loc_spk != 0u) {
-                        if (st0_local) {
-                            for (u32 g = 0; g < st0_qcnt; ++g) {
+                    i32 i_basal = (sub == 0u) ? ext_tot0 : (sub == 1u ? ext_tot1 : (sub == 2u ? ext_tot2 : ext_tot3));
+                    i32 i_apical = (sub == 0u) ? ext_apic0 : (sub == 1u ? ext_apic1 : (sub == 2u ? ext_apic2 : ext_apic3));
+                    if (is_excitable && !is_sens && any_loc_spk != 0u && local_mask != 0u) {
+                        u32 lm = local_mask;
+                        while (lm != 0u) {
+                            u32 st = u32(__builtin_ctz(lm));
+                            lm &= (lm - 1u);
+                            u64 sbase = u64(s_lss[st]) * LAYER_SYN_QUADS;
+                            #pragma nounroll
+                            for (u32 g = 0u; g < QUADS_PER_STRIPE; ++g) {
+                                u32 q0, q1, q2, q3;
+                                ld_syn_quad(pool.syn_slabs + sbase + syn_quad_idx(tid, g), q0, q1, q2, q3);
+                                if ((q0 | q1 | q2 | q3) == 0u) break;
+                                u32 h0 = q0 ? ((u32(s_ring[q0 & PRE_MASK]) >> (abl.zero_delays ? 3u : ((q0 >> 23) & 7u))) & 1u) : 0u;
+                                u32 h1 = q1 ? ((u32(s_ring[q1 & PRE_MASK]) >> (abl.zero_delays ? 3u : ((q1 >> 23) & 7u))) & 1u) : 0u;
+                                u32 h2 = q2 ? ((u32(s_ring[q2 & PRE_MASK]) >> (abl.zero_delays ? 3u : ((q2 >> 23) & 7u))) & 1u) : 0u;
+                                u32 h3 = q3 ? ((u32(s_ring[q3 & PRE_MASK]) >> (abl.zero_delays ? 3u : ((q3 >> 23) & 7u))) & 1u) : 0u;
+                                if ((h0 | h1 | h2 | h3) == 0u) { if (q3 == 0u) break; continue; }
+                                loc_pre_mask |= (1u << st);
                                 i32 br_b = 0;
                                 u32 br_hits = 0u;
-                                #pragma unroll
-                                for (u32 j = 0; j < 4u; ++j) {
-                                    u32 s = syn_reg[g * 4u + j];
-                                    if (s == 0u) break;
-                                    u32 pre = s & 0xffu;
-                                    u32 delay = abl.zero_delays ? 3u : ((s >> 23) & 7u);
-                                    if (((u32(s_ring[pre]) >> delay) & 1u) != 0u) {
-                                        i32 sw_i = i32(i8(s >> 8));
-                                        i32 curr = sw_i * i32((s >> 29) + 2u);
-                                        if (s & 0x04000000u) i_apical += curr;
-                                        else {
-                                            i_basal += curr;
-                                            if (sw_i > 0) { br_b += curr; ++br_hits; }
-                                        }
+                                auto hit_loc = [&](u32 q, u32 h) __attribute__((always_inline)) {
+                                    if (h == 0u) return;
+                                    i32 sw_i = i32(i8(q >> 8));
+                                    i32 curr = sw_i * i32((q >> 29) + 2u);
+                                    if (q & 0x04000000u) i_apical += curr;
+                                    else {
+                                        i_basal += curr;
+                                        if (sw_i > 0) { br_b += curr; ++br_hits; }
                                     }
-                                }
+                                };
+                                hit_loc(q0, h0); hit_loc(q1, h1); hit_loc(q2, h2); hit_loc(q3, h3);
                                 if (is_pyr && br_hits >= 2u && br_b > 280) i_basal += (br_b >> 2);
-                            }
-                        }
-                        if (local_extra_mask != 0u) {
-                            u32 lm = local_extra_mask;
-                            while (lm != 0u) {
-                                u32 st = u32(__builtin_ctz(lm));
-                                lm &= (lm - 1u);
-                                u64 sbase = u64(s_lss[st]) * LAYER_SYN_QUADS;
-                                u32 sq[4];
-                                #pragma unroll
-                                for (u32 g = 0; g < QUADS_PER_STRIPE; ++g) {
-                                    ld_syn_quad(pool.syn_slabs + sbase + u64(g) * TISSUE_CELLS + tid, sq[0], sq[1], sq[2], sq[3]);
-                                    if ((sq[0] | sq[1] | sq[2] | sq[3]) == 0u) break;
-                                    #pragma unroll
-                                    for (u32 j = 0; j < 4u; ++j) {
-                                        u32 s = sq[j];
-                                        if (s == 0u) break;
-                                        u32 pre = s & 0xffu;
-                                        u32 delay = abl.zero_delays ? 3u : ((s >> 23) & 7u);
-                                        if (((u32(s_ring[pre]) >> delay) & 1u) != 0u) {
-                                            i32 curr = i32(i8(s >> 8)) * i32((s >> 29) + 2u);
-                                            if (s & 0x04000000u) i_apical += curr;
-                                            else i_basal += curr;
-                                        }
-                                    }
-                                }
+                                if (q3 == 0u) break;
                             }
                         }
                     }
@@ -790,223 +1615,197 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                         ring = ((ring << 1) | fired) & 0xffu;
                         ema = (ema * 31u + (fired ? 255u : 0u)) >> 5;
                     }
-                    if (fired) any_loc_spk = 1u;
+                    if (warp_ballot(fired != 0u) && lane_id() == 0u) atomic_or_gen_u32(&s_loc_spk_any, 1u);
+                    sync_block();
+                    any_loc_spk = s_loc_spk_any;
                 }
             }
 
             // Phase 2d: Secrete internal diffusible signals from spiking TK_NEU_MOD cells (anonymous channels 0..3!)
             if (layer_has_mod && !abl.silence_neuromod && is_mod && mod_spk_acc > 0u) {
-                i32 sign_m = ((tid & 4u) != 0u) ? -1 : 1;
-                atomic_add_gen_u32(reinterpret_cast<u32 *>(&s_mod_ch[tid & 3u]), u32(sign_m * i32(mod_spk_acc)));
+                i32 sign_m = ((my_pos & 4u) != 0u) ? -1 : 1;
+                atomic_add_gen_u32(reinterpret_cast<u32 *>(&s_mod_ch[my_pos & 3u]), u32(sign_m * i32(mod_spk_acc)));
             }
             s_ring[tid] = my_exc ? u8(ring) : 0u;
             sync_block();
 
-            // Combine global + same-layer internal diffusible chemical channels (0..3)
             if (layer_has_mod && !abl.silence_neuromod) {
-                #pragma unroll
-                for (u32 c = 0; c < 4u; ++c) {
-                    sig_q[c] = clamp_i32(sig_q[c] + s_mod_ch[c] * 4, -64, 64);
-                }
-                sig_any = (sig_q[0] > 6 || sig_q[0] < -6 || sig_q[1] > 6 || sig_q[1] < -6 ||
-                           sig_q[2] > 6 || sig_q[2] < -6 || sig_q[3] > 6 || sig_q[3] < -6);
+                sig_q0 = clamp_i32(sig_q0 + s_mod_ch[0] * 4, -64, 64);
+                sig_q1 = clamp_i32(sig_q1 + s_mod_ch[1] * 4, -64, 64);
+                sig_q2 = clamp_i32(sig_q2 + s_mod_ch[2] * 4, -64, 64);
+                sig_q3 = clamp_i32(sig_q3 + s_mod_ch[3] * 4, -64, 64);
+                sig_any = (sig_q0 > 6 || sig_q0 < -6 || sig_q1 > 6 || sig_q1 < -6 ||
+                           sig_q2 > 6 || sig_q2 < -6 || sig_q3 > 6 || sig_q3 < -6);
             }
 
-            // Phase 2e: Universal Evolvable Local Plasticity LUT + Uniform STD/STF + Local Structural Sprouting!
-            if (is_excitable && !is_sens && has_st0) {
-                bool do_ltp = !abl.freeze_plasticity;
+            // Phase 2e: Ultra-Slim STDP Coincidence + Local STP + Immediate Hot-Tag Expression!
+            if (is_excitable && !is_sens && my_stripes > 0u) {
                 u32 post4 = ring & 0x0fu;
+                u32 post_c = post4 | (post4 << 1) | (post4 << 2);
+                u32 post_a = (post4 >> 1) | (post4 >> 2);
                 i32 e_inc = fast_plast ? (plat ? 18 : 12) : (plat ? 12 : 8);
-                u32 plast_lut0 = dna.plast_lut[0];
-                u32 plast_lut1 = dna.plast_lut[1];
-                u32 plast_lut2 = dna.plast_lut[2];
-                u32 plast_lut3 = dna.plast_lut[3];
+                i32 e_dec = fast_plast ? 8 : 5;
 
-                auto update_syn_word = [&](u32 s, u32 src_l) __attribute__((always_inline)) -> u32 {
-                    if (s == 0u) return 0u;
-                    i32 w = bfe_s32(s, 8u, 8u);
-                    if (w == 0) return s;
-                    u32 pre = s & 0xffu;
-                    bool is_ext_s = (src_l != layer_idx);
-                    u32 delay = abl.zero_delays ? 3u : (is_ext_s ? min_u32((s >> 23) & 7u, 4u) : ((s >> 23) & 7u));
-                    u32 s_sl = u32(s_l_slot[src_l]);
-                    u32 pre_r = (s_sl < MAX_SRC_SLOTS) ? u32(s_src_rings[s_sl][pre]) : 0u;
-                    u32 pre4 = (pre_r >> delay) & 0x0fu;
-                    u32 pre_rec = (pre4 != 0u) ? 1u : 0u;
-                    bool pre_inh = (w < 0);
-                    i32 elig = i32((s >> 16) & 0x7fu) - 64;
+                for (u32 st = 0u; st < my_stripes; ++st) {
+                    u32 raw_sl = meta_get_st(meta0, meta1, meta2, st);
+                    u32 src_code = raw_sl & 0x1fu;
+                    u32 src_l = decode_src_layer(layer_idx, src_code, num_layers);
+                    bool is_ext_st = (src_l != layer_idx && s_cr_slabs[src_l] != INVALID_SLAB);
+                    bool has_hot = (raw_sl & 0x20u) != 0u;
+                    bool has_d = (raw_sl & 0x40u) != 0u;
+                    bool has_tail = (raw_sl & 0x80u) != 0u;
+                    u32 mode = 0u;
+                    bool loc_bio = false;
+                    if (is_ext_st) {
+                        if ((ext_stp_done & (1u << st)) != 0u) {
+                            if (do_ltp && post4 != 0u && ((ext_pre_mask & (1u << st)) != 0u)) mode = 1u;
+                            else continue;
+                        } else if ((ext_need_bio & (1u << st)) != 0u) {
+                            mode = 2u;
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        bool loc_hit = ((loc_pre_mask & (1u << st)) != 0u) || (post4 != 0u && any_loc_spk != 0u);
+                        loc_bio = (do_bio_tick && (has_d || (do_ltp && (has_hot || has_tail)))) ||
+                                  (do_ltp && has_hot && sig_any);
+                        if (!loc_hit && !loc_bio) continue;
+                        mode = 3u;
+                    }
 
-                    if (do_ltp) {
-                        bool st_causal = (post4 != 0u) && ((pre4 & (post4 | (post4 << 1) | (post4 << 2))) != 0u);
-                        bool st_acausal = !st_causal && (post4 != 0u) && ((pre4 & ((post4 >> 1) | (post4 >> 2))) != 0u);
+                    u64 sbase = u64(s_lss[st]) * LAYER_SYN_QUADS;
+                    const u8 *rp = nullptr;
+                    if (mode == 1u) {
+                        u32 s_sl = u32(s_l_slot[src_l]);
+                        if (s_sl >= MAX_SRC_SLOTS) continue;
+                        rp = s_src_rings[s_sl];
+                    } else if (mode == 3u) {
+                        rp = s_ring;
+                    }
+                    u32 new_f = (mode == 1u || (mode == 3u && !loc_bio)) ? (raw_sl & 0xe0u) : 0u;
 
-                        i32 dw = 0;
-                        if (elig > 6 || elig < -6) {
-                            u32 rid = (s >> 27) & 3u;
-                            u32 lut = (rid == 0u) ? plast_lut0 : (rid == 1u ? plast_lut1 : (rid == 2u ? plast_lut2 : plast_lut3));
-                            i32 sq = sig_q[rid];
-                            bool sig_act = (sq > 6 || sq < -6);
-                            u32 lidx = (elig > 0 ? 1u : 0u) | ((plat & 1u) << 1) | (sig_act ? 4u : 0u) |
-                                       ((sig_act ? (sq > 0) : (ema > target_ema)) ? 8u : 0u);
-                            u32 code = (lut >> (lidx << 1)) & 3u;
-                            dw = (code == 1u) ? 1 : ((code == 2u) ? -1 : 0);
-                            if (dw != 0) {
-                                i32 abs_w = (w < 0) ? -w : w;
-                                // Universal physical receptor soft-bound saturation (van Rossum) + tag consumption!
-                                if (dw > 0 && abs_w > 34) dw = (((tick + pre) & 3u) == 0u && abs_w < 54) ? 1 : 0;
-                                else if (dw < 0 && abs_w < 10) dw = (((tick + pre) & 1u) == 0u) ? -1 : 0;
-                                i32 abs_sq = (sq < 0) ? -sq : sq;
-                                if (dw != 0 && (abs_sq > 24 || fast_plast) && abs_w < 32) dw += (dw > 0 ? 1 : -1);
-                                elig = 0; // Consume local CaMKII eligibility tag upon expression!
+                    #pragma nounroll
+                    for (u32 g = 0u; g < QUADS_PER_STRIPE; ++g) {
+                        u32 q0, q1, q2, q3;
+                        ld_syn_quad(pool.syn_slabs + sbase + syn_quad_idx(tid, g), q0, q1, q2, q3);
+                        if ((q0 | q1 | q2 | q3) == 0u) break;
+                        u32 q_dirty = 0u;
+                        if (mode == 1u) {
+                            auto stdp_bump = [&](u32 &q) __attribute__((always_inline)) {
+                                if (q == 0u) return;
+                                u32 pre = q & PRE_MASK;
+                                u32 delay = abl.zero_delays ? 3u : min_u32((q >> 23) & 7u, 4u);
+                                u32 pre4 = (u32(rp[pre]) >> delay) & 0x0fu;
+                                if (pre4 == 0u) return;
+                                i32 delta = ((pre4 & post_c) != 0u) ? e_inc : (((pre4 & post_a) != 0u) ? -e_dec : 0);
+                                if (delta != 0) {
+                                    i32 elig = clamp_i32(i32((q >> 16) & 0x7fu) - 64 + delta, -63, 63);
+                                    q = (q & 0xff80ffffu) | ((u32(elig + 64) & 0x7fu) << 16);
+                                    q_dirty = 1u;
+                                    if (elig > 6 || elig < -6) new_f |= 0x20u;
+                                    else if (elig != 0) new_f |= 0x80u;
+                                }
+                            };
+                            stdp_bump(q0); stdp_bump(q1); stdp_bump(q2); stdp_bump(q3);
+                        } else {
+                            #pragma nounroll
+                            for (u32 j = 0u; j < 4u; ++j) {
+                                u32 cur = q0;
+                                u32 nxt = cur;
+                                if (cur != 0u) {
+                                    if (mode == 2u) {
+                                        nxt = apply_bio(cur, false, do_bio_tick);
+                                        new_f |= syn_flags(nxt);
+                                    } else {
+                                        u32 pre = cur & PRE_MASK;
+                                        u32 delay = abl.zero_delays ? 3u : ((cur >> 23) & 7u);
+                                        u32 pre4 = (u32(rp[pre]) >> delay) & 0x0fu;
+                                        bool pre_hit = (pre4 != 0u);
+                                        if (loc_bio) {
+                                            nxt = apply_bio(cur, pre_hit, do_bio_tick);
+                                        } else if (pre_hit) {
+                                            bool pre_inh = bfe_s32(cur, 8u, 8u) < 0;
+                                            u32 stp_cur = cur >> 29;
+                                            u32 stp_nxt = (fast_plast && !pre_inh) ? min_u32(7u, stp_cur + 2u)
+                                                                                   : ((stp_cur > 1u) ? (stp_cur - 1u) : 1u);
+                                            if (stp_nxt != stp_cur) { nxt = (cur & 0x1fffffffu) | (stp_nxt << 29); new_f |= 0x40u; }
+                                        }
+                                        if (do_ltp && post4 != 0u && pre_hit) {
+                                            i32 delta = ((pre4 & post_c) != 0u) ? e_inc : (((pre4 & post_a) != 0u) ? -e_dec : 0);
+                                            if (delta != 0) {
+                                                i32 elig = clamp_i32(i32((nxt >> 16) & 0x7fu) - 64 + delta, -63, 63);
+                                                nxt = (nxt & 0xff80ffffu) | ((u32(elig + 64) & 0x7fu) << 16);
+                                                if (!loc_bio) {
+                                                    if (elig > 6 || elig < -6) new_f |= 0x20u;
+                                                    else if (elig != 0) new_f |= 0x80u;
+                                                }
+                                            }
+                                        }
+                                        if (loc_bio) new_f |= syn_flags(nxt);
+                                    }
+                                    q_dirty |= (nxt ^ cur);
+                                }
+                                q0 = q1; q1 = q2; q2 = q3; q3 = nxt;
                             }
                         }
-
-                        if (st_causal) elig = clamp_i32(elig + e_inc, -63, 63);
-                        else if (st_acausal) elig = clamp_i32(elig - (fast_plast ? 8 : 5), -63, 63);
-                        else if (do_dec_tick) {
-                            i32 sh = slow_tau ? 3 : 2;
-                            if (elig > 0) elig -= ((elig + ((1 << sh) - 1)) >> sh);
-                            else if (elig < 0) elig += (((-elig) + ((1 << sh) - 1)) >> sh);
-                        }
-
-                        i32 signed_dw = pre_inh ? -dw : dw;
-                        if (signed_dw != 0) {
-                            i32 nw = pre_inh ? clamp_i32(w + signed_dw, -64, -2) : clamp_i32(w + signed_dw, 2, 64);
-                            if (nw != w) { w = nw; ++edit_acc; }
-                        }
+                        if (q_dirty != 0u) st_syn_quad(pool.syn_slabs + sbase + syn_quad_idx(tid, g), q0, q1, q2, q3);
+                        if (q3 == 0u) break;
                     }
+                    u32 cur_b = (src_code & 0x1fu) | new_f;
+                    if (cur_b != raw_sl) { meta_set_st(meta0, meta1, meta2, st, cur_b); meta_dirty = true; }
+                }
 
-                    // Uniform Short-Term Plasticity: STF (fast_plast==1, excitatory) vs STD (default)!
-                    u32 stp_cur = s >> 29;
-                    u32 stp_nxt = stp_cur;
-                    if (fast_plast && !pre_inh) {
-                        if (pre_rec) stp_nxt = min_u32(7u, stp_cur + 2u);
-                        else if (do_dec_tick && stp_cur > 2u) stp_nxt = stp_cur - 1u;
-                    } else {
-                        if (pre_rec) stp_nxt = (stp_cur > 1u) ? (stp_cur - 1u) : 1u;
-                        else if (do_rec_tick && stp_cur < 7u) stp_nxt = stp_cur + 1u;
-                    }
-                    return (s & 0x1f8000ffu) | (stp_nxt << 29) | ((u32(w) & 0xffu) << 8) | ((u32(elig + 64) & 0x7fu) << 16);
-                };
-
-                auto syn_flags = [&](u32 nw) __attribute__((always_inline)) -> u32 {
-                    if (nw == 0u) return 0u;
-                    bool pre_inh = bfe_s32(nw, 8u, 8u) < 0;
-                    u32 rest_stp = (fast_plast && !pre_inh) ? 2u : 7u;
-                    u32 dep_f = ((nw >> 29) != rest_stp) ? 0x40u : 0u;
-                    return ((((nw >> 16) & 0x7fu) != 64u) ? 0x20u : 0u) | dep_f;
-                };
-
-                bool has_e0 = (st_flags_mask & 1u) != 0u;
-                bool has_d0 = (st_flags_mask & (1u << 12)) != 0u;
-                bool loc0_need = st0_local && (any_loc_spk != 0u || spk_acc != 0u || (has_d0 && do_rec_tick) ||
-                                               (do_ltp && has_e0 && (do_dec_tick || sig_any)) || (do_ltp && (tick & 63u) == 0u));
-                if (loc0_need || st0_ext_need != 0u) {
-                    u64 sb0 = u64(ss0) * LAYER_SYN_QUADS;
-                    u32 new_f0 = 0u;
-                    if (!st0_loaded) {
-                        #pragma unroll
-                        for (u32 g = 0; g < QUADS_PER_STRIPE; ++g) {
-                            u32 q0, q1, q2, q3;
-                            ld_syn_quad(pool.syn_slabs + sb0 + u64(g) * TISSUE_CELLS + tid, q0, q1, q2, q3);
-                            syn_reg[g * 4u + 0u] = q0; syn_reg[g * 4u + 1u] = q1;
-                            syn_reg[g * 4u + 2u] = q2; syn_reg[g * 4u + 3u] = q3;
-                            if ((q0 | q1 | q2 | q3) == 0u) break;
-                            st0_qcnt = g + 1u;
-                        }
-                    }
-                    for (u32 g = 0; g < st0_qcnt; ++g) {
-                        u32 o0 = syn_reg[g * 4u + 0u], o1 = syn_reg[g * 4u + 1u];
-                        u32 o2 = syn_reg[g * 4u + 2u], o3 = syn_reg[g * 4u + 3u];
-                        if ((o0 | o1 | o2 | o3) == 0u) break;
-                        u32 n0 = update_syn_word(o0, src_l0);
-                        u32 n1 = update_syn_word(o1, src_l0);
-                        u32 n2 = update_syn_word(o2, src_l0);
-                        u32 n3 = update_syn_word(o3, src_l0);
-                        new_f0 |= syn_flags(n0) | syn_flags(n1) | syn_flags(n2) | syn_flags(n3);
-                        syn_reg[g * 4u + 0u] = n0; syn_reg[g * 4u + 1u] = n1;
-                        syn_reg[g * 4u + 2u] = n2; syn_reg[g * 4u + 3u] = n3;
-                        if (((n0 ^ o0) | (n1 ^ o1) | (n2 ^ o2) | (n3 ^ o3)) != 0u) {
-                            st_syn_quad(pool.syn_slabs + sb0 + u64(g) * TISSUE_CELLS + tid, n0, n1, n2, n3);
-                        }
-                    }
-                    // Uniform local structural sprouting onto co-active tissue neighbors (any layer!)
-                    if (do_ltp && st0_local && post4 != 0u && ((tick & 63u) == 0u)) {
-                        u32 empty_slot = SYN_PER_STRIPE;
-                        u32 k_lim = st0_qcnt << 2;
-                        for (u32 k = 0; k < k_lim; ++k) {
-                            if (syn_reg[k] == 0u) { empty_slot = k; break; }
-                        }
-                        if (empty_slot == SYN_PER_STRIPE && st0_qcnt < QUADS_PER_STRIPE) {
-                            empty_slot = k_lim;
-                            syn_reg[empty_slot + 0u] = 0u; syn_reg[empty_slot + 1u] = 0u;
-                            syn_reg[empty_slot + 2u] = 0u; syn_reg[empty_slot + 3u] = 0u;
-                        }
-                        if (empty_slot < SYN_PER_STRIPE) {
-                            u32 cand = mix(tick * 2654435761u + tid * 31337u + layer_idx * 97u) & 255u;
-                            if (cand != tid && (s_ring[cand] & 0x0fu) != 0u) {
-                                u8 pt = s_tk[cand];
-                                bool pre_ok = is_eff ? (pt == TK_NEU_EXC) : (tk_is_sensor(pt) || tk_is_neuron(pt));
-                                if (pre_ok) {
+                if (do_ltp && local_mask != 0u && post4 != 0u && ((tick & 63u) == 0u) && n_act > 1u) {
+                    u32 cand = u32((u64(mix(tick * 2654435761u + my_pos * 31337u + layer_idx * 97u)) * u64(n_act)) >> 32);
+                    if (cand != tid && (s_ring[cand] & 0x0fu) != 0u) {
+                        u8 pt = s_tk[cand];
+                        bool pre_ok = is_eff ? (pt == TK_NEU_EXC) : (tk_is_sensor(pt) || tk_is_neuron(pt));
+                        if (pre_ok) {
+                            u32 sp_st = u32(__builtin_ctz(local_mask));
+                            u64 sp_base = u64(s_lss[sp_st]) * LAYER_SYN_QUADS;
+                            #pragma nounroll
+                            for (u32 g = 0u; g < QUADS_PER_STRIPE; ++g) {
+                                u32 q0, q1, q2, q3;
+                                ld_syn_quad(pool.syn_slabs + sp_base + syn_quad_idx(tid, g), q0, q1, q2, q3);
+                                u32 slot_j = (q0 == 0u) ? 0u : (q1 == 0u ? 1u : (q2 == 0u ? 2u : (q3 == 0u ? 3u : 4u)));
+                                if (slot_j < 4u) {
                                     bool pre_inh = tk_is_inhibitory(pt);
-                                    i32 ddx = i32(ux) - i32(cand & 15u);
-                                    i32 ddy = i32(uy) - i32(cand >> 4);
+                                    u32 c_pos = u32(ld_nc_u8(pool.layer_act_pos + nbase + cand));
+                                    i32 ddx = i32(ux) - i32(c_pos & 15u);
+                                    i32 ddy = i32(uy) - i32(c_pos >> 4);
                                     u32 delay = u32(clamp_i32(i32(fast_sqrt(float(ddx * ddx + ddy * ddy)) * 0.45f), 0, 7));
+                                    u32 empty_slot = (g << 2) | slot_j;
                                     u32 comp = (pt == TK_NEU_SST) ? 1u : (pt == TK_NEU_PV ? 0u : (empty_slot & 1u));
                                     u32 sp_stp = (fast_plast && !pre_inh) ? 2u : 6u;
-                                    syn_reg[empty_slot] = pack_synapse(cand, pre_inh ? -16 : 14, 0, delay, comp, (tid + empty_slot) & 3u, sp_stp);
-                                    u32 g = empty_slot >> 2;
-                                    st_syn_quad(pool.syn_slabs + sb0 + u64(g) * TISSUE_CELLS + tid,
-                                                syn_reg[g * 4u + 0u], syn_reg[g * 4u + 1u], syn_reg[g * 4u + 2u], syn_reg[g * 4u + 3u]);
-                                    new_f0 |= 0x40u;
+                                    u32 ns = pack_synapse(cand, pre_inh ? -16 : 14, 0, delay, comp, (my_pos + empty_slot) & 3u, sp_stp);
+                                    if (slot_j == 0u) q0 = ns;
+                                    else if (slot_j == 1u) q1 = ns;
+                                    else if (slot_j == 2u) q2 = ns;
+                                    else q3 = ns;
+                                    st_syn_quad(pool.syn_slabs + sp_base + syn_quad_idx(tid, g), q0, q1, q2, q3);
+                                    u32 raw_sp = meta_get_st(meta0, meta1, meta2, sp_st);
+                                    if ((raw_sp & 0x40u) == 0u) { meta_set_st(meta0, meta1, meta2, sp_st, raw_sp | 0x40u); meta_dirty = true; }
                                     ++rewire_acc;
+                                    break;
                                 }
                             }
                         }
                     }
-                    u32 old_f0 = (has_e0 ? 0x20u : 0u) | (has_d0 ? 0x40u : 0u);
-                    if (new_f0 != old_f0) pool.stripe_src_layer[u64(ss0) * TISSUE_CELLS + tid] = u8((src_code0 & 0x1fu) | new_f0);
-                }
-
-                for (u32 st = 1u; st < my_stripes; ++st) {
-                    u32 src_code = u32((packed_src_l >> (st * 5u)) & 31ull);
-                    u32 src_l = decode_src_layer(layer_idx, src_code, num_layers);
-                    bool is_ext_st = (src_l != layer_idx && s_cr_slabs[src_l] != INVALID_SLAB);
-                    bool has_e = (st_flags_mask & (1u << st)) != 0u;
-                    bool has_d = (st_flags_mask & (1u << (st + 12u))) != 0u;
-                    if (is_ext_st && ((ext_need_mask & (1u << st)) == 0u)) continue;
-                    if (!is_ext_st && any_loc_spk == 0u && spk_acc == 0u &&
-                        !(has_d && do_rec_tick) && !(do_ltp && has_e && (do_dec_tick || sig_any))) continue;
-                    u32 ss = s_lss[st];
-                    u64 sbase = u64(ss) * LAYER_SYN_QUADS;
-                    u32 new_f = 0u;
-                    #pragma unroll
-                    for (u32 g = 0; g < QUADS_PER_STRIPE; ++g) {
-                        u32 o0, o1, o2, o3;
-                        ld_syn_quad(pool.syn_slabs + sbase + u64(g) * TISSUE_CELLS + tid, o0, o1, o2, o3);
-                        if ((o0 | o1 | o2 | o3) == 0u) break;
-                        u32 n0 = update_syn_word(o0, src_l);
-                        u32 n1 = update_syn_word(o1, src_l);
-                        u32 n2 = update_syn_word(o2, src_l);
-                        u32 n3 = update_syn_word(o3, src_l);
-                        new_f |= syn_flags(n0) | syn_flags(n1) | syn_flags(n2) | syn_flags(n3);
-                        if (((n0 ^ o0) | (n1 ^ o1) | (n2 ^ o2) | (n3 ^ o3)) != 0u) {
-                            st_syn_quad(pool.syn_slabs + sbase + u64(g) * TISSUE_CELLS + tid, n0, n1, n2, n3);
-                        }
-                    }
-                    u32 old_f = (has_e ? 0x20u : 0u) | (has_d ? 0x40u : 0u);
-                    if (new_f != old_f) pool.stripe_src_layer[u64(ss) * TISSUE_CELLS + tid] = u8((src_code & 0x1fu) | new_f);
                 }
             }
+            if (meta_dirty) st_syn_quad(pool.cell_stripe_meta + nbase + tid, meta0, meta1, meta2, meta3);
         }
 
         if (my_exc) {
             pool.neurons[nbase + tid] = pack_neuron(vs, va, ua, ring, ema, tk, refrac, plat, slow_tau, fast_plast);
         }
-        pool.spike_ring_next[nbase + tid] = my_exc ? u8(ring) : 0u;
+        if (in_act) {
+            pool.spike_ring_next[nbase + tid] = my_exc ? u8(ring) : 0u;
+        }
+        if (warp_ballot(my_exc && ring != 0u) && lane_id() == 0u) atomic_or_gen_u32(&s_next_active, 1u);
 
-        // 3. DIRECT PHYSICAL EFFECTOR TRANSDUCTION ON OUTER BODY SURFACE (z == 0 — Zero Glottic/Air-Sac Hacks!)
-        if (layer_idx == 0u && tk_is_effector(u8(tk))) {
+        // 3. DIRECT PHYSICAL EFFECTOR TRANSDUCTION ON OUTER BODY SURFACE (z == 0)
+        if (layer_idx == 0u && my_exc && tk_is_effector(u8(tk))) {
             u32 n_spk = popc_u32(ring & 0x0fu);
             float m_act = float(n_spk) * 0.25f;
             if (tk == TK_GLAND) {
@@ -1056,9 +1855,10 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
         sync_block();
 
         if (tid == 0u) {
+            pool.layer_active_next[slab] = (s_next_active != 0u) ? 1u : 0u;
             u32 tot_spk = 0u, tot_ed = 0u, tot_rw = 0u, tot_exc_l = 0u;
             #pragma unroll
-            for (u32 w = 0; w < 8u; ++w) {
+            for (u32 w = 0u; w < N_WARPS; ++w) {
                 tot_spk += s_warp_spk[w];
                 if (!abl.freeze_plasticity) {
                     tot_ed += s_warp_ed[w];
@@ -1066,12 +1866,12 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                 }
                 tot_exc_l += (s_warp_rw[w] >> 16);
             }
-            atomic_add_u64(&cr.spikes_total, u64(tot_spk));
+            if (tot_spk) atomic_add_u64(&cr.spikes_total, u64(tot_spk));
             if (tot_ed) atomic_add_u32(&cr.plast_edits, tot_ed);
             if (tot_rw) atomic_add_u32(&cr.syn_rewires, tot_rw);
             if (layer_has_mod && !abl.silence_neuromod) {
                 #pragma unroll
-                for (u32 c = 0; c < 4u; ++c) {
+                for (u32 c = 0u; c < 4u; ++c) {
                     if (s_mod_ch[c] != 0) {
                         atomic_add_f32(&cr.chem_sig[c], clampf(float(s_mod_ch[c]) * 0.06f, -0.35f, 0.35f));
                     }
@@ -1079,40 +1879,41 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
             }
 
             // Uniform physical spike metabolic cost + Na+/K+-ATPase excitotoxicity above >2.5 spk/cell/tick
-            u32 healthy_cap = max_u32(32u, (tot_exc_l * 5u) >> 1);
-            float seizure_pen = (tot_spk > healthy_cap) ? (0.0010f * float(tot_spk - healthy_cap)) : 0.0f;
-            atomic_add_f32(&cr.atp, -(0.000018f * float(tot_spk) + seizure_pen));
+            if (tot_spk) {
+                u32 healthy_cap = max_u32(32u, (tot_exc_l * 5u) >> 1);
+                float seizure_pen = (tot_spk > healthy_cap) ? (0.0010f * float(tot_spk - healthy_cap)) : 0.0f;
+                atomic_add_f32(&cr.atp, -(0.000018f * float(tot_spk) + seizure_pen));
+            }
 
             if (layer_idx == 0u) {
-                float nm = float(max_u32(1u, u32(bp.counts[TK_MUSCLE])));
-                float nl = float(max_u32(1u, u32(bp.counts[TK_GLAND])));
+                float inv_nm = fast_rcp(float(max_u32(1u, u32(bp.counts[TK_MUSCLE]))));
+                float inv_nl = fast_rcp(float(max_u32(1u, u32(bp.counts[TK_GLAND]))));
                 u32 *eu = reinterpret_cast<u32 *>(s_eff);
                 i32 *ei = reinterpret_cast<i32 *>(s_eff);
-                float ng_d = float(max_u32(1u, eu[13]));
-                float ng_b = float(max_u32(1u, eu[14]));
-                float ng_e = float(max_u32(1u, eu[15]));
-                cr.mot_thrust = clampf(float(eu[0]) / (100.0f * nm), 0.0f, 1.0f);
-                cr.mot_turn = clampf(float(ei[1]) / (45.0f * nm), -1.0f, 1.0f);
-                cr.mot_dig = clampf(float(eu[2]) / (85.0f * ng_d), 0.0f, 1.0f);
-                cr.mot_build = clampf(float(eu[3]) / (85.0f * ng_b), 0.0f, 1.0f);
-                cr.mot_eat = clampf(float(eu[4]) / (75.0f * ng_e), 0.0f, 1.0f);
-                cr.mot_catalyze = clampf(float(eu[5]) / (85.0f * nl), 0.0f, 1.0f);
-                float nf0 = float(max_u32(1u, eu[10]));
-                float nf1 = float(max_u32(1u, eu[11]));
-                float nf2 = float(max_u32(1u, eu[12]));
-                cr.mot_vocal0 = clampf(float(eu[6]) / (95.0f * nf0), 0.0f, 1.0f);
-                cr.mot_vocal1 = clampf(float(eu[7]) / (95.0f * nf1), 0.0f, 1.0f);
-                cr.mot_vocal2 = clampf(float(eu[9]) / (95.0f * nf2), 0.0f, 1.0f);
-                cr.mot_secrete = clampf(float(eu[8]) / (85.0f * nl), 0.0f, 1.0f);
+                cr.mot_thrust = clampf(float(eu[0]) * (0.01f * inv_nm), 0.0f, 1.0f);
+                cr.mot_turn = clampf(float(ei[1]) * ((1.0f / 45.0f) * inv_nm), -1.0f, 1.0f);
+                cr.mot_dig = clampf(float(eu[2]) * ((1.0f / 85.0f) * fast_rcp(float(max_u32(1u, eu[13])))), 0.0f, 1.0f);
+                cr.mot_build = clampf(float(eu[3]) * ((1.0f / 85.0f) * fast_rcp(float(max_u32(1u, eu[14])))), 0.0f, 1.0f);
+                cr.mot_eat = clampf(float(eu[4]) * ((1.0f / 75.0f) * fast_rcp(float(max_u32(1u, eu[15])))), 0.0f, 1.0f);
+                cr.mot_catalyze = clampf(float(eu[5]) * ((1.0f / 85.0f) * inv_nl), 0.0f, 1.0f);
+                cr.mot_vocal0 = clampf(float(eu[6]) * ((1.0f / 95.0f) * fast_rcp(float(max_u32(1u, eu[10])))), 0.0f, 1.0f);
+                cr.mot_vocal1 = clampf(float(eu[7]) * ((1.0f / 95.0f) * fast_rcp(float(max_u32(1u, eu[11])))), 0.0f, 1.0f);
+                cr.mot_vocal2 = clampf(float(eu[9]) * ((1.0f / 95.0f) * fast_rcp(float(max_u32(1u, eu[12])))), 0.0f, 1.0f);
+                cr.mot_secrete = clampf(float(eu[8]) * ((1.0f / 85.0f) * inv_nl), 0.0f, 1.0f);
             }
-            if (ctr) {
-                if (tot_spk) atomic_add_u64(&ctr->total_spikes, u64(tot_spk));
-                if (tot_ed) atomic_add_u64(&ctr->total_edits, u64(tot_ed));
-                if (tot_rw) atomic_add_u32(&ctr->total_rewires, tot_rw);
-                if (cr.age < 120u && tot_ed > 0u) atomic_add_u32(&ctr->total_imprint_edits, tot_ed);
-            }
+            g_spk += u64(tot_spk);
+            g_ed += u64(tot_ed);
+            g_rw += tot_rw;
+            if (cr.age < 120u) g_imp += tot_ed;
         }
         sync_block();
+    }
+
+    if (ctr && tid == 0u) {
+        if (g_spk) atomic_add_u64(&ctr->total_spikes, g_spk);
+        if (g_ed) atomic_add_u64(&ctr->total_edits, g_ed);
+        if (g_rw) atomic_add_u32(&ctr->total_rewires, g_rw);
+        if (g_imp) atomic_add_u32(&ctr->total_imprint_edits, g_imp);
     }
 }
 
@@ -1346,14 +2147,17 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                     u32 expect = u32(OBJ_PREY) | (u32(INVALID_OBJ) << 16);
                     u32 want_n = u32(OBJ_NONE) | (u32(INVALID_OBJ) << 16);
                     if (can_catch && atomic_cas_u32(reinterpret_cast<u32 *>(&ob.kind), expect, want_n) == expect) {
-                        // Seasonal edible vs neurotoxic daytime prey morphs (distinguishable by TK_EYE color vision!)
-                        // Pitch-dark nocturnal prey are deep-water non-toxic prey hunted strictly by TK_EAR + v1 sonar!
-                        u32 bloom_phase = (((tick + 80u) / 180u) ^ abl.shift_chemistry) & 1u;
+                        // Hemispheric seasonal edible vs lethal neurotoxic daytime prey morphs (same hemisphere phase as reefs!)
+                        // Sunlit pelagic prey carry richer solar-chain calories (96 ATP) vs nocturnal deep-water prey (64 ATP)!
+                        u32 p_season = (abl.challenge_tier >= 2u) ? (tick / 95u) : (tick / 160u);
+                        u32 p_hemi = (abl.challenge_tier >= 2u) ? (((u32(ix) >> (SY - 1u)) ^ (u32(iy) >> (SY - 1u))) & 1u) : 0u;
+                        u32 bloom_phase = (p_season ^ p_hemi ^ abl.shift_chemistry) & 1u;
                         bool prey_is_warm = ((ob.flags & 8u) == 0u);
                         bool dark_hunt = (wb.light[idx] < 0.14f);
                         bool prey_edible = (abl.challenge_tier == 0u) || dark_hunt || (prey_is_warm == (bloom_phase == 0u));
                         if (prey_edible) {
-                            float gain = ob.energy * digest_mul;
+                            float raw_e = dark_hunt ? 64.0f : ((wb.light[idx] >= 0.24f) ? 96.0f : ob.energy);
+                            float gain = raw_e * digest_mul;
                             cr.atp += gain; cr.energy_gained += gain;
                             ++cr.food_events;
                             if (ctr) {
@@ -1394,7 +2198,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                         tool_lev = 0.95f + (float(tl.hardness) + float(tl.sharpness)) * (1.0f / 150.0f) + float(tl.bond_count) * 0.65f;
                     }
                     bool coop_allies = (wb.cell_occ[idx] + wb.cell_occ[fidx] >= 2u);
-                    float dmg = has_tool ? (tool_lev + 0.35f * bp.grasp_power)
+                    float dmg = has_tool ? ((tool_lev + 0.35f * bp.grasp_power) * (coop_allies ? 1.35f : 1.0f))
                                          : (ob.kind == OBJ_MEGAPOD
                                                 ? (coop_allies ? (0.80f + 0.35f * bp.grasp_power) : 0.02f)
                                                 : (coop_allies ? 0.50f : 0.12f));
@@ -1680,8 +2484,8 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
     }
 
     // 7. Pure Physical 3-Band Acoustic Emission & Passive Communication Telemetry (ZERO Hardcoded Semantics!)
-    // Honest physical metabolic emission cost (0.032 ATP, 4-tick cooldown) + predator eavesdropping prunes meaningless static!
-    if (bp.gland_power > 0.1f && (cr.last_vocal_tick == 0u || tick >= cr.last_vocal_tick + 4u) &&
+    // Honest physical metabolic emission cost (0.048 ATP, 5-tick refractory) + predator eavesdropping prunes idle chatter!
+    if (bp.gland_power > 0.1f && (cr.last_vocal_tick == 0u || tick >= cr.last_vocal_tick + 5u) &&
         (cr.mot_vocal0 > 0.24f || cr.mot_vocal1 > 0.24f || cr.mot_vocal2 > 0.24f)) {
         float res = (wb.material[fidx] == MAT_POLYMER || near_wall) ? 1.50f : 1.0f;
         u32 dom_b = 0u;
@@ -1693,7 +2497,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
             if (dom_b == 0u) atomic_add_f32(&wb.acoust_v0[idx], amp);
             else if (dom_b == 1u) atomic_add_f32(&wb.acoust_v1[idx], amp);
             else atomic_add_f32(&wb.acoust_v2[idx], amp);
-            cr.atp -= 0.032f * dom_v;
+            cr.atp -= 0.048f * dom_v;
             ++cr.vocal_pulses;
 
             // Passive scientific telemetry for measuring emergent context-linked vocalization
@@ -1779,6 +2583,9 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                     if (ss != INVALID_SLAB && ss < pool.max_syn_slabs) free_slab(pool.syn_bitmap, ss);
                     pool.layer_syn_slabs[u64(sl) * MAX_STRIPES_PER_LAYER + st] = INVALID_SLAB;
                 }
+                pool.layer_n_act[sl] = 0u;
+                pool.layer_active[sl] = 0u;
+                pool.layer_active_next[sl] = 0u;
                 membar_gl();
                 free_slab(pool.layer_bitmap, sl);
             }
@@ -1819,7 +2626,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
         return;
     }
 
-    // 11. Natural Selection Reproduction with Real Developmental Maturity (aligned to age==120 maturation!) & Honest Gestational Cost!
+    // 11. Natural Selection Reproduction with Real K-Selected Maturity (age >= 100 -> outlives a 95t seasonal reversal!)
     float repro_thresh = 24.0f + 0.06f * bp.mass + float(dna.bio_params[10] & 15) * 0.25f;
     u32 rng = mix(seed ^ (tick * 0x9e3779b9u) ^ (cid * 0x85ebca6bu));
     bool wants_birth = abl.drift_mode
@@ -1843,41 +2650,49 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                 u32 sl0 = alloc_slab(pool.layer_bitmap, pool.max_layers, rng + slot * 13u);
                 if (sl0 == INVALID_SLAB) { creatures[slot].alive = 0u; break; }
 
-                GenesisDNA child_dna = mutate_dna(dnas[cid], dnas[mate], mix(rng ^ slot), do_cross);
-                dnas[slot] = child_dna;
+                mutate_dna_into(dnas[slot], dnas[cid], dnas[mate], mix(rng ^ slot), do_cross);
 
-                CreatureState child{};
-                for (u32 z = 0; z < MAX_LAYERS_PER_CREATURE; ++z) child.layer_slabs[z] = INVALID_SLAB;
-                child.layer_slabs[0] = sl0;
-                child.num_layers = 1u;
-                child.carried_obj = INVALID_OBJ;
-                child.growth_stage = 0u;
-                child.prev_vocal_band = 3u;
-                child.prev_vocal_age = 255u;
+                // Direct in-place CreatureState init (ZERO 400 B stack struct copy — kills loc=255 in body_ecology!)
+                CreatureState &child = creatures[slot];
                 float off_ang = rand_unit(rng) * 6.2831853f;
-                child.x = cr.x + fast_cos(off_ang) * 2.4f;
-                child.y = cr.y + fast_sin(off_ang) * 2.4f;
-                if (child.x < 0.0f) child.x += WF;
-                if (child.x >= WF) child.x -= WF;
-                if (child.y < 0.0f) child.y += HF;
-                if (child.y >= HF) child.y -= HF;
-                child.theta = off_ang;
+                float cx = cr.x + fast_cos(off_ang) * 2.4f;
+                float cy = cr.y + fast_sin(off_ang) * 2.4f;
+                if (cx < 0.0f) cx += WF;
+                if (cx >= WF) cx -= WF;
+                if (cy < 0.0f) cy += HF;
+                if (cy >= HF) cy -= HF;
                 float share = cr.atp * 0.45f;
                 cr.atp -= share;
                 cr.prev_atp = cr.atp;
-                child.atp = share;
-                child.prev_atp = share;
-                child.hp = 100.0f;
-                child.prev_hp = 100.0f;
-                child.body_temp = env_temp;
+                child.x = cx; child.y = cy;
+                child.vx = 0.0f; child.vy = 0.0f;
+                child.theta = off_ang; child.omega = 0.0f;
+                child.atp = share; child.hp = 100.0f; child.body_temp = env_temp;
+                child.carry_soil = 0.0f; child.carry_a = 0.0f; child.carry_b = 0.0f; child.carry_c = 0.0f;
+                child.prev_atp = share; child.prev_hp = 100.0f;
+                child.last_d_atp = 0.0f; child.last_d_hp = 0.0f;
+                child.chem_sig[0] = 0.0f; child.chem_sig[1] = 0.0f; child.chem_sig[2] = 0.0f; child.chem_sig[3] = 0.0f;
+                child.mot_thrust = 0.0f; child.mot_turn = 0.0f; child.mot_dig = 0.0f; child.mot_build = 0.0f;
+                child.mot_eat = 0.0f; child.mot_catalyze = 0.0f;
+                child.mot_vocal0 = 0.0f; child.mot_vocal1 = 0.0f; child.mot_vocal2 = 0.0f; child.mot_secrete = 0.0f;
+                child.age = 0u;
                 child.generation = cr.generation + 1u;
-                child.lineage_id = (child_dna.num_rules != dnas[cid].num_rules || child_dna.max_layers_gene != dnas[cid].max_layers_gene)
+                child.lineage_id = (dnas[slot].num_rules != dnas[cid].num_rules || dnas[slot].max_layers_gene != dnas[cid].max_layers_gene)
                                        ? mix(cr.lineage_id ^ tick ^ slot) : cr.lineage_id;
-                child.alive = 2u;
-                creatures[slot] = child;
+                child.offspring = 0u; child.tiles_dug = 0u; child.tiles_built = 0u; child.chem_synth = 0u;
+                child.vocal_pulses = 0u; child.food_events = 0u; child.bites_landed = 0u; child.energy_shared = 0u;
+                child.plast_edits = 0u; child.syn_rewires = 0u; child.spikes_total = 0ull;
+                child.energy_gained = 0.0f; child.last_heard_theta = 0.0f;
+                child.last_heard_tick = 0u; child.resp_heard_tick = 0u; child.last_vocal_tick = 0u;
+                child.last_vocal_band = 0u; child.last_heard_band = 0u;
+                child.prev_vocal_band = 3u; child.prev_vocal_age = 255u;
+                child.num_layers = 1u; child.carried_obj = INVALID_OBJ;
+                child.growth_stage = 0u; child.last_action_code = 0u;
+                child.layer_slabs[0] = sl0;
+                for (u32 z = 1u; z < MAX_LAYERS_PER_CREATURE; ++z) child.layer_slabs[z] = INVALID_SLAB;
                 needs_dev[slot] = 1u;
                 membar_gl();
-                atomic_exch_u32(&creatures[slot].alive, 1u);
+                atomic_exch_u32(&child.alive, 3u); // Gestating embryo -> hatched in parallel dev wave!
                 ++cr.offspring;
                 if (ctr) atomic_add_u32(&ctr->births, 1u);
                 break;
