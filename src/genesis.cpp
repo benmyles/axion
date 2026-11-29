@@ -464,11 +464,10 @@ struct GenesisGpu {
         s.d.check(s.d.stream_wait_event(stream_dense, ev_wl_done, 0u), "wait wl dense");
 
         void *args[]{&d_dnas.ptr, &d_bodies.ptr, &d_creatures.ptr, &wb, &pool, &d_counters.ptr, &tick, &abl};
-        // LPT 3-stream concurrent launch: heavy dense FIRST (104 CTAs = 4/SM) -> medium b64 SECOND (416 CTAs = 16/SM) -> fine-grained warp THIRD (104 CTAs)!
+        // True LPT 3-stream concurrent launch: heavy dense FIRST on nullptr (0-delay) -> b64 -> fine-grained warp tail-filler!
         u32 brain_blocks = std::min<u32>(max_layers, 104u);
-        s.d.check(s.d.launch(fn_brain_step, brain_blocks, 1, 1, TISSUE_CELLS, 1, 1, 0, stream_dense, args, nullptr),
+        s.d.check(s.d.launch(fn_brain_step, brain_blocks, 1, 1, TISSUE_CELLS, 1, 1, 0, nullptr, args, nullptr),
                   "genesis brain step");
-        s.d.check(s.d.record(ev_dense_done, stream_dense), "rec dense");
 
         u32 b64_blocks = std::min<u32>(max_layers, 416u);
         s.d.check(s.d.launch(fn_brain_step_64, b64_blocks, 1, 1, 64, 1, 1, 0, stream_b64, args, nullptr),
@@ -476,11 +475,12 @@ struct GenesisGpu {
         s.d.check(s.d.record(ev_b64_done, stream_b64), "rec b64");
 
         u32 warp_blocks = std::min<u32>((max_layers + 7u) / 8u, 104u);
-        s.d.check(s.d.launch(fn_brain_step_warp, warp_blocks, 1, 1, TISSUE_CELLS, 1, 1, 0, nullptr, args, nullptr),
+        s.d.check(s.d.launch(fn_brain_step_warp, warp_blocks, 1, 1, TISSUE_CELLS, 1, 1, 0, stream_dense, args, nullptr),
                   "genesis brain step warp");
+        s.d.check(s.d.record(ev_dense_done, stream_dense), "rec warp");
 
         s.d.check(s.d.stream_wait_event(nullptr, ev_b64_done, 0u), "join b64");
-        s.d.check(s.d.stream_wait_event(nullptr, ev_dense_done, 0u), "join dense");
+        s.d.check(s.d.stream_wait_event(nullptr, ev_dense_done, 0u), "join warp");
         std::swap(pool.spike_ring, pool.spike_ring_next);
         std::swap(pool.layer_active, pool.layer_active_next);
         maybe_sync("sync brain_step");
@@ -1274,16 +1274,16 @@ int run_bench(Session &s, u32 pop_n, u32 substeps, u32 repeats, u32 world_size =
                 s.d.check(s.d.stream_wait_event(gpu.stream_dense, gpu.ev_wl_done, 0u), "wbd");
                 void *bargs[]{&gpu.d_dnas.ptr, &gpu.d_bodies.ptr, &gpu.d_creatures.ptr, &gpu.wb, &gpu.pool, &gpu.d_counters.ptr, &tk, &abl};
                 u32 brain_blocks = std::min<u32>(gpu.max_layers, 104u);
-                s.d.check(s.d.launch(gpu.fn_brain_step, brain_blocks, 1, 1, TISSUE_CELLS, 1, 1, 0, gpu.stream_dense, bargs, nullptr), "bbd");
-                s.d.check(s.d.record(s2d, gpu.stream_dense), "k2d");
+                s.d.check(s.d.launch(gpu.fn_brain_step, brain_blocks, 1, 1, TISSUE_CELLS, 1, 1, 0, nullptr, bargs, nullptr), "bbd");
+                s.d.check(s.d.record(s2d, nullptr), "k2d");
                 u32 b64_blocks = std::min<u32>(gpu.max_layers, 416u);
                 s.d.check(s.d.launch(gpu.fn_brain_step_64, b64_blocks, 1, 1, 64, 1, 1, 0, gpu.stream_b64, bargs, nullptr), "bb6");
                 s.d.check(s.d.record(s26, gpu.stream_b64), "k26");
                 u32 warp_blocks = std::min<u32>((gpu.max_layers + 7u) / 8u, 104u);
-                s.d.check(s.d.launch(gpu.fn_brain_step_warp, warp_blocks, 1, 1, TISSUE_CELLS, 1, 1, 0, nullptr, bargs, nullptr), "bbw");
-                s.d.check(s.d.record(s2w, nullptr), "k2w");
+                s.d.check(s.d.launch(gpu.fn_brain_step_warp, warp_blocks, 1, 1, TISSUE_CELLS, 1, 1, 0, gpu.stream_dense, bargs, nullptr), "bbw");
+                s.d.check(s.d.record(s2w, gpu.stream_dense), "k2w");
                 s.d.check(s.d.stream_wait_event(nullptr, s26, 0u), "jb6");
-                s.d.check(s.d.stream_wait_event(nullptr, s2d, 0u), "jbd");
+                s.d.check(s.d.stream_wait_event(nullptr, s2w, 0u), "jbw");
                 std::swap(gpu.pool.spike_ring, gpu.pool.spike_ring_next);
                 std::swap(gpu.pool.layer_active, gpu.pool.layer_active_next);
                 s.d.check(s.d.record(s3, nullptr), "k3");
@@ -5302,7 +5302,7 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
 
 int command(int argc, char **argv) {
     if (argc < 3 || std::string_view(argv[2]) == "--help") {
-        std::cout << R"(Axion Genesis v65  |  Blackwell SM 12.0 Pure-Emergence Embodied Artificial Life
+        std::cout << R"(Axion Genesis v66  |  Blackwell SM 12.0 Pure-Emergence Embodied Artificial Life
 
   ./axion genesis bench    [--pop N] [--substeps S] [--repeats R] [--world 256|512|1024]
   ./axion genesis evolve   [--pop N] [--max-areas L] [--max-syn-slabs S] [--world 256|512|1024] [--ticks T] [--seed S] [--challenge 0|1|2] [--controls] [--load FILE] [--save FILE] [--video FILE] [--video-title TITLE]
@@ -5343,7 +5343,7 @@ objects on zero-spill 4 B/synapse Blackwell v4.u32 slabs) in a 256x256 / 512x512
     if (sub == "evolve") {
         u32 pop_n = 512, max_layers = 0, max_syn_slabs = 0, world_size = WORLD_W, ticks = 2000, seed = 42, challenge = 1;
         bool controls = false;
-        std::string load_path, save_path, video_path, video_title = "AXION GENESIS V65";
+        std::string load_path, save_path, video_path, video_title = "AXION GENESIS V66";
         for (int i = 3; i < argc; ++i) {
             std::string_view f = argv[i];
             if (f == "--controls") { controls = true; continue; }

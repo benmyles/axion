@@ -497,28 +497,34 @@ AX_FN void mutate_dna_into(GenesisDNA &out, const GenesisDNA &pa, const GenesisD
     out.adult_steps = u8(as);
 }
 
-// Helper: does cell `t` match rule condition `r` (state, tissue class, and Wolpert morphogen window)?
-AX_FN bool rule_matches(const CARule &r, u64 t, u32 stage_flag) {
-    u8 tk = tis_kind(t);
-    if (tk == TK_EMPTY) return false;
+// Precompute 13-bit TissueKind match mask once per rule (eliminates % 13 division inside hot CA/wire loops!)
+AX_FN u16 rule_tk_mask(u8 mtk) {
+    if (mtk == 0u) return u16(0x1ffeu); // Any non-empty cell (TK_STEM..TK_NEU_MOD)
+    if (mtk == 1u) return u16(1u << TK_STEM);
+    if (mtk == 2u) return u16((1u << TK_EYE) | (1u << TK_CHEM) | (1u << TK_EAR));
+    if (mtk == 3u) return u16((1u << TK_NEU_EXC) | (1u << TK_NEU_PV) | (1u << TK_NEU_SST) | (1u << TK_NEU_MOD));
+    if (mtk == 4u) return u16((1u << TK_NEU_PV) | (1u << TK_NEU_SST) | (1u << TK_NEU_MOD));
+    u32 k = u32(mtk - 5u) % TK_TYPES;
+    return (k > 0u) ? u16(1u << k) : u16(0u);
+}
+
+AX_FN bool rule_stage_ok(const CARule &r, u32 stage_flag) {
     u32 stg = (r.stage_pri >> 4) & 3u;
     if (stg == 1u && stage_flag != 0u) return false;
     if (stg == 2u && stage_flag == 0u) return false;
+    return true;
+}
 
-    if (r.match_tk == 1u && tk != TK_STEM) return false;
-    else if (r.match_tk == 2u && !tk_is_sensor(tk)) return false;
-    else if (r.match_tk == 3u && !tk_is_neuron(tk)) return false;
-    else if (r.match_tk == 4u && !(tk == TK_NEU_PV || tk == TK_NEU_SST || tk == TK_NEU_MOD)) return false;
-    else if (r.match_tk >= 5u && tk != u8((r.match_tk - 5u) % TK_TYPES)) return false;
-
-    if (r.match_state < 16u && tis_state(t) != r.match_state) return false;
-
+// Fast register-hoisted rule match (zero % 13 division, zero repeated 64-bit tissue unpacking, stage pre-filtered!)
+AX_FN bool rule_matches_fast(const CARule &r, u16 tkm, u16 tk_bit, u8 st, i32 m0, i32 m1, i32 m2, i32 m3) {
+    if ((tkm & tk_bit) == 0u) return false;
+    if (r.match_state < 16u && st != r.match_state) return false;
     u32 c0 = r.chem_sel & 3u;
+    i32 v0 = (c0 == 0u) ? m0 : (c0 == 1u ? m1 : (c0 == 2u ? m2 : m3));
+    if (v0 < i32(r.chem_min[0]) || v0 > i32(r.chem_max[0])) return false;
     u32 c1 = (r.chem_sel >> 4) & 3u;
-    i32 v0 = tis_m(t, c0);
-    i32 v1 = tis_m(t, c1);
-    return (v0 >= i32(r.chem_min[0]) && v0 <= i32(r.chem_max[0]) &&
-            v1 >= i32(r.chem_min[1]) && v1 <= i32(r.chem_max[1]));
+    i32 v1 = (c1 == 0u) ? m0 : (c1 == 1u ? m1 : (c1 == 2u ? m2 : m3));
+    return (v1 >= i32(r.chem_min[1]) && v1 <= i32(r.chem_max[1]));
 }
 
 // ---------------------------------------------------------------------------
@@ -528,7 +534,7 @@ AX_FN bool rule_matches(const CARule &r, u64 t, u32 stage_flag) {
 // brain nuclei or vocal/motor homing. Every layer 0..63 runs the exact same
 // local CA-GRN physics and 3D morphogen-guided axon growth cones.
 // Split into 3 composable stages with kernel-scoped shared memory structs so
-// LLVM never merges shared allocations across kernels (5.6 KiB / 22.8 KiB)!
+// LLVM never merges shared allocations across kernels (~6.1 KiB / ~23.8 KiB)!
 // ---------------------------------------------------------------------------
 struct GrowSmem {
     CARule rules[MAX_DNA_RULES];
@@ -540,10 +546,13 @@ struct GrowSmem {
     u32 warp_h[8];
     u32 cr_slabs[MAX_LAYERS_PER_CREATURE];
     u32 tz_room;
+    u16 rule_tkm[MAX_DNA_RULES];
     u8 sig_idx[MAX_DNA_RULES];
+    u8 apop_idx[MAX_DNA_RULES];
     u8 diff_idx[MAX_DNA_RULES];
     u8 mit_idx[MAX_DNA_RULES];
-    u32 op_cnt[4];
+    u8 bud_idx[MAX_DNA_RULES];
+    u32 op_cnt[6]; // [0]=sig [1]=apop [2]=diff [3]=mit_h [4]=bud_z [5]=cone
     u32 tgt_lo;
     u32 tgt_hi;
 };
@@ -557,9 +566,10 @@ struct WireSmem {
     u32 cr_slabs[MAX_LAYERS_PER_CREATURE];
     u16 l_nact[MAX_LAYERS_PER_CREATURE];
     u32 t_lss[MAX_STRIPES_PER_LAYER];
+    u16 rule_tkm[MAX_DNA_RULES];
     u8 cone_idx[MAX_DNA_RULES];
     u8 sz_cones[MAX_DNA_RULES];
-    u32 ctrl[6]; // [0]=n_cone [1]=cone_z_mask [2]=tz_room [3]=need_slab [4]=n_sz_c [5]=pass_mask
+    u32 ctrl[8]; // [0]=n_cone [1]=cone_z_mask [2]=tz_room [3]=need_slab [4]=n_sz_c [5]=pass_mask [6]=sz_tk_mask [7]=tz_has_eff
 };
 
 struct FinishSmem {
@@ -595,9 +605,12 @@ AX_FN void develop_grow_organism(const GenesisDNA &dna, BodyPhenotype &body, Cre
     auto &s_warp_h = sm.warp_h;
     auto &s_cr_slabs = sm.cr_slabs;
     auto &s_tz_room = sm.tz_room;
+    auto &s_rule_tkm = sm.rule_tkm;
     auto &s_sig_idx = sm.sig_idx;
+    auto &s_apop_idx = sm.apop_idx;
     auto &s_diff_idx = sm.diff_idx;
     auto &s_mit_idx = sm.mit_idx;
+    auto &s_bud_idx = sm.bud_idx;
     auto &s_op_cnt = sm.op_cnt;
     auto &s_tgt_lo = sm.tgt_lo;
     auto &s_tgt_hi = sm.tgt_hi;
@@ -607,29 +620,42 @@ AX_FN void develop_grow_organism(const GenesisDNA &dna, BodyPhenotype &body, Cre
     out_has_cones = false;
 
     u32 n_rules = min_u32(u32(dna.num_rules), MAX_DNA_RULES);
-    if (tid < n_rules) s_rules[tid] = dna.rules[tid];
+    u32 stage_flag = is_maturation ? 1u : 0u;
+    if (tid < n_rules) {
+        s_rules[tid] = dna.rules[tid];
+        s_rule_tkm[tid] = rule_tk_mask(s_rules[tid].match_tk);
+    }
     bool bilateral = (dna.bio_params[7] >= 0);
     u32 max_layers = clamp_i32(i32(dna.max_layers_gene), 1, i32(MAX_LAYERS_PER_CREATURE));
     sync_block();
     if (tid == 0u) {
-        u32 n_s = 0u, n_d = 0u, n_m = 0u, n_c = 0u;
+        u32 n_s = 0u, n_a = 0u, n_d = 0u, n_m = 0u, n_b = 0u, n_c = 0u;
         for (u32 ri = 0; ri < n_rules; ++ri) {
-            u8 op = s_rules[ri].opcode;
+            const CARule &rl = s_rules[ri];
+            if (!rule_stage_ok(rl, stage_flag)) continue;
+            u16 tkm = s_rule_tkm[ri];
+            if (tkm == 0u) continue;
+            u8 op = rl.opcode;
             if (op == OP_GROWTH_CONE) {
                 ++n_c;
             } else if (op == OP_DIFF) {
-                s_diff_idx[n_d++] = u8(ri);
+                if ((tkm & u16(1u << TK_STEM)) != 0u) s_diff_idx[n_d++] = u8(ri);
             } else if (op == OP_MITOSIS) {
-                s_mit_idx[n_m++] = u8(ri);
+                if ((rl.dir_mask & 0x0fu) != 0u) s_mit_idx[n_m++] = u8(ri);
+                if ((rl.dir_mask & 0x10u) != 0u) s_bud_idx[n_b++] = u8(ri);
+            } else if (op == OP_APOPTOSIS) {
+                s_apop_idx[n_a++] = u8(ri);
             } else {
-                s_sig_idx[n_s++] = u8(ri); // OP_SIGNAL & OP_APOPTOSIS
+                s_sig_idx[n_s++] = u8(ri);
             }
         }
-        s_op_cnt[0] = n_s; s_op_cnt[1] = n_d; s_op_cnt[2] = n_m; s_op_cnt[3] = n_c;
+        s_op_cnt[0] = n_s; s_op_cnt[1] = n_a; s_op_cnt[2] = n_d;
+        s_op_cnt[3] = n_m; s_op_cnt[4] = n_b; s_op_cnt[5] = n_c;
         s_tgt_lo = 0u; s_tgt_hi = 0u;
     }
     sync_block();
-    u32 n_sig = s_op_cnt[0], n_diff = s_op_cnt[1], n_mit = s_op_cnt[2], n_cone = s_op_cnt[3];
+    u32 n_sig = s_op_cnt[0], n_apop = s_op_cnt[1], n_diff = s_op_cnt[2];
+    u32 n_mit = s_op_cnt[3], n_bud = s_op_cnt[4], n_cone = s_op_cnt[5];
 
     // 1. Initialize Single Zygote Seed (8, 8, layer 0) at Hatching, OR Inject Activity Morphogen on Maturation!
     if (!is_maturation) {
@@ -685,7 +711,6 @@ AX_FN void develop_grow_organism(const GenesisDNA &dna, BodyPhenotype &body, Cre
     // Cap at 20 steps (> full 16x16 body diagonal) + split-opcode fast scans + early convergence exit!
     u32 n_steps = is_maturation ? clamp_i32(i32(dna.adult_steps), 1, 6) : clamp_i32(i32(dna.birth_steps), 6, 20);
     u32 diff_start = is_maturation ? 1u : ((n_steps >= 4u) ? (n_steps - 3u) : 1u);
-    u32 stage_flag = is_maturation ? 1u : 0u;
 
     for (u32 step = 0; step < n_steps; ++step) {
         if (tid == 0u) s_tz_room = 0u; // Reuse s_tz_room as step-level tissue-changed flag for early exit!
@@ -704,7 +729,8 @@ AX_FN void develop_grow_organism(const GenesisDNA &dna, BodyPhenotype &body, Cre
             u8 my_st = tis_state(my_t);
             u8 my_bud = tis_budget(my_t);
             u16 my_tag = tis_tag(my_t);
-            i32 m0 = tis_m(my_t, 0u), m1 = tis_m(my_t, 1u), m2 = tis_m(my_t, 2u), m3 = tis_m(my_t, 3u);
+            i32 om0 = tis_m(my_t, 0u), om1 = tis_m(my_t, 1u), om2 = tis_m(my_t, 2u), om3 = tis_m(my_t, 3u);
+            i32 m0 = om0, m1 = om1, m2 = om2, m3 = om3;
 
             // 4-neighbor horizontal morphogen diffusion across the 16x16 tissue lattice (zero .local arrays!)
             i32 nm0 = 0, nm1 = 0, nm2 = 0, nm3 = 0;
@@ -746,6 +772,7 @@ AX_FN void develop_grow_organism(const GenesisDNA &dna, BodyPhenotype &body, Cre
             i32 bud_m1_shift = 0;
             bool can_divide = (step + 1u < n_steps);
             bool can_diff = (step >= diff_start) || ((my_bud & 0x0fu) <= 1u);
+            u16 my_tk_bit = u16(1u << my_tk);
 
             if (my_tk != TK_EMPTY) {
                 i32 best_diff_pri = -1;
@@ -755,24 +782,31 @@ AX_FN void develop_grow_organism(const GenesisDNA &dna, BodyPhenotype &body, Cre
                 bool do_apop = false;
 
                 for (u32 k_s = 0; k_s < n_sig; ++k_s) {
-                    const CARule &rl = s_rules[s_sig_idx[k_s]];
-                    if (!rule_matches(rl, my_t, stage_flag)) continue;
-                    if (rl.opcode == OP_SIGNAL) {
-                        u32 ch = rl.arg_a & 3u;
-                        i32 dm = i32(rl.param0) >> 1;
-                        if (ch == 0u) m0 = clamp_i32(m0 + dm, -124, 124);
-                        else if (ch == 1u) m1 = clamp_i32(m1 + dm, -124, 124);
-                        else if (ch == 2u) m2 = clamp_i32(m2 + dm, -124, 124);
-                        else m3 = clamp_i32(m3 + dm, -124, 124);
-                        new_tag |= rl.tag_bits;
-                    } else if (rl.opcode == OP_APOPTOSIS && step >= diff_start + 1u && !(ux == 8u && uy == 8u && z == 0u) && nbr_alive <= 2u) {
-                        do_apop = true;
+                    u32 ri = s_sig_idx[k_s];
+                    const CARule &rl = s_rules[ri];
+                    if (!rule_matches_fast(rl, s_rule_tkm[ri], my_tk_bit, my_st, om0, om1, om2, om3)) continue;
+                    u32 ch = rl.arg_a & 3u;
+                    i32 dm = i32(rl.param0) >> 1;
+                    if (ch == 0u) m0 = clamp_i32(m0 + dm, -124, 124);
+                    else if (ch == 1u) m1 = clamp_i32(m1 + dm, -124, 124);
+                    else if (ch == 2u) m2 = clamp_i32(m2 + dm, -124, 124);
+                    else m3 = clamp_i32(m3 + dm, -124, 124);
+                    new_tag |= rl.tag_bits;
+                }
+                if (n_apop > 0u && step >= diff_start + 1u && nbr_alive <= 2u && !(ux == 8u && uy == 8u && z == 0u)) {
+                    for (u32 k_a = 0; k_a < n_apop; ++k_a) {
+                        u32 ri = s_apop_idx[k_a];
+                        if (rule_matches_fast(s_rules[ri], s_rule_tkm[ri], my_tk_bit, my_st, om0, om1, om2, om3)) {
+                            do_apop = true;
+                            break;
+                        }
                     }
                 }
-                if (my_tk == TK_STEM && can_diff) {
+                if (my_tk == TK_STEM && can_diff && n_diff > 0u) {
                     for (u32 k_d = 0; k_d < n_diff; ++k_d) {
-                        const CARule &rl = s_rules[s_diff_idx[k_d]];
-                        if (!rule_matches(rl, my_t, stage_flag)) continue;
+                        u32 ri = s_diff_idx[k_d];
+                        const CARule &rl = s_rules[ri];
+                        if (!rule_matches_fast(rl, s_rule_tkm[ri], my_tk_bit, my_st, om0, om1, om2, om3)) continue;
                         i32 pri = i32(rl.stage_pri & 15u);
                         if (pri >= best_diff_pri) {
                             u8 cand_tk = u8(clamp_i32(i32(rl.arg_a), TK_STRUCT, TK_TYPES - 1));
@@ -789,11 +823,11 @@ AX_FN void develop_grow_organism(const GenesisDNA &dna, BodyPhenotype &body, Cre
                         }
                     }
                 }
-                if (can_divide && (my_bud & 0x0fu) > 0u && z + 1u < max_layers && step >= 1u) {
-                    for (u32 k_m = 0; k_m < n_mit; ++k_m) {
-                        const CARule &rl = s_rules[s_mit_idx[k_m]];
-                        if ((rl.dir_mask & 0x10u) == 0u) continue;
-                        if (!rule_matches(rl, my_t, stage_flag)) continue;
+                if (can_divide && n_bud > 0u && (my_bud & 0x0fu) > 0u && z + 1u < max_layers && step >= 1u) {
+                    for (u32 k_b = 0; k_b < n_bud; ++k_b) {
+                        u32 ri = s_bud_idx[k_b];
+                        const CARule &rl = s_rules[ri];
+                        if (!rule_matches_fast(rl, s_rule_tkm[ri], my_tk_bit, my_st, om0, om1, om2, om3)) continue;
                         wants_bud_z = true;
                         bud_child_st = rl.arg_b & 15u;
                         bud_child_bud = (rl.param0 > 0) ? u8(clamp_i32(i32(rl.param0 & 15), 1, 14))
@@ -809,7 +843,7 @@ AX_FN void develop_grow_organism(const GenesisDNA &dna, BodyPhenotype &body, Cre
                 } else {
                     s_nxt[tid] = pack_tissue(new_tk, my_st, new_tau, new_tag, i8(m0), i8(m1), i8(m2), i8(m3));
                 }
-            } else if (can_divide && nbr_div > 0u) {
+            } else if (can_divide && nbr_div > 0u && n_mit > 0u) {
                 // Uniform pull-based horizontal mitosis strictly governed by DNA OP_MITOSIS rules!
                 bool spawned = false;
                 for (u32 d = 0; d < 4u; ++d) {
@@ -819,19 +853,24 @@ AX_FN void develop_grow_organism(const GenesisDNA &dna, BodyPhenotype &body, Cre
                                         : ((uy > 0u) ? i32(tid - TISSUE_W) : -1);
                     if (nid < 0) continue;
                     u64 pt = s_tis[nid];
-                    if (tis_kind(pt) == TK_EMPTY || (tis_budget(pt) & 0x0fu) == 0u) continue;
+                    u8 ptk = tis_kind(pt);
+                    if (ptk == TK_EMPTY || (tis_budget(pt) & 0x0fu) == 0u) continue;
+                    u16 ptk_bit = u16(1u << ptk);
+                    u8 pst = tis_state(pt);
+                    i32 pm0 = tis_m(pt, 0u), pm1 = tis_m(pt, 1u), pm2 = tis_m(pt, 2u), pm3 = tis_m(pt, 3u);
                     u32 opp_bit = (d == 0u) ? 2u : (d == 1u ? 1u : (d == 2u ? 8u : 4u));
                     for (u32 k_m = 0; k_m < n_mit; ++k_m) {
-                        const CARule &rl = s_rules[s_mit_idx[k_m]];
+                        u32 ri = s_mit_idx[k_m];
+                        const CARule &rl = s_rules[ri];
                         if ((rl.dir_mask & opp_bit) == 0u) continue;
-                        if (!rule_matches(rl, pt, stage_flag)) continue;
+                        if (!rule_matches_fast(rl, s_rule_tkm[ri], ptk_bit, pst, pm0, pm1, pm2, pm3)) continue;
                         u8 child_st = rl.arg_b & 15u;
                         u8 child_bud = u8(clamp_i32(i32(tis_budget(pt) & 0x0fu) - 1, 0, 14));
                         if (rl.param0 > 0) child_bud = u8(min_u32(child_bud, u32(rl.param0 & 15)));
-                        i8 cm0 = i8(clamp_i32(tis_m(pt, 0u) - 6, -124, 124));
-                        i8 cm1 = i8(clamp_i32(tis_m(pt, 1u) + (i32(rl.param1) >> 1), -124, 124));
-                        i8 cm2 = i8(clamp_i32(tis_m(pt, 2u) + ((d <= 1u) ? 10 : 0), -124, 124));
-                        i8 cm3 = i8(clamp_i32(tis_m(pt, 3u) + ((rl.dir_mask & 0x10u) ? 8 : -4), -124, 124));
+                        i8 cm0 = i8(clamp_i32(pm0 - 6, -124, 124));
+                        i8 cm1 = i8(clamp_i32(pm1 + (i32(rl.param1) >> 1), -124, 124));
+                        i8 cm2 = i8(clamp_i32(pm2 + ((d <= 1u) ? 10 : 0), -124, 124));
+                        i8 cm3 = i8(clamp_i32(pm3 + ((rl.dir_mask & 0x10u) ? 8 : -4), -124, 124));
                         s_nxt[tid] = pack_tissue(TK_STEM, child_st, child_bud, tis_tag(pt) | rl.tag_bits, cm0, cm1, cm2, cm3);
                         spawned = true;
                         break;
@@ -843,14 +882,31 @@ AX_FN void develop_grow_organism(const GenesisDNA &dna, BodyPhenotype &body, Cre
             u64 res = s_nxt[tid];
             bool had_empty_nbr = (nbr_alive < 4u);
             if (my_tk != TK_EMPTY && tis_kind(res) != TK_EMPTY && (my_bud & 0x0fu) > 0u && had_empty_nbr) {
+                bool dec_ok = false;
                 for (u32 k_m = 0; k_m < n_mit; ++k_m) {
-                    const CARule &rl = s_rules[s_mit_idx[k_m]];
-                    if (rule_matches(rl, my_t, stage_flag)) {
+                    u32 ri = s_mit_idx[k_m];
+                    const CARule &rl = s_rules[ri];
+                    if (rule_matches_fast(rl, s_rule_tkm[ri], my_tk_bit, my_st, om0, om1, om2, om3)) {
                         u8 da_st = rl.arg_a & 15u;
                         u8 nbud = u8((tis_budget(res) & 0xf0u) | (u32(my_bud & 0x0fu) - 1u));
                         res = pack_tissue(tis_kind(res), da_st, nbud, tis_tag(res),
                                           i8(tis_m(res, 0u)), i8(tis_m(res, 1u)), i8(tis_m(res, 2u)), i8(tis_m(res, 3u)));
+                        dec_ok = true;
                         break;
+                    }
+                }
+                if (!dec_ok && n_bud > 0u) {
+                    for (u32 k_b = 0; k_b < n_bud; ++k_b) {
+                        u32 ri = s_bud_idx[k_b];
+                        const CARule &rl = s_rules[ri];
+                        if ((rl.dir_mask & 0x0fu) != 0u) continue; // Already tested above!
+                        if (rule_matches_fast(rl, s_rule_tkm[ri], my_tk_bit, my_st, om0, om1, om2, om3)) {
+                            u8 da_st = rl.arg_a & 15u;
+                            u8 nbud = u8((tis_budget(res) & 0xf0u) | (u32(my_bud & 0x0fu) - 1u));
+                            res = pack_tissue(tis_kind(res), da_st, nbud, tis_tag(res),
+                                              i8(tis_m(res, 0u)), i8(tis_m(res, 1u)), i8(tis_m(res, 2u)), i8(tis_m(res, 3u)));
+                            break;
+                        }
                     }
                 }
             }
@@ -1087,27 +1143,44 @@ AX_FN void develop_wire_target_layer(const GenesisDNA &dna, BodyPhenotype &body,
     auto &s_cr_slabs = sm.cr_slabs;
     auto &s_l_nact = sm.l_nact;
     auto &s_t_lss = sm.t_lss;
+    auto &s_rule_tkm = sm.rule_tkm;
     auto &s_cone_idx = sm.cone_idx;
     auto &s_sz_cones = sm.sz_cones;
     auto &s_ctrl = sm.ctrl;
 
     u32 n_rules = min_u32(u32(dna.num_rules), MAX_DNA_RULES);
-    if (tid < n_rules) s_rules[tid] = dna.rules[tid];
+    u32 stage_flag = is_maturation ? 1u : 0u;
+    if (tid < n_rules) {
+        s_rules[tid] = dna.rules[tid];
+        s_rule_tkm[tid] = rule_tk_mask(s_rules[tid].match_tk);
+    }
     if (tid < final_L) {
         u32 sl = cr.layer_slabs[tid];
         s_cr_slabs[tid] = sl;
         s_l_nact[tid] = (sl != INVALID_SLAB) ? u16(layer_nact_cnt(pool.layer_n_act[sl])) : u16(0u);
     }
     if (tid < MAX_STRIPES_PER_LAYER) s_t_lss[tid] = pool.layer_syn_slabs[u64(t_sl) * MAX_STRIPES_PER_LAYER + tid];
+    u64 t_my_word = ld_nc_u64(pool.tissue + u64(t_sl) * TISSUE_CELLS + tid);
+    s_nxt[tid] = t_my_word;
+    u8 t_my_tk = tis_kind(t_my_word);
+    if (tid == 0u) s_ctrl[7] = 0u;
+    sync_block();
+    if (warp_ballot(tk_is_effector(t_my_tk)) && lane_id() == 0u) atomic_or_gen_u32(&s_ctrl[7], 1u);
     sync_block();
 
     if (tid == 0u) {
+        bool tz_has_eff = (s_ctrl[7] != 0u);
         u32 n_c = 0u, czm = 0u;
+        constexpr u16 SRC_OK_MASK = u16((1u << TK_EYE) | (1u << TK_CHEM) | (1u << TK_EAR) |
+                                        (1u << TK_NEU_EXC) | (1u << TK_NEU_PV) | (1u << TK_NEU_SST) | (1u << TK_NEU_MOD));
         for (u32 ri = 0; ri < n_rules; ++ri) {
-            if (s_rules[ri].opcode == OP_GROWTH_CONE) {
-                s_cone_idx[n_c++] = u8(ri);
-                czm |= 1u | ((s_rules[ri].dir_mask & 0x10u) ? 2u : 0u) | ((s_rules[ri].dir_mask & 0x20u) ? 4u : 0u);
-            }
+            const CARule &rl = s_rules[ri];
+            if (rl.opcode != OP_GROWTH_CONE) continue;
+            if (!rule_stage_ok(rl, stage_flag)) continue;
+            if ((s_rule_tkm[ri] & SRC_OK_MASK) == 0u) continue;
+            if (!tz_has_eff && rl.arg_a == 2u) continue;
+            s_cone_idx[n_c++] = u8(ri);
+            czm |= 1u | ((rl.dir_mask & 0x10u) ? 2u : 0u) | ((rl.dir_mask & 0x20u) ? 4u : 0u);
         }
         s_ctrl[0] = n_c;
         s_ctrl[1] = czm;
@@ -1116,12 +1189,8 @@ AX_FN void develop_wire_target_layer(const GenesisDNA &dna, BodyPhenotype &body,
     u32 n_cone = s_ctrl[0], cone_z_mask = s_ctrl[1];
     if (n_cone == 0u || cone_z_mask == 0u) return;
 
-    u32 stage_flag = is_maturation ? 1u : 0u;
-    u64 t_my_word = ld_nc_u64(pool.tissue + u64(t_sl) * TISSUE_CELLS + tid);
-    s_nxt[tid] = t_my_word;
     u32 t_n_act = u32(s_l_nact[tz]);
     u8 t_my_c = pool.layer_pos_to_c[u64(t_sl) * TISSUE_CELLS + tid];
-    u8 t_my_tk = tis_kind(t_my_word);
     bool t_can_recv = (tk_is_neuron(t_my_tk) || tk_is_effector(t_my_tk)) && (u32(t_my_c) < t_n_act);
     u32 my_m0 = 0u, my_m1 = 0u, my_m2 = 0u, my_m3 = 0u;
     if (t_can_recv) ld_syn_quad(pool.cell_stripe_meta + u64(t_sl) * TISSUE_CELLS + t_my_c, my_m0, my_m1, my_m2, my_m3);
@@ -1145,31 +1214,33 @@ AX_FN void develop_wire_target_layer(const GenesisDNA &dna, BodyPhenotype &body,
         if (s_n_act == 0u) continue;
 
         bool check_room = (is_maturation || oi >= 2u);
+        s_in_cnt[tid] = 0u;
+        u64 sz_word = (sz == tz) ? t_my_word : ld_nc_u64(pool.tissue + u64(s_sl) * TISSUE_CELLS + tid);
+        s_tis[tid] = sz_word;
+        if (tid == 0u) { s_ctrl[2] = check_room ? 0u : 1u; s_ctrl[6] = 0u; }
         sync_block();
+        if (check_room && warp_ballot(t_can_recv && my_st_idx < MAX_STRIPES_PER_LAYER) && lane_id() == 0u)
+            atomic_or_gen_u32(&s_ctrl[2], 1u);
+        u32 w_sz_tkm = warp_or_u32(1u << tis_kind(sz_word));
+        if (lane_id() == 0u) atomic_or_gen_u32(&s_ctrl[6], w_sz_tkm);
+        sync_block();
+        if (s_ctrl[2] == 0u) break;
         if (tid == 0u) {
-            s_ctrl[2] = check_room ? 0u : 1u;
+            u16 sz_tkm = u16(s_ctrl[6]);
             u32 n_sc = 0u;
             for (u32 k_c = 0u; k_c < n_cone; ++k_c) {
                 u8 ridx = s_cone_idx[k_c];
+                if ((s_rule_tkm[ridx] & sz_tkm) == 0u) continue;
                 const CARule &rl = s_rules[ridx];
                 if (tz > sz && (rl.dir_mask & 0x10u) == 0u) continue;
                 if (tz < sz && (rl.dir_mask & 0x20u) == 0u) continue;
-                if (tz > 0u && rl.arg_a == 2u) continue;
                 s_sz_cones[n_sc++] = ridx;
             }
             s_ctrl[4] = n_sc;
         }
         sync_block();
-        if (check_room && warp_ballot(t_can_recv && my_st_idx < MAX_STRIPES_PER_LAYER) && lane_id() == 0u)
-            atomic_or_gen_u32(&s_ctrl[2], 1u);
-        if (check_room) sync_block();
-        if (s_ctrl[2] == 0u) break;
         u32 n_sz_c = s_ctrl[4];
         if (n_sz_c == 0u) continue;
-
-        s_in_cnt[tid] = 0u;
-        s_tis[tid] = (sz == tz) ? t_my_word : ld_nc_u64(pool.tissue + u64(s_sl) * TISSUE_CELLS + tid);
-        sync_block();
 
         // Distribute all active source cells' growth-cone branches across all 256 threads of the CTA!
         u32 tps_sh = (s_n_act <= 16u) ? 4u : (s_n_act <= 32u ? 3u : (s_n_act <= 64u ? 2u : (s_n_act <= 128u ? 1u : 0u)));
@@ -1183,19 +1254,23 @@ AX_FN void develop_wire_target_layer(const GenesisDNA &dna, BodyPhenotype &body,
             u64 s_t = s_tis[s_pos];
             u8 s_tk = tis_kind(s_t);
             if (tk_is_sensor(s_tk) || tk_is_neuron(s_tk)) {
+                u16 s_tk_bit = u16(1u << s_tk);
+                u8 s_st = tis_state(s_t);
+                i32 sm0 = tis_m(s_t, 0u), sm1 = tis_m(s_t, 1u), sm2 = tis_m(s_t, 2u), sm3 = tis_m(s_t, 3u);
                 bool is_inh = tk_is_inhibitory(s_tk);
                 u32 base_rng = mix(dev_seed ^ (sz * 0x85ebca6bu) ^ (tz * 0x9e3779b9u) ^ (s_pos * 31337u));
                 u32 cones_run = 0u;
                 u32 b_id = 0u;
 
                 for (u32 k_c = 0; k_c < n_sz_c && cones_run < 3u; ++k_c) {
-                    const CARule &rl = s_rules[s_sz_cones[k_c]];
-                    if (!rule_matches(rl, s_t, stage_flag)) continue;
+                    u32 ri = s_sz_cones[k_c];
+                    const CARule &rl = s_rules[ri];
+                    if (!rule_matches_fast(rl, s_rule_tkm[ri], s_tk_bit, s_st, sm0, sm1, sm2, sm3)) continue;
                     ++cones_run;
 
                     u32 n_br = is_maturation ? 2u : (2u + ((u32(rl.arg_b) >> 3) & 3u));
                     u32 max_land = 4u;
-                    u32 steer_ch = rl.arg_b & 3u;
+                    u32 steer_sh = (rl.arg_b & 3u) << 3;
                     i32 steer_sign = (rl.arg_b & 4u) ? 1 : -1;
                     u32 max_steps = 7u + (u32(rl.param0 < 0 ? -rl.param0 : rl.param0) & 7u);
 
@@ -1225,7 +1300,7 @@ AX_FN void develop_wire_target_layer(const GenesisDNA &dna, BodyPhenotype &body,
                                 if (nz < 0 || nz >= i32(final_L)) continue;
                                 u32 npos = u32(ny) * TISSUE_W + u32(nx);
                                 u64 nt = (nz == i32(tz)) ? s_nxt[npos] : s_tis[npos];
-                                i32 g = tis_m(nt, steer_ch) * steer_sign;
+                                i32 g = bfe_s32(u32(nt >> 32), steer_sh, 8u) * steer_sign;
                                 if (tis_kind(nt) != TK_EMPTY) g += 20;
                                 if (nx == prev_x && ny == prev_y && nz == cz) g -= 48;
                                 if (dir == 4u) g += (nz == i32(tz) ? 48 : 34);
@@ -1404,6 +1479,7 @@ AX_FN void develop_finish_organism(BodyPhenotype &body, const CreatureState &cr,
         s_cr_slabs[tid] = sl;
         u32 zn = (sl != INVALID_SLAB) ? layer_nact_cnt(pool.layer_n_act[sl]) : 0u;
         s_l_nact[tid] = u16(zn);
+        // Exact tier bits: 0 = warp (z_nact<=32 && src<=64), 1 = b64 (z_nact<=64 && src<=64), 2 = dense (>64)!
         s_in_cnt[tid] = (zn > 64u) ? 2u : (zn > 32u ? 1u : 0u);
     }
     sync_block();
@@ -1421,7 +1497,7 @@ AX_FN void develop_finish_organism(BodyPhenotype &body, const CreatureState &cr,
         u32 z_nact = u32(s_l_nact[z]);
         u8 tk = tis_kind(ld_nc_u64(pool.tissue + u64(sl) * TISSUE_CELLS + tid));
         u32 st_c = 0u;
-        u32 my_req_n = z_nact;
+        u32 my_src_max = z_nact;
         if (tk_is_excitable(tk)) {
             u8 cc = ld_nc_u8(pool.layer_pos_to_c + u64(sl) * TISSUE_CELLS + tid);
             if (u32(cc) < z_nact) {
@@ -1430,15 +1506,13 @@ AX_FN void develop_finish_organism(BodyPhenotype &body, const CreatureState &cr,
                 st_c = min_u32(qm3 & 0x0fu, MAX_STRIPES_PER_LAYER);
                 for (u32 st = 0u; st < st_c; ++st) {
                     u32 src_l = decode_src_layer(z, meta_get_st(qm0, qm1, qm2, st) & 0x1fu, final_L);
-                    if (src_l < final_L) my_req_n = max_u32(my_req_n, u32(s_l_nact[src_l]));
+                    if (src_l < final_L) my_src_max = max_u32(my_src_max, u32(s_l_nact[src_l]));
                 }
             }
         }
-        u32 bm64 = warp_ballot(my_req_n > 32u);
-        u32 bm256 = warp_ballot(my_req_n > 64u);
-        if (lane_id() == 0u) {
-            if (bm256) atomic_or_gen_u32(&s_in_cnt[z], 2u);
-            else if (bm64) atomic_or_gen_u32(&s_in_cnt[z], 1u);
+        // brain_step_warp natively caches up to 64 cells per external source layer -> ONLY promote to dense if >64!
+        if (warp_ballot(my_src_max > 64u) && lane_id() == 0u) {
+            atomic_or_gen_u32(&s_in_cnt[z], 2u);
         }
         if (z == 0u && tk != TK_EMPTY) my_bhash ^= mix((tid << 8) | u32(tk) | 0x13579b00u);
         if (tk != TK_EMPTY) {

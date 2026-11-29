@@ -357,7 +357,7 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
     bool is_shelf = (!in_decoy && !abyss_tile && w > 0.25f && ter > 1.18f && ter < 2.12f);
     if (in_reef && ca < 1.35f) ca += 0.095f * pp_reef * win_reef;
     else if (is_shelf && ca < 0.72f) ca += 0.0125f * pp_s * win_shelf;
-    float reef_base = (challenge_tier >= 2u) ? (reef_ripe ? 0.56f : 0.24f) : (reef_ripe ? 0.53f : 0.23f);
+    float reef_base = (challenge_tier >= 2u) ? (reef_ripe ? 0.60f : 0.26f) : (reef_ripe ? 0.56f : 0.24f);
     float reef_pk = reef_base * win_reef * pp_reef;
     float shelf_base = (challenge_tier >= 2u) ? 0.0105f : 0.0205f;
     float shelf_pk = is_shelf ? (shelf_base * win_shelf * pp_s) : 0.0f;
@@ -399,10 +399,10 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
     }
 
     // Hydrodynamic Fish-Weir / Nutrient Catch Basin + 100% Closed-Mass Mineral Remineralization!
-    // Decaying organic chem_b / chem_c / chem_d mineralizes strictly back into conserved inorganic chem_a!
+    // Open-water plankton remineralizes crisply (keeping reef blooms optically localized -> rewards TK_EYE & built fish-weirs!)
     bool in_weir = (wall_nbrs >= 2u && !is_wall);
-    float b_dec = in_weir ? 0.9988f : 0.9960f;
-    float c_dec = in_weir ? 0.9990f : 0.9968f;
+    float b_dec = in_weir ? 0.9988f : 0.9956f;
+    float c_dec = in_weir ? 0.9990f : 0.9964f;
     float d_dec = 0.9580f;
     float loss_b = cb * (1.0f - b_dec);
     float loss_c = cc * (1.0f - c_dec);
@@ -616,11 +616,11 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
         u32 idx = (u32(iy) << SY) | u32(ix);
         float fx_ev = 0.0f, fy_ev = 0.0f;
         auto threat_at = [&](u32 wi) -> float {
-            return float(ld_nc_u32(wb.cell_occ + wi)) + fabsf_dev(ld_acoust_lane(wb.acoust, wi, 0u)) * 3.0f;
+            return float(ld_nc_u32(wb.cell_occ + wi)) + fabsf_dev(ld_acoust_lane(wb.acoust, wi, 0u)) * 3.4f;
         };
         #pragma unroll
-        for (i32 d = 1; d <= 4; ++d) {
-            float wt = (d == 1) ? 1.80f : (d == 2 ? 1.25f : (d == 3 ? 0.78f : 0.48f));
+        for (i32 d = 1; d <= 5; ++d) {
+            float wt = (d == 1) ? 1.85f : (d == 2 ? 1.28f : (d == 3 ? 0.82f : (d == 4 ? 0.52f : 0.32f)));
             u32 iL = (u32(iy) << SY) | u32((ix - d) & i32(MX));
             u32 iR = (u32(iy) << SY) | u32((ix + d) & i32(MX));
             u32 iU = (u32((iy - d) & i32(MY)) << SY) | u32(ix);
@@ -642,8 +642,8 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
         u32 fR = (u32(iy) << SY) | u32((ix + 3) & i32(MX));
         u32 fU = (u32((iy - 3) & i32(MY)) << SY) | u32(ix);
         u32 fD = (u32((iy + 3) & i32(MY)) << SY) | u32(ix);
-        float fx = fx_ev * 0.85f + (ld_nc_f32(wb.chem_b + fR) - ld_nc_f32(wb.chem_b + fL)) * 0.22f;
-        float fy = fy_ev * 0.85f + (ld_nc_f32(wb.chem_b + fD) - ld_nc_f32(wb.chem_b + fU)) * 0.22f;
+        float fx = fx_ev * 0.85f + (ld_nc_f32(wb.chem_b + fR) - ld_nc_f32(wb.chem_b + fL)) * 0.18f;
+        float fy = fy_ev * 0.85f + (ld_nc_f32(wb.chem_b + fD) - ld_nc_f32(wb.chem_b + fU)) * 0.18f;
         u32 rr = mix(seed ^ (tick * 31337u) ^ (oid * 997u));
         fx += (float(i32(rr & 255u) - 128) * 0.0014f);
         fy += (float(i32((rr >> 8) & 255u) - 128) * 0.0014f);
