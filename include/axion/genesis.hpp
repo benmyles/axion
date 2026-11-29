@@ -207,8 +207,12 @@ struct alignas(16) BodyPhenotype {
 static_assert(sizeof(BodyPhenotype) % 16 == 0);
 
 // ---------------------------------------------------------------------------
-// Embodied Creature Runtime State in the Living 256x256 GPU World
+// Embodied Creature Runtime State in the Living GPU World (Pure Emergence!)
 // ---------------------------------------------------------------------------
+// ZERO hardcoded neurotransmitters (no DA/ACh/NE/TD/curiosity/mirror hacks).
+// Organisms carry 4 anonymous internal diffusible chemical channels `chem_sig[0..3]`
+// secreted strictly by evolved TK_NEU_MOD cells, plus raw physical interoception
+// (ATP, dATP, HP, dHP, body_temp) so any internal signaling system can evolve freely.
 struct alignas(16) CreatureState {
     float x, y;
     float vx, vy;
@@ -221,11 +225,10 @@ struct alignas(16) CreatureState {
     float carry_b;
     float carry_c;
     float prev_atp;
-    float da_baseline; // Schultz TD Reward Prediction Error baseline
-    float prev_sens;
-    float mod_da;
-    float mod_ach;
-    float mod_ne;
+    float prev_hp;
+    float last_d_atp;    // Raw physical metabolic energy flux (interoception)
+    float last_d_hp;     // Raw physical tissue damage flux (interoception)
+    float chem_sig[4];   // 4 anonymous internal diffusible signaling channels secreted by evolved TK_NEU_MOD cells
 
     // Emergent effector commands integrated directly from spikes landing on MUSCLE / GRASP / GLAND cells!
     float mot_thrust;
@@ -239,7 +242,7 @@ struct alignas(16) CreatureState {
     float mot_vocal2;
     float mot_secrete;
 
-    u32 alive;          // 0=dead/empty, 1=living, 2=gestating
+    u32 alive;          // 0=dead/empty, 1=living, 2=gestating/dying
     u32 age;
     u32 generation;
     u32 lineage_id;
@@ -255,37 +258,22 @@ struct alignas(16) CreatureState {
     u32 syn_rewires;
     u64 spikes_total;
     float energy_gained;
-    float home_dx;      // Inner-ear vestibular path-integration displacement from last shelter/birth!
-    float home_dy;
-    float int_da;       // Cross-layer VTA/BF intrinsic predictive dopamine broadcast from TK_NEU_MOD spikes!
-    float int_ach;      // Cross-layer intrinsic ACh attention broadcast from TK_NEU_MOD spikes!
     float last_heard_theta; // Passive telemetry ONLY: heading when conspecific call arrived (never read by brain!)
-    u32 last_heard_tick;    // Tick when conspecific call arrived (for real reciprocal vocal-duet coordination!)
-    u32 resp_heard_tick;    // Passive telemetry ONLY: separate timer for listener-response meter (never clears last_heard_tick!)
-    u32 last_vocal_tick;    // Tick of this organism's last vocal emission (for reciprocal vocal-duet coordination!)
-    u8 last_vocal_band;     // 0=v0 bass rally, 1=v1 sonar/alarm chirp, 2=v2 harmonic social/concept
-    u8 last_heard_band;     // Dominant vocal band (0|1|2) most recently heard by TK_EAR (for vocal mimicry & duets!)
-    u8 prev_vocal_band;     // Previous vocal band (0|1|2, 3=none) for 2-syllable compositional resonance!
-    u8 prev_vocal_age;      // Ticks elapsed between prev_vocal_band and last_vocal_band (0..255)
+    u32 last_heard_tick;    // Passive telemetry ONLY: tick when acoustic wave arrived
+    u32 resp_heard_tick;    // Passive telemetry ONLY: listener-response meter
+    u32 last_vocal_tick;    // Tick of this organism's last acoustic emission (pneumatic breath physics)
+    u8 last_vocal_band;     // Passive telemetry: dominant vocal band (0|1|2)
+    u8 last_heard_band;     // Passive telemetry: dominant heard band (0|1|2)
+    u8 prev_vocal_band;     // Passive telemetry: previous vocal band (0|1|2, 3=none)
+    u8 prev_vocal_age;      // Passive telemetry: ticks between emissions
 
     // Unified 3D Cellular Tissue Layer Slabs & Post-Natal Maturation Stage!
     u16 num_layers;
     u16 carried_obj; // INVALID_OBJ or index into WorldObjects
-    u8 growth_stage;  // 0=hatchling, 1=juvenile, 2=adult (grows live during life!)
-    i8 voc_da_q;      // Dedicated Songbird VTA -> Area-X vocal performance RPE (-64..+64; isolates vocal from locomotor DA!)
-    u8 peer_tpl_band; // LSO-localized nearby peer auditory vocal template (0|1|2, 3=none; pure 2D wavefield excess!)
-    u8 peer_tpl_age;  // Ticks since localized peer template arrived (0..255; >4=stale)
+    u8 growth_stage; // 0=hatchling, 1=juvenile, 2=adult (grows live during life!)
+    u8 last_action_code; // Passive telemetry only
+    u8 _pad_cs[2];
     u32 layer_slabs[MAX_LAYERS_PER_CREATURE]; // GPU TissueSlab indices (up to 64 layers = 16,384 cells/neurons!)
-
-    // Pillar 3 & 4 Extended State (appended after layer_slabs so AXGEN013 v55 checkpoints load cleanly via prefix!)
-    float v_est;          // Learned Ventral-Striatal / TK_NEU_MOD internal TD state-value V(s) in [-0.85, +0.85]
-    float prev_v_est;     // Previous tick V(s_{t-1}) for local Schultz TD error delta = r + 0.96*V(s') - V(s)
-    float pred_err_ema;   // Cortical apical predictive-coding mismatch EMA (intrinsic curiosity / active inference)
-    float prev_pred_err;  // Previous tick pred_err_ema for Schmidhuber learning-progress curiosity
-    u8 last_action_code;  // Most recent skilled motor action (0=idle,1=dig,2=build,3=craft,4=temper,5=hunt,6=beacon/trap,7=share)
-    u8 obs_action_tpl;    // Mirror-neuron observed nearby peer motor action (0=none, 1..7)
-    u8 obs_action_age;    // Ticks since visual peer-action observation (0..255)
-    u8 voc_chord_flags;   // 2-formant combinatorial vocal chord register (bits 0..2: secondary formant, bit 3: chord active)
 };
 
 // ---------------------------------------------------------------------------

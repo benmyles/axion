@@ -33,8 +33,6 @@ KERNEL void genesis_pop_init(GenesisDNA *dnas, CreatureState *creatures, u8 *nee
     if (i >= pop_n) return;
     CreatureState cr{};
     cr.carried_obj = INVALID_OBJ;
-    cr.peer_tpl_band = 3u;
-    cr.peer_tpl_age = 255u;
     cr.prev_vocal_band = 3u;
     cr.prev_vocal_age = 255u;
     for (u32 l = 0; l < MAX_LAYERS_PER_CREATURE; ++l) cr.layer_slabs[l] = INVALID_SLAB;
@@ -51,6 +49,7 @@ KERNEL void genesis_pop_init(GenesisDNA *dnas, CreatureState *creatures, u8 *nee
             cr.atp = 28.0f;
             cr.prev_atp = 28.0f;
             cr.hp = 100.0f;
+            cr.prev_hp = 100.0f;
             cr.body_temp = 0.45f;
             cr.alive = 1u;
             cr.generation = 1u;
@@ -166,8 +165,8 @@ KERNEL_LB(256, 1) void genesis_build_worklist(const CreatureState *creatures, Ti
             // - Below 65% biomass capacity: constant 1.00x solar/geothermal primary productivity (zero boost to crashed lesions!)
             // - Above 65% capacity: living biomass sequesters finite dissolved carbon/nutrients smoothly down to 0.35x,
             //   preventing slot-cap saturation while pushing dense populations up the hunting & compositional tech ladder!
-            float over = (occ_frac > 0.65f) ? (occ_frac - 0.65f) : 0.0f;
-            float pp_scale = clampf(1.00f - 1.15f * over, 0.35f, 1.00f);
+            float over = (occ_frac > 0.40f) ? (occ_frac - 0.40f) : 0.0f;
+            float pp_scale = clampf(1.00f - 1.35f * over, 0.15f, 1.00f);
             wb.eco_state[0] = alive_f;
             wb.eco_state[1] = sum_atp;
             wb.eco_state[2] = pp_scale;
@@ -242,8 +241,6 @@ KERNEL void genesis_check_extinct(GenesisDNA *dnas, CreatureState *creatures, u8
         cr.layer_slabs[0] = sl0;
         cr.num_layers = 1u;
         cr.carried_obj = INVALID_OBJ;
-        cr.peer_tpl_band = 3u;
-        cr.peer_tpl_age = 255u;
         cr.prev_vocal_band = 3u;
         cr.prev_vocal_age = 255u;
         cr.x = rand_unit(r) * float(world_w);
@@ -252,6 +249,7 @@ KERNEL void genesis_check_extinct(GenesisDNA *dnas, CreatureState *creatures, u8
         cr.atp = 28.0f;
         cr.prev_atp = 28.0f;
         cr.hp = 100.0f;
+        cr.prev_hp = 100.0f;
         cr.body_temp = 0.45f;
         cr.alive = 2u;
         cr.generation = (donor != ~0u) ? (creatures[donor].generation + 1u) : 1u;
@@ -309,8 +307,8 @@ KERNEL_LB(256, 4) void genesis_snn_bench_infer(const GenesisDNA *dnas, u64 *neur
 
     snn_run_single_stripe<false, false, false, true>(dna, tid, 0u, n_substeps,
                                                      vs, va, ua, ring, ema, tk, refrac, plat, slow,
-                                                     syn_reg, sens_c, 32, 24, 12, abl, s_ring, nullptr, nullptr, nullptr,
-                                                     spk_acc, ed_acc, rw_acc, 1u, false, false);
+                                                     syn_reg, sens_c, 32, 24, -16, 12, abl, s_ring, nullptr, nullptr, nullptr,
+                                                     spk_acc, ed_acc, rw_acc, 1u, false, fastp);
 
     neurons[nbase + tid] = pack_neuron(vs, va, ua, ring, ema, tk, refrac, plat, slow, fastp);
     u32 wspk = warp_add_u32(spk_acc);
@@ -376,8 +374,8 @@ KERNEL_LB(256, 4) void genesis_snn_bench_plastic(const GenesisDNA *dnas, u64 *ne
 
     snn_run_single_stripe<true, false, false, true>(dna, tid, 0u, n_substeps,
                                                     vs, va, ua, ring, ema, tk, refrac, plat, slow,
-                                                    syn_reg, sens_c, 32, 24, 12, abl, s_ring, s_tk, nullptr, s_mod_w,
-                                                    spk_acc, ed_acc, rw_acc, 1u, false, false, fastp);
+                                                    syn_reg, sens_c, 32, 24, -16, 12, abl, s_ring, s_tk, nullptr, s_mod_w,
+                                                    spk_acc, ed_acc, rw_acc, 1u, false, fastp);
 
     neurons[nbase + tid] = pack_neuron(vs, va, ua, ring, ema, tk, refrac, plat, slow, fastp);
     #pragma unroll

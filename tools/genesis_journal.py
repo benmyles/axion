@@ -1,4 +1,4 @@
-# Axion Genesis v57 — Single Consolidated High-Fidelity Visual Infographic (infographic.webp)
+# Axion Genesis v58 — Single Consolidated High-Fidelity Visual Infographic (infographic.webp)
 # 2400x1480 self-explanatory visual sheet designed for any software engineer with zero
 # neuroscience or project jargon:
 #   1. Left Hero       : High-fidelity living ocean world & swimming multi-organ creatures
@@ -20,7 +20,7 @@ GEN_TK_COLORS = {
     9: ("#4be0a5", "Signal Neuron"),
     10: ("#f25f5c", "Balance Neuron"),
     11: ("#b975f5", "Feedback Gate"),
-    12: ("#45c7f5", "Reward Hub"),
+    12: ("#45c7f5", "Signal Gland"),
 }
 
 GEN_LINEAGE_COLORS = ("#f7c948", "#3ee6a8", "#f26b6b", "#45c7f5", "#c77dff", "#f2994a", "#9be564", "#ff7eb6")
@@ -705,7 +705,7 @@ def genesis_plate_drawing(data, b):
     # HEADER RIBBON (Plain English, Software-Engineer Friendly)
     # =========================================================================
     run_id = b.get("id", 0)
-    run_tag = f"AXION GENESIS v57   ·   RUN {run_id:05d}   ·   {b.get('date','')[:10]}   ·   ZERO LLMS · ZERO BACKPROP · 100% GPU PHYSICS"
+    run_tag = f"AXION GENESIS v58   ·   RUN {run_id:05d}   ·   {b.get('date','')[:10]}   ·   PURE EMERGENCE · ZERO DESIGNED BRAINS · 100% GPU PHYSICS"
     d.text(32, 28, run_tag, 12.2, OBS_EMERALD, MONO, 700, space=1.4)
     d.text(32, 66, short(b.get("title", "Axion Genesis"), 64), 31.0, OBS_TEXT, SERIF, 600)
     d.text(32, 93, short(b.get("subtitle", ""), 132), 14.0, OBS_SUB, SANS, 400)
@@ -1015,11 +1015,11 @@ def genesis_plate_drawing(data, b):
     d.text(gx_b + 16, 660, "HOW THIS 3D BRAIN WORKS", 11.2, OBS_CYAN, MONO, 700, space=0.9)
 
     regions = [
-        (OBS_VIOLET, "Top Layers · Deep Planning", "Chains multi-step plans, remembers goals & explores."),
-        ("#58b8ff", "Middle · Spatial Map", "Tracks where home, food & landmarks are in space."),
-        (OBS_CYAN, "Mid-Low · Working Memory", "Holds recent sights/sounds alive even in darkness."),
-        (OBS_EMERALD, "Lower · Senses & Speech", "Recognizes prey, predators, tools & sound patterns."),
-        (OBS_GOLD, "Bottom (L0) · Body Link", "Direct wires to eyes, ears, muscles, claws & voice."),
+        (OBS_VIOLET, "Uniform Layers (L0..L63)", "Identical cell equations everywhere — zero designed roles."),
+        ("#58b8ff", "3D Crawling Axons", "Wires grow along chemical gradients with real path delays."),
+        (OBS_CYAN, "4 Internal Chem Signals", "Anonymous diffusible signals secreted by evolved cells."),
+        (OBS_EMERALD, "Evolvable Plasticity LUTs", "Local spike-timing rules mutate in DNA (zero backprop)."),
+        (OBS_GOLD, "Outer Body Surface (L0)", "Physical eyes, ears, taste, muscles, claws & glands."),
     ]
     for ri, (rcol, rtitle, rdesc) in enumerate(regions):
         ry = 682 + ri * 46
@@ -1030,10 +1030,10 @@ def genesis_plate_drawing(data, b):
     d.rule(gx_b + 14, 916, gx_b + 344, 916, OBS_BORDER, 1.0)
     d.text(gx_b + 16, 935, "NEURON & WIRE COLORS", 10.6, OBS_MUTED, MONO, 700, space=0.8)
     bkeys = [
-        (OBS_EMERALD, "Signal neuron (~78%)"),
-        (OBS_CORAL, "Balance neuron (~20%)"),
-        (OBS_CYAN, "Upward sensory wire"),
-        (OBS_VIOLET, "Top-down feedback"),
+        (OBS_EMERALD, "Excitatory neuron"),
+        (OBS_CORAL, "Inhibitory neuron"),
+        (OBS_CYAN, "Upward wire (+z)"),
+        (OBS_VIOLET, "Feedback wire (-z)"),
     ]
     for ki, (kcol, klbl) in enumerate(bkeys):
         kx = gx_b + 16 + (ki % 2) * 168
@@ -1052,7 +1052,7 @@ def genesis_plate_drawing(data, b):
         _obs_card(
             d, 1134, 1054, 1238, 380,
             "4 · PROOF IT WORKS — EVOLUTION, FEATURE TESTS & REAL BEHAVIOR",
-            "Brain Complexity Grew Over Time & Turning Off Any Brain Feature Hurts Survival",
+            "Emergent Growth Over Generations & Honest Feature-Off Ablations",
             OBS_EMERALD, f"{_gen_i(sm,'ticks'):,} ticks · {_gen_f(sm,'ticks/s'):.0f} ticks/s",
         )
         # Left half of Panel 4: Brain Size Growth Curve + Plain-English Behavior Tiles
@@ -1099,7 +1099,7 @@ def genesis_plate_drawing(data, b):
                 ("evolved_frozen", "No Live Learning (Weights Frozen)", OBS_CYAN),
                 ("evolved_no_apical", "No Top-Down Feedback", OBS_VIOLET),
                 ("evolved_zero_delay", "No Signal Timing Delays", "#69a8ff"),
-                ("evolved_no_neuromod", "No Reward / Attention Signals", OBS_GOLD),
+                ("evolved_no_neuromod", "No Internal Chem Signals", OBS_GOLD),
                 ("evolved_deaf", "Deafened (No Hearing / Calls)", OBS_COPPER),
                 ("evolved_blind", "Blinded (No Vision)", OBS_CORAL),
                 ("drift_unselected", "Random Evolution (No Selection)", "#7f969c"),

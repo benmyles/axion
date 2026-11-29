@@ -266,8 +266,6 @@ struct GenesisGpu {
         for (u32 i = 0; i < pop_n; ++i) {
             for (u32 l = 0; l < MAX_LAYERS_PER_CREATURE; ++l) crs[i].layer_slabs[l] = INVALID_SLAB;
             crs[i].carried_obj = INVALID_OBJ;
-            crs[i].peer_tpl_band = 3u;
-            crs[i].peer_tpl_age = 255u;
             crs[i].prev_vocal_band = 3u;
             crs[i].prev_vocal_age = 255u;
             if (i >= spawn_n || next_sl >= max_layers) continue;
@@ -285,6 +283,7 @@ struct GenesisGpu {
             crs[i].atp = 28.0f;
             crs[i].prev_atp = 28.0f;
             crs[i].hp = 100.0f;
+            crs[i].prev_hp = 100.0f;
             crs[i].body_temp = 0.45f;
             crs[i].alive = 1u;
             crs[i].generation = base_gen;
@@ -498,7 +497,7 @@ void save_checkpoint(const std::string &path, u32 tick, u32 seed, const std::vec
                      const std::vector<CreatureState> &crs) {
     std::ofstream out(path, std::ios::binary);
     if (!out) throw std::runtime_error("cannot write genesis checkpoint " + path);
-    const char magic[8] = {'A', 'X', 'G', 'E', 'N', '0', '1', '5'};
+    const char magic[8] = {'A', 'X', 'G', 'E', 'N', '0', '1', '6'};
     out.write(magic, 8);
     u32 n = u32(dnas.size());
     out.write(reinterpret_cast<const char *>(&n), sizeof(n));
@@ -514,12 +513,8 @@ void load_checkpoint(const std::string &path, u32 &tick, u32 &seed, std::vector<
     if (!in) throw std::runtime_error("cannot read genesis checkpoint " + path);
     char magic[8]{};
     in.read(magic, 8);
-    bool is_v15 = (std::memcmp(magic, "AXGEN015", 8) == 0);
-    bool is_v14 = (std::memcmp(magic, "AXGEN014", 8) == 0);
-    bool is_v13 = (std::memcmp(magic, "AXGEN013", 8) == 0);
-    bool is_v12 = (std::memcmp(magic, "AXGEN012", 8) == 0);
-    if (!is_v15 && !is_v14 && !is_v13 && !is_v12)
-        throw std::runtime_error("incompatible checkpoint version (expected AXGEN012..015 CA-DNA): " + path);
+    if (std::memcmp(magic, "AXGEN016", 8) != 0)
+        throw std::runtime_error("incompatible checkpoint version (expected AXGEN016 pure-emergence CA-DNA): " + path);
     u32 n = 0;
     in.read(reinterpret_cast<char *>(&n), sizeof(n));
     in.read(reinterpret_cast<char *>(&tick), sizeof(tick));
@@ -527,29 +522,9 @@ void load_checkpoint(const std::string &path, u32 &tick, u32 &seed, std::vector<
     if (n == 0 || n > MAX_POP * 4u) throw std::runtime_error("corrupt population count in " + path);
     dnas.resize(n);
     in.read(reinterpret_cast<char *>(dnas.data()), std::streamsize(n * sizeof(GenesisDNA)));
-    if (is_v15) {
-        crs.resize(n);
-        in.read(reinterpret_cast<char *>(crs.data()), std::streamsize(n * sizeof(CreatureState)));
-        has_states = true;
-    } else if (is_v14 || is_v13) {
-        crs.assign(n, CreatureState{});
-        constexpr size_t prefix32_bytes = offsetof(CreatureState, layer_slabs) + 32u * sizeof(u32);
-        constexpr size_t tail_bytes = sizeof(CreatureState) - offsetof(CreatureState, v_est);
-        size_t stride_old = is_v14 ? ((prefix32_bytes + tail_bytes + 15u) & ~size_t(15u))
-                                   : ((prefix32_bytes + 15u) & ~size_t(15u));
-        std::vector<char> raw_old(n * stride_old);
-        in.read(raw_old.data(), std::streamsize(raw_old.size()));
-        for (u32 i = 0; i < n; ++i) {
-            const char *src = raw_old.data() + size_t(i) * stride_old;
-            std::memcpy(&crs[i], src, prefix32_bytes);
-            for (u32 l = 32u; l < MAX_LAYERS_PER_CREATURE; ++l) crs[i].layer_slabs[l] = INVALID_SLAB;
-            if (is_v14) std::memcpy(&crs[i].v_est, src + prefix32_bytes, tail_bytes);
-        }
-        has_states = true;
-    } else {
-        crs.clear();
-        has_states = false;
-    }
+    crs.resize(n);
+    in.read(reinterpret_cast<char *>(crs.data()), std::streamsize(n * sizeof(CreatureState)));
+    has_states = true;
 }
 
 void emit_visual_snapshot(GenesisGpu &gpu, const std::vector<GenesisDNA> &dnas,
@@ -2391,7 +2366,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "qa r dl");
             for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u) {
                 cs[i].hp = 100.0f; cs[i].body_temp = 0.50f;
-                cs[i].atp = 24.0f; cs[i].prev_atp = 24.0f; cs[i].da_baseline = 0.0f; // Prevent max_atp glycogen saturation across 16+ trials!
+                cs[i].atp = 24.0f; cs[i].prev_atp = 24.0f; cs[i].last_d_atp = 0.0f; // Prevent max_atp glycogen saturation across 16+ trials!
             }
             s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "qa r ul");
             // Uniform anechoic acoustic room broadcast (zero undecayed self-echo pileup!)
@@ -2545,7 +2520,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                 cs[si].vx = 0.0f; cs[si].vy = 0.0f; cs[si].theta = 3.14159f;
                 for (u32 idx_u : {ti, si}) if (cs[idx_u].alive == 1u) {
                     cs[idx_u].hp = 100.0f; cs[idx_u].body_temp = 0.50f;
-                    cs[idx_u].atp = 24.0f; cs[idx_u].prev_atp = 24.0f; cs[idx_u].da_baseline = 0.0f;
+                    cs[idx_u].atp = 24.0f; cs[idx_u].prev_atp = 24.0f; cs[idx_u].last_d_atp = 0.0f;
                     if (idx_u == si && cs[idx_u].age > 90u) cs[idx_u].age = 20u;
                 }
             }
@@ -2712,7 +2687,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "dm tr dl");
             for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u) {
                 cs[i].hp = 100.0f; cs[i].body_temp = 0.50f;
-                cs[i].atp = 24.0f; cs[i].prev_atp = 24.0f; cs[i].da_baseline = 0.0f;
+                cs[i].atp = 24.0f; cs[i].prev_atp = 24.0f; cs[i].last_d_atp = 0.0f;
             }
             s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "dm tr ul");
             for (u32 k = 0; k < 4u; ++k, ++sim_t) { set_dm_aud(is_q1 ? 0 : 1); gpu.step_brains(sim_t, abl); gpu.step_bodies(sim_t, seed, abl); }
@@ -2939,7 +2914,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "cx r dl");
             for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u) {
                 cs[i].hp = 100.0f; cs[i].body_temp = 0.50f;
-                cs[i].atp = 24.0f; cs[i].prev_atp = 24.0f; cs[i].da_baseline = 0.0f;
+                cs[i].atp = 24.0f; cs[i].prev_atp = 24.0f; cs[i].last_d_atp = 0.0f;
             }
             s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "cx r ul");
             auto set_cx_aud = [&](int band, bool with_p) {
@@ -3080,7 +3055,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "nm r dl");
             for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u) {
                 cs[i].hp = 100.0f; cs[i].body_temp = 0.50f;
-                cs[i].atp = 24.0f; cs[i].prev_atp = 24.0f; cs[i].da_baseline = 0.0f;
+                cs[i].atp = 24.0f; cs[i].prev_atp = 24.0f; cs[i].last_d_atp = 0.0f;
             }
             s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "nm r ul");
             auto set_nm_aud = [&](int band, bool with_p) {
@@ -3210,7 +3185,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "p2 r dl");
             for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u) {
                 cs[i].hp = 100.0f; cs[i].body_temp = 0.50f;
-                cs[i].atp = 24.0f; cs[i].prev_atp = 24.0f; cs[i].da_baseline = 0.0f;
+                cs[i].atp = 24.0f; cs[i].prev_atp = 24.0f; cs[i].last_d_atp = 0.0f;
             }
             s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "p2 r ul");
 
@@ -3258,7 +3233,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             // Window 2 (ticks 5..9): IDENTICAL neutral query `v1` in dark silence -> produce Syl 2 (flipped order)!
             s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "p2 2dl");
             for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u) {
-                cs[i].atp = 24.0f; cs[i].prev_atp = 24.0f; cs[i].da_baseline = 0.0f;
+                cs[i].atp = 24.0f; cs[i].prev_atp = 24.0f; cs[i].last_d_atp = 0.0f;
             }
             s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "p2 2ul");
             s.d.check(s.d.upload(DevicePtr(gpu.wb.light), l_dark.data(), WORLD_CELLS * sizeof(float)), "p2 2l");
@@ -3389,7 +3364,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "ic r dl");
             for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u) {
                 cs[i].hp = 100.0f; cs[i].body_temp = 0.50f;
-                cs[i].atp = 24.0f; cs[i].prev_atp = 24.0f; cs[i].da_baseline = 0.0f;
+                cs[i].atp = 24.0f; cs[i].prev_atp = 24.0f; cs[i].last_d_atp = 0.0f;
             }
             s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "ic r ul");
 
@@ -3551,7 +3526,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                 s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "p3 wdl");
                 for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u) {
                     cs[i].hp = 100.0f; cs[i].body_temp = 0.50f;
-                    cs[i].atp = 24.0f; cs[i].prev_atp = 24.0f; cs[i].da_baseline = 0.0f;
+                    cs[i].atp = 24.0f; cs[i].prev_atp = 24.0f; cs[i].last_d_atp = 0.0f;
                 }
                 s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "p3 wul");
                 if (wi == 0) {
@@ -3702,7 +3677,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "g18 rdl");
             for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u) {
                 cs[i].hp = 100.0f; cs[i].body_temp = 0.50f;
-                cs[i].atp = 24.0f; cs[i].prev_atp = 24.0f; cs[i].da_baseline = 0.0f;
+                cs[i].atp = 24.0f; cs[i].prev_atp = 24.0f; cs[i].last_d_atp = 0.0f;
             }
             s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "g18 rul");
 
@@ -3869,7 +3844,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "e19 rdl");
             for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u) {
                 cs[i].hp = 100.0f; cs[i].body_temp = 0.50f;
-                cs[i].atp = 24.0f; cs[i].prev_atp = 24.0f; cs[i].da_baseline = 0.0f;
+                cs[i].atp = 24.0f; cs[i].prev_atp = 24.0f; cs[i].last_d_atp = 0.0f;
             }
             s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "e19 rul");
 
@@ -4057,7 +4032,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "t20 rdl");
             for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u) {
                 cs[i].hp = 100.0f; cs[i].body_temp = 0.50f;
-                cs[i].atp = 24.0f; cs[i].prev_atp = 24.0f; cs[i].da_baseline = 0.0f;
+                cs[i].atp = 24.0f; cs[i].prev_atp = 24.0f; cs[i].last_d_atp = 0.0f;
             }
             s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "t20 rul");
 
@@ -4187,14 +4162,15 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             auto eval_cue_v = [&](int cue_kind) -> double {
                 s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "t21 edl");
                 for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u) {
-                    cs[i].atp = 22.0f; cs[i].prev_atp = 22.0f; cs[i].hp = 100.0f;
-                    cs[i].v_est = 0.0f; cs[i].prev_v_est = 0.0f; cs[i].da_baseline = 0.0f;
+                    cs[i].atp = 22.0f; cs[i].prev_atp = 22.0f; cs[i].hp = 100.0f; cs[i].prev_hp = 100.0f;
+                    cs[i].last_d_atp = 0.0f; cs[i].last_d_hp = 0.0f;
+                    for (u32 c = 0; c < 4u; ++c) cs[i].chem_sig[c] = 0.0f;
                 }
                 s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "t21 eul");
                 for (u32 k = 0; k < 5u; ++k, ++sim_t) { set_cue(cue_kind); gpu.step_brains(sim_t, abl); gpu.step_bodies(sim_t, seed, abl); }
                 s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "t21 epost");
                 double sv = 0.0; u32 sn = 0u;
-                for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u && ok_m[i]) { sv += double(cs[i].v_est); ++sn; }
+                for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u && ok_m[i]) { sv += double(cs[i].chem_sig[0]); ++sn; }
                 for (u32 k = 0; k < 3u; ++k, ++sim_t) { set_cue(0); gpu.step_brains(sim_t, abl); gpu.step_bodies(sim_t, seed, abl); }
                 return sn ? (sv / double(sn)) : 0.0;
             };
@@ -4303,7 +4279,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                     cs[i].x = bx; cs[i].y = by; cs[i].theta = 0.0f; cs[i].vx = 0.0f; cs[i].vy = 0.0f;
                     cs[i].atp = 20.0f; cs[i].prev_atp = 20.0f; cs[i].hp = 100.0f; cs[i].body_temp = 0.50f;
                     cs[i].age = 40u; cs[i].carry_soil = 0.65f; cs[i].carried_obj = INVALID_OBJ;
-                    cs[i].da_baseline = 0.0f;
+                    cs[i].last_d_atp = 0.0f; cs[i].last_d_hp = 0.0f;
                     u32 tj = 32u + i;
                     cs[tj].x = bx + 2.0f; cs[tj].y = by; cs[tj].theta = 3.14159f; cs[tj].vx = 0.0f; cs[tj].vy = 0.0f;
                     cs[tj].atp = 22.0f; cs[tj].prev_atp = 22.0f; cs[tj].hp = 100.0f; cs[tj].body_temp = 0.50f;
@@ -4815,7 +4791,7 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
                 if (cs[a].alive == 1u) {
                     if (cs[a].age > 60u) { cs[a].age = 40u; dirty = true; } // Keep lab cleanly at 4 dialogue agents!
                     if (cs[a].body_temp < 0.44f || cs[a].body_temp > 0.56f) { cs[a].body_temp = 0.50f; dirty = true; }
-                    if (cs[a].atp < 20.0f || cs[a].atp > 28.0f) { cs[a].atp = 24.0f; cs[a].prev_atp = 24.0f; cs[a].da_baseline = 0.0f; dirty = true; }
+                    if (cs[a].atp < 20.0f || cs[a].atp > 28.0f) { cs[a].atp = 24.0f; cs[a].prev_atp = 24.0f; cs[a].last_d_atp = 0.0f; dirty = true; }
                     if (cs[a].hp < 65.0f) { cs[a].hp = 65.0f; dirty = true; }
                 }
             }
@@ -4853,7 +4829,7 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
                 pulse_all(DevicePtr(gpu.wb.acoust_v1), 1.6f);
                 std::vector<float> dk(WORLD_CELLS, 0.05f);
                 s.d.check(s.d.upload(DevicePtr(gpu.wb.light), dk.data(), WORLD_CELLS * sizeof(float)), "conv p2l");
-                for (u32 a = 0; a < group_n; ++a) if (cs[a].alive == 1u) { cs[a].atp = 24.0f; cs[a].prev_atp = 24.0f; cs[a].da_baseline = 0.0f; }
+                for (u32 a = 0; a < group_n; ++a) if (cs[a].alive == 1u) { cs[a].atp = 24.0f; cs[a].prev_atp = 24.0f; cs[a].last_d_atp = 0.0f; }
                 s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), group_n * sizeof(CreatureState)), "conv p2u");
             }
             if (is_phrase3_cmd && k == 10u) {
@@ -4862,7 +4838,7 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
                 pulse_all(DevicePtr(gpu.wb.acoust_v1), 0.0f, 6);
                 pulse_all(DevicePtr(gpu.wb.acoust_v2), 0.0f, 6);
                 pulse_all(DevicePtr(gpu.wb.acoust_p), 0.9f);
-                for (u32 a = 0; a < group_n; ++a) if (cs[a].alive == 1u) { cs[a].atp = 24.0f; cs[a].prev_atp = 24.0f; cs[a].da_baseline = 0.0f; }
+                for (u32 a = 0; a < group_n; ++a) if (cs[a].alive == 1u) { cs[a].atp = 24.0f; cs[a].prev_atp = 24.0f; cs[a].last_d_atp = 0.0f; }
                 s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), group_n * sizeof(CreatureState)), "conv p3u");
             }
             if (k == 2u && direct_atp_delta != 0.0f) {
@@ -4946,8 +4922,8 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
                 sum_v[a][2] += cs[a].mot_vocal2;
             }
             if (dirty) s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), group_n * sizeof(CreatureState)), "conv safe ul");
-            float cur_da = cs[0].mod_da + cs[0].int_da;
-            if (std::fabs(cur_da) > std::fabs(peak_da)) peak_da = cur_da;
+            float cur_sig = cs[0].chem_sig[0];
+            if (std::fabs(cur_sig) > std::fabs(peak_da)) peak_da = cur_sig;
             sum_thr += cs[0].mot_thrust; sum_trn += cs[0].mot_turn;
             sum_eat += cs[0].mot_eat; sum_dig += cs[0].mot_dig; sum_bld += cs[0].mot_build;
         }
@@ -5015,7 +4991,7 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
 
 int command(int argc, char **argv) {
     if (argc < 3 || std::string_view(argv[2]) == "--help") {
-        std::cout << R"(Axion Genesis v55  |  Blackwell SM 12.0 Bare-Metal Accelerated Neocortex Spiking Mind
+        std::cout << R"(Axion Genesis v58  |  Blackwell SM 12.0 Pure-Emergence Embodied Artificial Life
 
   ./axion genesis bench    [--pop N] [--substeps S] [--repeats R] [--world 256|512|1024]
   ./axion genesis evolve   [--pop N] [--max-areas L] [--max-syn-slabs S] [--world 256|512|1024] [--ticks T] [--seed S] [--challenge 0|1|2] [--controls] [--load FILE] [--save FILE] [--video FILE] [--video-title TITLE]
@@ -5024,11 +5000,10 @@ int command(int argc, char **argv) {
   ./axion genesis converse --load FILE [--group 1..4] [--script "teach_qa_01_v2,teach_qa_10_v0,ask_01,ask_10,ctx_food,distract,teach_ctx_v0,ctx_danger,distract,teach_ctx_v2,ctx_food,distract,ask_ctx,teach_rel_ab,teach_rel_bc,ask_rel_ac"]
 
 Every organism grows from ONE zygote stem cell via an expandable discrete CA-GRN rulebook
-(scalable oSVZ radial-glia neocortex up to 32 layers / 8,192 neurons / 192 syn/cell, active
-nonlinear 4-synapse NMDA dendritic subunits, PV+ top-k sparse coding, Payeur-Naud Burstprop
-& Mikulasch dendritic predictive coding, equilibrium Area-X vocal whitening, and 3-Sun
-Trisolaris-6 referential ecology on zero-spill 4 B/synapse Blackwell v4.u32 slabs) in a
-runtime-scalable 256x256 / 512x512 / 1024x1024 planet.
+(1..64 uniform tissue layers / up to 16,384 neurons / 192 syn/cell, identical biophysical laws
+on every layer, 4 anonymous internal diffusible signaling channels, evolvable 16x2-bit local
+plasticity LUTs, and closed-mass hydrodynamics, thermodynamics, optics, acoustics & compositional
+objects on zero-spill 4 B/synapse Blackwell v4.u32 slabs) in a 256x256 / 512x512 / 1024x1024 world.
 )";
         return 0;
     }
@@ -5055,7 +5030,7 @@ runtime-scalable 256x256 / 512x512 / 1024x1024 planet.
     if (sub == "evolve") {
         u32 pop_n = 512, max_layers = 0, max_syn_slabs = 0, world_size = WORLD_W, ticks = 2000, seed = 42, challenge = 1;
         bool controls = false;
-        std::string load_path, save_path, video_path, video_title = "AXION GENESIS V54";
+        std::string load_path, save_path, video_path, video_title = "AXION GENESIS V58";
         for (int i = 3; i < argc; ++i) {
             std::string_view f = argv[i];
             if (f == "--controls") { controls = true; continue; }
