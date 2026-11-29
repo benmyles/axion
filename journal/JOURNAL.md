@@ -1,6 +1,14 @@
 # Axion Genesis Evolution Journal
 
-2 recorded Genesis runs. Each run produces one consolidated visual infographic at `runs/<run>/infographic.webp`.
+3 recorded Genesis runs. Each run produces one consolidated visual infographic at `runs/<run>/infographic.webp`.
+
+## 00003 · Evolved Artificial Life — World, Growth & 3D Spiking Brain
+
+Completed 2026-11-29T04:27:57Z · [Infographic](runs/00000003-genesis/infographic.webp) · [Summary](runs/00000003-genesis/summary.json) · [Observations](runs/00000003-genesis/observations.json.gz)
+
+- Total spikes: 1,943,677,291 · Live weight updates: 3,470,078,967.
+
+1,024 organisms grew from 1 seed cell each on a 1024×1024 GPU ocean world over 44,000 ticks (168,680 births, Generation 315). Average brain reached 38 spiking neurons across 4.2 layers (peak 8 layers) with 8,969 prey hunted, 3,891 tools crafted, and 73,877 vocal replies. Learns live during life via local spike-timing plasticity — zero LLMs, zero backpropagation, zero hardcoded behaviors.
 
 ## 00002 · Evolved Artificial Life — World, Growth & 3D Spiking Brain
 

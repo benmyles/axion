@@ -1344,10 +1344,12 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                     u32 expect = u32(OBJ_PREY) | (u32(INVALID_OBJ) << 16);
                     u32 want_n = u32(OBJ_NONE) | (u32(INVALID_OBJ) << 16);
                     if (can_catch && atomic_cas_u32(reinterpret_cast<u32 *>(&ob.kind), expect, want_n) == expect) {
-                        // Seasonal edible vs toxic prey morphs (real chemical toxicity, zero organ-count checks!)
+                        // Seasonal edible vs neurotoxic daytime prey morphs (distinguishable by TK_EYE color vision!)
+                        // Pitch-dark nocturnal prey are deep-water non-toxic prey hunted strictly by TK_EAR + v1 sonar!
                         u32 bloom_phase = (((tick + 80u) / 180u) ^ abl.shift_chemistry) & 1u;
                         bool prey_is_warm = ((ob.flags & 8u) == 0u);
-                        bool prey_edible = (abl.challenge_tier == 0u) || (prey_is_warm == (bloom_phase == 0u));
+                        bool dark_hunt = (wb.light[idx] < 0.14f);
+                        bool prey_edible = (abl.challenge_tier == 0u) || dark_hunt || (prey_is_warm == (bloom_phase == 0u));
                         if (prey_edible) {
                             float gain = ob.energy * digest_mul;
                             cr.atp += gain; cr.energy_gained += gain;
@@ -1357,9 +1359,9 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                                 atomic_add_u32(&ctr->total_prey_caught, 1u);
                             }
                         } else {
-                            float dmg = 38.0f * (1.0f - 0.25f * bp.armor_factor);
+                            float dmg = 55.0f * (1.0f - 0.25f * bp.armor_factor);
                             cr.hp -= dmg;
-                            cr.atp -= 12.0f;
+                            cr.atp -= 20.0f;
                         }
                     }
                 } else if (!from_spear && (ob.kind == OBJ_FUEL || ob.kind == OBJ_CACHE) && cr.mot_eat > 0.15f && ob.energy > 0.5f) {
@@ -1674,7 +1676,8 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
     }
 
     // 7. Pure Physical 3-Band Acoustic Emission & Passive Communication Telemetry (ZERO Hardcoded Semantics!)
-    if (bp.gland_power > 0.1f && (cr.last_vocal_tick == 0u || tick >= cr.last_vocal_tick + 2u) &&
+    // Honest physical metabolic emission cost (0.032 ATP, 4-tick cooldown) + predator eavesdropping prunes meaningless static!
+    if (bp.gland_power > 0.1f && (cr.last_vocal_tick == 0u || tick >= cr.last_vocal_tick + 4u) &&
         (cr.mot_vocal0 > 0.24f || cr.mot_vocal1 > 0.24f || cr.mot_vocal2 > 0.24f)) {
         float res = (wb.material[fidx] == MAT_POLYMER || near_wall) ? 1.50f : 1.0f;
         u32 dom_b = 0u;
@@ -1682,11 +1685,11 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
         if (cr.mot_vocal1 > dom_v) { dom_b = 1u; dom_v = cr.mot_vocal1; }
         if (cr.mot_vocal2 > dom_v) { dom_b = 2u; dom_v = cr.mot_vocal2; }
         if (dom_v > 0.24f) {
-            float amp = 0.70f * bp.gland_power * dom_v * res;
+            float amp = 0.80f * bp.gland_power * dom_v * res;
             if (dom_b == 0u) atomic_add_f32(&wb.acoust_v0[idx], amp);
             else if (dom_b == 1u) atomic_add_f32(&wb.acoust_v1[idx], amp);
             else atomic_add_f32(&wb.acoust_v2[idx], amp);
-            cr.atp -= 0.004f * dom_v;
+            cr.atp -= 0.032f * dom_v;
             ++cr.vocal_pulses;
 
             // Passive scientific telemetry for measuring emergent context-linked vocalization
@@ -1812,12 +1815,12 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
         return;
     }
 
-    // 11. Natural Selection Reproduction with Real Developmental Maturity & Honest Gestational Cost!
+    // 11. Natural Selection Reproduction with Real Developmental Maturity (aligned to age==120 maturation!) & Honest Gestational Cost!
     float repro_thresh = 24.0f + 0.06f * bp.mass + float(dna.bio_params[10] & 15) * 0.25f;
     u32 rng = mix(seed ^ (tick * 0x9e3779b9u) ^ (cid * 0x85ebca6bu));
     bool wants_birth = abl.drift_mode
                            ? (((rng & 255u) == 0u) && (cr.atp > 6.0f))
-                           : (cr.age >= 80u && cr.atp >= repro_thresh);
+                           : (cr.age >= 100u && cr.atp >= repro_thresh);
 
     if (wants_birth) {
         u32 start = rng % pop_n;

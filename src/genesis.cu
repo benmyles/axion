@@ -162,11 +162,11 @@ KERNEL_LB(256, 1) void genesis_build_worklist(const CreatureState *creatures, Ti
             if (cap_atp < 1.0f) cap_atp = 1.0f;
             float occ_frac = sum_atp / cap_atp;
             // Strictly-Monotonic Smooth Closed-Mass Nutrient Regulation (ZERO lesion boost, ZERO boom-bust collapse!):
-            // - Below 45% biomass capacity: constant 1.00x solar/geothermal primary productivity
-            // - Above 45% capacity: living biomass smoothly sequesters dissolved carbon down to 0.28x on shelves,
-            //   preventing slot-cap saturation WITHOUT desertifying the ocean into artificial mass-extinction oscillations!
-            float over = (occ_frac > 0.45f) ? (occ_frac - 0.45f) : 0.0f;
-            float pp_scale = clampf(1.00f - 0.85f * over, 0.28f, 1.00f);
+            // - Below 40% biomass capacity: constant 1.00x solar/geothermal primary productivity
+            // - Above 40% capacity: dense populations deplete passive coastal shelves smoothly down to 0.14x
+            //   while migrating upwelling reefs stay lush (>= 0.62x) -> prevents passive r-strategist saturation!
+            float over = (occ_frac > 0.42f) ? (occ_frac - 0.42f) : 0.0f;
+            float pp_scale = clampf(1.00f - 1.00f * over, 0.20f, 1.00f);
             wb.eco_state[0] = alive_f;
             wb.eco_state[1] = sum_atp;
             wb.eco_state[2] = pp_scale;

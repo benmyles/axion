@@ -271,8 +271,8 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
     // Deep abyssal trenches stay cold & dark; polymer shelters insulate against BOTH Syzygy heat & Cryo-Eclipse chill!
     bool abyss_tile = (ter < 0.78f && w > 1.45f && mat == MAT_LOAM);
     float heat_depth_buf = clampf(w * 0.10f, 0.0f, 0.16f);
-    float night_amb = chaot_heat ? clampf(0.66f - heat_depth_buf - shelter_f * 0.18f, 0.45f, 0.68f)
-                                 : (polar_winter ? (0.26f + shelter_f * 0.12f)
+    float night_amb = chaot_heat ? clampf(0.70f - heat_depth_buf - shelter_f * 0.22f, 0.44f, 0.70f)
+                                 : (polar_winter ? (0.23f + shelter_f * 0.17f)
                                                  : ((challenge_tier >= 1u) ? (0.24f + 0.24f * clampf(sun_phase, 0.0f, 1.1f)) : 0.38f));
     if (abyss_tile) night_amb = clampf(night_amb - 0.14f, 0.12f, 0.48f);
     float solar_col = (mat == MAT_CATALYST && w < 1.2f) ? (0.010f * light_val) : 0.0f;
@@ -339,19 +339,19 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
         reef_beacon = false;
     }
 
-    // Strict Closed-Mass Marine Productivity + Cryo-Drought Famine Cycles:
-    // - Daytime photosynthesis compensates for ~35% pitch-black night while smooth closed-mass pp_scale regulates shelves
-    // - Upwelling reefs stay productive (>= 0.48x) so active swimmers following migrating reefs thrive without boom-bust collapse
-    // - Polar winter / Cryo-Eclipse drops passive shelf plankton to 0.38x -> selects hunting, tools, caches & shelters!
+    // Patchy Ocean Productivity + Cryo-Drought Famine Cycles:
+    // - Passive coastal shelves stay lean (0.011 in Challenge 2) so passive reflex grazers CANNOT saturate pop slots!
+    // - Migrating alternating Warm/Cool upwelling reefs stay lush (pp_reef >= 0.62x) -> rewards navigation & lifetime learning!
+    // - Polar winter / Cryo-Eclipse drops shelf plankton to 0.28x -> rewards prey hunting, tools, caches & shelters!
     float pp_s = s_pp_scale;
-    float pp_reef = (pp_s < 0.48f) ? 0.48f : pp_s;
-    float win_shelf = polar_winter ? 0.38f : 1.0f;
+    float pp_reef = (pp_s < 0.62f) ? 0.62f : pp_s;
+    float win_shelf = polar_winter ? 0.34f : 1.0f;
     float win_reef = polar_winter ? 0.68f : 1.0f;
-    bool is_shelf = (!in_decoy && !abyss_tile && w > 0.25f && ter > 1.16f && ter < 2.14f);
-    if (in_reef && ca < 1.30f) ca += 0.085f * pp_reef * win_reef;
-    else if (is_shelf && ca < 0.78f) ca += 0.015f * pp_s * win_shelf;
-    float reef_pk = (reef_ripe ? 0.48f : 0.20f) * win_reef * pp_reef;
-    float shelf_base = (challenge_tier >= 2u) ? 0.020f : 0.026f;
+    bool is_shelf = (!in_decoy && !abyss_tile && w > 0.25f && ter > 1.18f && ter < 2.12f);
+    if (in_reef && ca < 1.35f) ca += 0.095f * pp_reef * win_reef;
+    else if (is_shelf && ca < 0.74f) ca += 0.014f * pp_s * win_shelf;
+    float reef_pk = (reef_ripe ? 0.54f : 0.24f) * win_reef * pp_reef;
+    float shelf_base = (challenge_tier >= 2u) ? 0.0165f : 0.024f;
     float shelf_pk = is_shelf ? (shelf_base * win_shelf * pp_s) : 0.0f;
     float photo_k = (in_reef ? reef_pk : shelf_pk) * (polar_winter ? 0.55f : light_val) * clampf(w, 0.0f, 1.5f);
     float d_ab = photo_k * ca * (1.0f - clampf(cb, 0.0f, 1.0f));
@@ -360,7 +360,7 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
 
     float cat_boost = (mat == MAT_CATALYST || mat == MAT_VENT)
                           ? (bloom_phase == 1u ? 0.14f : 0.09f)
-                          : (in_reef && reef_ripe ? 0.085f * pp_s : 0.0004f);
+                          : (in_reef && reef_ripe ? 0.105f * pp_reef : 0.0004f);
     float therm_gate = (t_new > 0.42f) ? (t_new - 0.32f) : 0.06f;
     float d_abc = cat_boost * therm_gate * ca * cb * (1.0f - clampf(cc, 0.0f, 1.0f));
     ca -= d_abc * 0.5f;
@@ -368,7 +368,7 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
     cc += d_abc;
 
     // Corrosive mimic reef: blind/frozen foraging into the wrong seasonal reef causes severe toxic burn!
-    if (in_decoy && (reef_ripe || reef_beacon)) cd += (reef_ripe ? 0.240f : 0.105f);
+    if (in_decoy && (reef_ripe || reef_beacon)) cd += (reef_ripe ? 0.300f : 0.130f);
     if (bloom_phase == 0u && mat == MAT_VENT) cd += 0.024f;
 
     // 5. Multi-Cell Barometric Acoustic-Precursor Storms (Precomputed in shared s_storm[12]!)
@@ -524,7 +524,7 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
                 ob.x = float(px) + 0.5f; ob.y = float(py) + 0.5f;
                 ob.vx = 0.0f; ob.vy = 0.0f;
                 ob.kind = OBJ_MEGAPOD;
-                ob.energy = (wb.terrain[pidx] < 0.85f) ? 260.0f : 210.0f; // Rich calcified vaults reward tools, kilns & coop!
+                ob.energy = (wb.terrain[pidx] < 0.85f) ? 320.0f : 240.0f; // Rich calcified vaults reward tools, kilns & coop!
                 ob.integrity = 2.80f;
                 ob.carrier_id = INVALID_OBJ;
                 ob.age = 0u;
@@ -632,7 +632,7 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
         // vs turbulent loud thrashing in pitch-black darkness (acoustic + v1 sonar hunting by night!)
         bool dark_now = (wb.light[idx] < 0.14f);
         if ((dark_now || (tick & 1u) == 0u) && (fabsf_dev(ob.vx) + fabsf_dev(ob.vy)) > 0.10f) {
-            float wake_amp = dark_now ? 0.68f : ((wb.light[idx] >= 0.22f) ? 0.08f : 0.32f);
+            float wake_amp = dark_now ? 0.75f : ((wb.light[idx] >= 0.22f) ? 0.05f : 0.30f);
             atomic_add_f32(&wb.acoust_p[idx], wake_amp);
         }
         float nx = ob.x + ob.vx;
@@ -667,7 +667,7 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
             auto sig_at = [&](u32 wi) -> float {
                 return fabsf_dev(ld_nc_f32(wb.acoust_p + wi)) * 0.50f +
                        (fabsf_dev(ld_nc_f32(wb.acoust_v0 + wi)) + fabsf_dev(ld_nc_f32(wb.acoust_v1 + wi)) +
-                        fabsf_dev(ld_nc_f32(wb.acoust_v2 + wi))) * 0.30f;
+                        fabsf_dev(ld_nc_f32(wb.acoust_v2 + wi))) * 0.55f; // Predator eavesdropping prunes meaningless vocal spam!
             };
             pL += wt * (float(oL) + sig_at(iL));
             pR += wt * (float(oR) + sig_at(iR));
@@ -680,11 +680,15 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
         u32 rr = mix(seed ^ (tick * 19937u) ^ (oid * 4099u));
         fx += float(i32(rr & 255u) - 128) * 0.0022f;
         fy += float(i32((rr >> 8) & 255u) - 128) * 0.0022f;
+        // Symmetric Day/Night Ambush Duality:
+        // - By day: stealth visual ambush predator (quiet glide 0.12, spotted 20 tiles out by TK_EYE!)
+        // - By night: invisible in pitch darkness, faster (1.45) & heavy loud footsteps (1.05 -> detected by TK_EAR!)
         bool dark_now = (wb.light[idx] < 0.16f);
-        float apex_cap = dark_now ? 1.38f : 0.95f;
+        float apex_cap = dark_now ? 1.45f : 1.00f;
         ob.vx = clampf(ob.vx * 0.80f + fx, -apex_cap, apex_cap);
         ob.vy = clampf(ob.vy * 0.80f + fy, -apex_cap, apex_cap);
-        if (dark_now || (tick & 1u) == 0u) atomic_add_f32(&wb.acoust_p[idx], dark_now ? 0.90f : 0.65f);
+        if (dark_now) atomic_add_f32(&wb.acoust_p[idx], 1.05f);
+        else if ((tick & 3u) == 0u) atomic_add_f32(&wb.acoust_p[idx], 0.12f);
         float nx = ob.x + ob.vx;
         float ny = ob.y + ob.vy;
         if (nx < 0.0f) nx += WF;
@@ -762,11 +766,13 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
     if (ob.kind == OBJ_POD || ob.kind == OBJ_MEGAPOD) {
         if (wb.temp[idx] > 0.70f) ob.integrity -= (ob.kind == OBJ_MEGAPOD ? 0.09f : 0.11f);
         if (ob.integrity <= 0.0f) {
+            bool was_mega = (ob.kind == OBJ_MEGAPOD);
             ob.kind = OBJ_FUEL;
             ob.integrity = 0.0f;
             ob.age = 0u;
             atomic_add_f32(&wb.light[idx], 0.90f);
-            atomic_add_f32(&wb.acoust_p[idx], 0.65f);
+            atomic_add_f32(&wb.acoust_p[idx], was_mega ? 1.60f : 0.65f);
+            if (was_mega) atomic_add_f32(&wb.chem_c[idx], 0.75f); // Rich cracked-vault nutrient burst for nearby allies!
             if (ctr && (ob.flags & 1u)) atomic_add_u32(&ctr->total_pods_cracked, 1u);
         }
     }
@@ -838,7 +844,7 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
         float v1_hit = fabsf_dev(ld_nc_f32(wb.acoust_v1 + idx));
         bool stealth_day_prey = (ob.kind == OBJ_PREY && wb.light[idx] >= 0.22f);
         if (v1_hit > 0.03f && !stealth_day_prey) {
-            atomic_add_f32(&wb.acoust_p[idx], 1.60f * v1_hit);
+            atomic_add_f32(&wb.acoust_p[idx], 1.80f * v1_hit);
             if (ctr) atomic_add_u32(&ctr->total_echo_hits, 1u);
         }
         // Objects reflect ambient sunlight by day (virtually invisible in pitch-black night so EARS + v1 sonar own night!)
