@@ -161,12 +161,12 @@ KERNEL_LB(256, 1) void genesis_build_worklist(const CreatureState *creatures, Ti
             float cap_atp = float(pop_n) * 20.0f;
             if (cap_atp < 1.0f) cap_atp = 1.0f;
             float occ_frac = sum_atp / cap_atp;
-            // Strictly-Monotonic Closed-Mass Planetary Nutrient Conservation (ZERO lesion overcompensation!):
-            // - Below 65% biomass capacity: constant 1.00x solar/geothermal primary productivity (zero boost to crashed lesions!)
-            // - Above 65% capacity: living biomass sequesters finite dissolved carbon/nutrients smoothly down to 0.35x,
-            //   preventing slot-cap saturation while pushing dense populations up the hunting & compositional tech ladder!
-            float over = (occ_frac > 0.40f) ? (occ_frac - 0.40f) : 0.0f;
-            float pp_scale = clampf(1.00f - 1.35f * over, 0.15f, 1.00f);
+            // Strictly-Monotonic Smooth Closed-Mass Nutrient Regulation (ZERO lesion boost, ZERO boom-bust collapse!):
+            // - Below 45% biomass capacity: constant 1.00x solar/geothermal primary productivity
+            // - Above 45% capacity: living biomass smoothly sequesters dissolved carbon down to 0.28x on shelves,
+            //   preventing slot-cap saturation WITHOUT desertifying the ocean into artificial mass-extinction oscillations!
+            float over = (occ_frac > 0.45f) ? (occ_frac - 0.45f) : 0.0f;
+            float pp_scale = clampf(1.00f - 0.85f * over, 0.28f, 1.00f);
             wb.eco_state[0] = alive_f;
             wb.eco_state[1] = sum_atp;
             wb.eco_state[2] = pp_scale;
@@ -195,22 +195,32 @@ KERNEL void genesis_check_extinct(GenesisDNA *dnas, CreatureState *creatures, u8
     u32 tid = tid_x();
     __attribute__((shared)) u32 s_alive_cnt;
     __attribute__((shared)) u32 s_donor_cnt;
+    __attribute__((shared)) u32 s_live_cnt;
+    __attribute__((shared)) u32 s_hist_cnt;
     __attribute__((shared)) u32 s_donors[64];
+    __attribute__((shared)) u32 s_live_any[64];
+    __attribute__((shared)) u32 s_hist[16];
     __attribute__((shared)) u32 s_filled;
 
-    if (tid == 0u) { s_alive_cnt = 0u; s_donor_cnt = 0u; s_filled = 0u; }
+    if (tid == 0u) { s_alive_cnt = 0u; s_donor_cnt = 0u; s_live_cnt = 0u; s_hist_cnt = 0u; s_filled = 0u; }
     sync_block();
 
     // Phase 1: Exact full-population scan across all 0..pop_n-1 slots!
-    // CRITICAL BIOLOGICAL GUARD: Only organisms that ACTUALLY foraged or reproduced (energy_gained > 4 || offspring > 0)
-    // qualify as evolved rescue donors — prevents 1-cell non-eating "rescue-parasite bricks" from hijacking the gene pool!
+    // Priority 1: living proven foragers (energy_gained > 4 || offspring > 0).
+    // Priority 2: any living evolved survivor (e.g. juveniles surviving a harsh Cryo-Eclipse!).
+    // Priority 3: recently lived evolved genomes (generation > 1) — NEVER resets 250+ evolved generations back to Gen 1!
     for (u32 idx = tid; idx < pop_n; idx += 256u) {
         if (creatures[idx].alive == 1u) {
             atomic_add_gen_u32(&s_alive_cnt, 1u);
+            u32 li = atomic_add_gen_u32(&s_live_cnt, 1u);
+            if (li < 64u) s_live_any[li] = idx;
             if (creatures[idx].energy_gained > 4.0f || creatures[idx].offspring > 0u) {
                 u32 di = atomic_add_gen_u32(&s_donor_cnt, 1u);
                 if (di < 64u) s_donors[di] = idx;
             }
+        } else if (creatures[idx].generation > 1u) {
+            u32 hi = atomic_add_gen_u32(&s_hist_cnt, 1u);
+            if (hi < 16u) s_hist[hi] = idx;
         }
     }
     sync_block();
@@ -220,11 +230,19 @@ KERNEL void genesis_check_extinct(GenesisDNA *dnas, CreatureState *creatures, u8
 
     u32 deficit = min_alive - s_alive_cnt;
     u32 ndon = min_u32(s_donor_cnt, 64u);
+    u32 nlive = min_u32(s_live_cnt, 64u);
+    u32 nhist = min_u32(s_hist_cnt, 16u);
+    bool use_hist = (ndon == 0u && nlive == 0u && nhist > 0u);
 
-    // Phase 2: Refill ONLY the deficit slots strictly from surviving foraging donors (fresh founders ONLY if 0 real foragers remain!)
+    // Phase 2: Refill ONLY the deficit slots strictly from evolved survivors (fresh founders ONLY if 0 evolved genomes exist!)
     for (u32 idx = tid; idx < pop_n; idx += 256u) {
         if (s_filled >= deficit) break;
         if (creatures[idx].alive != 0u) continue;
+        if (use_hist) {
+            bool is_protected = false;
+            for (u32 k = 0; k < nhist; ++k) if (s_hist[k] == idx) is_protected = true;
+            if (is_protected) continue;
+        }
         u32 ticket = atomic_add_gen_u32(&s_filled, 1u);
         if (ticket >= deficit) break;
         if (atomic_cas_u32(&creatures[idx].alive, 0u, 2u) != 0u) continue;
@@ -233,7 +251,10 @@ KERNEL void genesis_check_extinct(GenesisDNA *dnas, CreatureState *creatures, u8
         u32 sl0 = alloc_slab(pool.layer_bitmap, pool.max_layers, r + idx * 19u);
         if (sl0 == INVALID_SLAB) { creatures[idx].alive = 0u; continue; }
 
-        u32 donor = (ndon > 0u) ? s_donors[(r ^ idx) % ndon] : ~0u;
+        u32 donor = ~0u;
+        if (ndon > 0u) donor = s_donors[(r ^ idx) % ndon];
+        else if (nlive > 0u) donor = s_live_any[(r ^ idx) % nlive];
+        else if (nhist > 0u) donor = s_hist[(r ^ idx) % nhist];
         dnas[idx] = (donor != ~0u) ? mutate_dna(dnas[donor], dnas[donor], r, false) : make_founder_dna(r);
 
         CreatureState cr{};

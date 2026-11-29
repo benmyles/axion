@@ -29,14 +29,16 @@ AX_FN void world_init_cell(WorldBuffers wb, u32 x, u32 y, u32 seed, u32 shift_ch
     u8 mat = MAT_LOAM;
     float vent_heat = 0.0f;
     u32 nv = wb.num_vents ? wb.num_vents : 10u;
+    i32 vent_r2 = (W >= 1024u) ? 20 : 10;
+    i32 cat_r2 = (W >= 1024u) ? 72 : 36;
     for (u32 v = 0; v < nv; ++v) {
         u32 vx = mix(seed + v * 997u + (shift_chem ? 4099u : 0u)) & MX;
         u32 vy = mix(seed + v * 1999u + 77u + (shift_chem ? 8191u : 0u)) & MY;
         i32 dx = i32(x) - i32(vx); if (dx > HW) dx -= i32(W); if (dx < -HW) dx += i32(W);
         i32 dy = i32(y) - i32(vy); if (dy > HH) dy -= i32(H); if (dy < -HH) dy += i32(H);
         i32 d2 = dx * dx + dy * dy;
-        if (d2 <= 10) { mat = MAT_VENT; vent_heat = 1.0f; h = 0.45f; }
-        else if (d2 <= 36 && mat == MAT_LOAM) { mat = MAT_CATALYST; }
+        if (d2 <= vent_r2) { mat = MAT_VENT; vent_heat = 1.0f; h = 0.45f; }
+        else if (d2 <= cat_r2 && mat == MAT_LOAM) { mat = MAT_CATALYST; }
     }
     if (mat == MAT_LOAM) {
         float ore_f = fast_sin(2.0f * fx + 2.0f * fy + ph1 * 2.0f);
@@ -238,25 +240,25 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
         polar_winter = chaot_cold;
         bool pre_heat = (!chaot_heat && s3_next > 0.78f);
         bool pre_cold = (!chaot_cold && s3_next < -0.78f);
-        if (chaot_heat) sun_phase = 1.32f;
-        else if (chaot_cold) sun_phase = 0.04f;
-        else sun_phase = clampf(0.36f + 0.58f * s3_now + (pre_heat ? 0.14f : (pre_cold ? -0.09f : 0.0f)), 0.04f, 1.14f);
+        if (chaot_heat) sun_phase = 1.34f;
+        else if (chaot_cold) sun_phase = 0.02f;
+        else sun_phase = clampf(0.32f + 0.80f * s3_now + (pre_heat ? 0.14f : (pre_cold ? -0.10f : 0.0f)), 0.02f, 1.24f);
         if ((pre_heat || pre_cold) && ((tick & 3u) == 0u) && ((gx & 7u) == 4u) && ((gy & 7u) == 4u)) {
-            tri_precursor_p = pre_heat ? 0.95f : 0.72f; // Distinct Syzygy solar-crack vs Cryo-Eclipse glacial barometric precursor!
+            tri_precursor_p = pre_heat ? 1.20f : 0.95f; // Distinct Syzygy solar-crack vs Cryo-Eclipse glacial barometric precursor!
         }
     } else {
-        polar_winter = (challenge_tier >= 1u) && ((tick % 720u) >= 580u);
+        polar_winter = (challenge_tier >= 1u) && ((tick % 720u) >= 584u);
         float sun_wave = fast_sin(float(tick) * 0.01570796f);
-        sun_phase = polar_winter ? 0.04f
-                                 : ((challenge_tier >= 1u) ? clampf(0.45f + 0.60f * sun_wave, 0.02f, 1.06f)
-                                                           : (0.62f + 0.34f * sun_wave));
+        sun_phase = polar_winter ? 0.02f
+                                 : ((challenge_tier >= 1u) ? clampf(0.40f + 0.72f * sun_wave, 0.02f, 1.14f)
+                                                           : (0.62f + 0.36f * sun_wave));
     }
     float east_h = s_ter[sy][sx + 1u];
     float shadow = clampf((east_h - ter) * 0.45f, 0.0f, 0.70f);
-    float water_atten = clampf(1.0f - 0.18f * w, 0.35f, 1.0f);
-    float prev_bio = clampf(wb.light[idx] - sun_phase, 0.0f, 1.2f) * 0.52f;
-    float beacon_glow = (mat == MAT_CATALYST) ? 0.30f : 0.0f; // Stigmergic bioluminescent landmark trails!
-    float light_val = clampf(sun_phase * (1.0f - shadow) * water_atten + prev_bio + beacon_glow, 0.04f, 2.0f);
+    float water_atten = clampf(1.0f - 0.16f * w, 0.40f, 1.0f);
+    float prev_bio = clampf(wb.light[idx] - sun_phase, 0.0f, 1.2f) * 0.45f;
+    float beacon_glow = (mat == MAT_CATALYST) ? ((sun_phase < 0.12f) ? 0.08f : 0.26f) : 0.0f;
+    float light_val = clampf(sun_phase * (1.0f - shadow) * water_atten + prev_bio + beacon_glow, 0.02f, 2.0f);
     wb.light[idx] = light_val;
 
     // 3. Thermal Conduction + Multi-Tile Functional Thermal Kilns, Solar Collectors & Polymer Insulation!
@@ -308,12 +310,13 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
     bool in_cool_reef = false;
     bool reef_beacon = false;
     bool reef_ripe = false;
+    i32 reef_d2 = (W >= 1024u) ? 290 : 145; // Scale-invariant 11.0% active upwelling reef coverage across 256/512/1024!
     for (u32 rf = 0; rf < n_reefs; ++rf) {
         u32 pk = s_reef[rf];
         i32 dx = i32(gx) - i32(pk & 1023u); if (dx > HW) dx -= i32(W); if (dx < -HW) dx += i32(W);
         i32 dy = i32(gy) - i32((pk >> 10) & 1023u); if (dy > HH) dy -= i32(H); if (dy < -HH) dy += i32(H);
         i32 d2 = dx * dx + dy * dy;
-        if (d2 <= 145) {
+        if (d2 <= reef_d2) {
             u32 fl = pk >> 20;
             if (fl & 1u) reef_beacon = true;
             if (fl & 2u) reef_ripe = true;
@@ -336,18 +339,20 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
         reef_beacon = false;
     }
 
-    // Strict Closed-Mass Marine Productivity:
-    // - Sunlit coastal shelves (ter in 1.15..2.15, w>0.25): lean baseline phytoplankton sustains starter life without pop-cap saturation
-    // - Nomadic upwelling reefs (in_reef): 6x richer nutrient blooms + catalytic chem_c + prey/pods reward active vision/hearing/navigation!
-    // - Deep abyssal trenches (ter < 1.15): dark, cold, nutrient-poor, home to high-value megapod vaults & apex predators!
+    // Strict Closed-Mass Marine Productivity + Cryo-Drought Famine Cycles:
+    // - Daytime photosynthesis compensates for ~35% pitch-black night while smooth closed-mass pp_scale regulates shelves
+    // - Upwelling reefs stay productive (>= 0.48x) so active swimmers following migrating reefs thrive without boom-bust collapse
+    // - Polar winter / Cryo-Eclipse drops passive shelf plankton to 0.38x -> selects hunting, tools, caches & shelters!
     float pp_s = s_pp_scale;
-    float win_mul = polar_winter ? 0.45f : 1.0f;
-    bool is_shelf = (!in_decoy && !abyss_tile && w > 0.25f && ter > 1.15f && ter < 2.15f);
-    if (in_reef && ca < 1.10f) ca += 0.055f * pp_s * win_mul;
-    else if (is_shelf && ca < 0.55f) ca += 0.008f * pp_s * win_mul;
-    float reef_pk = (reef_ripe ? 0.28f : 0.11f) * win_mul * pp_s;
-    float shelf_base = (challenge_tier >= 2u) ? 0.011f : 0.020f;
-    float shelf_pk = is_shelf ? (shelf_base * win_mul * pp_s) : 0.0f;
+    float pp_reef = (pp_s < 0.48f) ? 0.48f : pp_s;
+    float win_shelf = polar_winter ? 0.38f : 1.0f;
+    float win_reef = polar_winter ? 0.68f : 1.0f;
+    bool is_shelf = (!in_decoy && !abyss_tile && w > 0.25f && ter > 1.16f && ter < 2.14f);
+    if (in_reef && ca < 1.30f) ca += 0.085f * pp_reef * win_reef;
+    else if (is_shelf && ca < 0.78f) ca += 0.015f * pp_s * win_shelf;
+    float reef_pk = (reef_ripe ? 0.48f : 0.20f) * win_reef * pp_reef;
+    float shelf_base = (challenge_tier >= 2u) ? 0.020f : 0.026f;
+    float shelf_pk = is_shelf ? (shelf_base * win_shelf * pp_s) : 0.0f;
     float photo_k = (in_reef ? reef_pk : shelf_pk) * (polar_winter ? 0.55f : light_val) * clampf(w, 0.0f, 1.5f);
     float d_ab = photo_k * ca * (1.0f - clampf(cb, 0.0f, 1.0f));
     ca -= d_ab;
@@ -375,12 +380,12 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
         i32 dx = i32(gx) - i32(spk & 1023u); if (dx > HW) dx -= i32(W); if (dx < -HW) dx += i32(W);
         i32 dy = i32(gy) - i32((spk >> 10) & 1023u); if (dy > HH) dy -= i32(H); if (dy < -HH) dy += i32(H);
         i32 d2 = dx * dx + dy * dy;
-        if (smode == 1u && d2 <= 110) {
-            storm_acoust = 3.20f;
+        if (smode == 1u && d2 <= 180) {
+            storm_acoust = 3.80f;
         } else if (smode == 2u && d2 <= 1220 && !is_wall) {
             float atten = 1.0f - shelter_f * 0.85f;
-            cd += (challenge_tier >= 2u ? 0.210f : 0.175f) * atten;
-            wb.temp_next[idx] = clampf(wb.temp_next[idx] - 0.095f * atten, 0.05f, 1.25f);
+            cd += (challenge_tier >= 2u ? 0.235f : 0.195f) * atten;
+            wb.temp_next[idx] = clampf(wb.temp_next[idx] - 0.110f * atten, 0.05f, 1.25f);
         }
     }
 
@@ -427,7 +432,7 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
 
         float lap_v0 = (wL ? av0 : s_av0[sy][sx - 1u]) + (wR ? av0 : s_av0[sy][sx + 1u]) +
                        (wU ? av0 : s_av0[sy - 1u][sx]) + (wD ? av0 : s_av0[sy + 1u][sx]) - 4.0f * av0;
-        av0_next = clampf((1.93f * av0 - 0.94f * av0_prev) + 0.40f * lap_v0, -2.5f, 2.5f);
+        av0_next = clampf((1.94f * av0 - 0.948f * av0_prev) + 0.41f * lap_v0, -2.5f, 2.5f);
 
         float lap_v1 = (wL ? av1 : s_av1[sy][sx - 1u]) + (wR ? av1 : s_av1[sy][sx + 1u]) +
                        (wU ? av1 : s_av1[sy - 1u][sx]) + (wD ? av1 : s_av1[sy + 1u][sx]) - 4.0f * av1;
@@ -436,8 +441,10 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
         float lap_v2 = (wL ? av2 : s_av2[sy][sx - 1u]) + (wR ? av2 : s_av2[sy][sx + 1u]) +
                        (wU ? av2 : s_av2[sy - 1u][sx]) + (wD ? av2 : s_av2[sy + 1u][sx]) - 4.0f * av2;
         av2_next = clampf((1.90f * av2 - 0.92f * av2_prev) + 0.37f * lap_v2, -2.5f, 2.5f);
-        if ((wL || wR || wU || wD) && fabsf_dev(av1) > 0.08f) {
-            ap_next = clampf(ap_next + av1 * 0.45f, -2.5f, 2.5f); // Physical high-freq acoustic wall reflection!
+        if (wL || wR || wU || wD) {
+            // Pure wavelength-dependent wall scattering: short-wave v1 & mid-wave v2 reflect off cliffs/walls into pressure p!
+            if (fabsf_dev(av1) > 0.06f) ap_next = clampf(ap_next + av1 * 0.48f, -2.5f, 2.5f);
+            if (fabsf_dev(av2) > 0.08f) ap_next = clampf(ap_next + av2 * 0.30f, -2.5f, 2.5f);
         }
     }
     wb.acoust_next[idx] = ap_next;
@@ -495,8 +502,8 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
                 ob.x = float(px) + 0.5f; ob.y = float(py) + 0.5f;
                 ob.vx = 0.0f; ob.vy = 0.0f;
                 ob.kind = OBJ_POD;
-                ob.energy = 42.0f;
-                ob.integrity = 1.45f;
+                ob.energy = 55.0f;
+                ob.integrity = 1.65f;
                 ob.carrier_id = INVALID_OBJ;
                 ob.age = 0u;
                 ob.flags = 0u;
@@ -517,8 +524,8 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
                 ob.x = float(px) + 0.5f; ob.y = float(py) + 0.5f;
                 ob.vx = 0.0f; ob.vy = 0.0f;
                 ob.kind = OBJ_MEGAPOD;
-                ob.energy = (wb.terrain[pidx] < 0.85f) ? 210.0f : 160.0f; // Richer deep-abyssal vaults reward exploration + gear!
-                ob.integrity = 2.60f;
+                ob.energy = (wb.terrain[pidx] < 0.85f) ? 260.0f : 210.0f; // Rich calcified vaults reward tools, kilns & coop!
+                ob.integrity = 2.80f;
                 ob.carrier_id = INVALID_OBJ;
                 ob.age = 0u;
                 ob.flags = u16((((oid % 3u) & 3u) << 4) | ((oid & 1u) << 6));
@@ -558,6 +565,24 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
                 ob.flags = 0u;
                 ob.hardness = 180u; ob.thermal_cond = 90u; ob.buoyancy = 130u; ob.sharpness = 160u;
                 ob.bond_count = 0u; ob.trigger_mode = 0u; ob.signal_band = 1u; ob.creator_lin = 0u;
+            }
+        } else if (oid >= s_apex && oid < s_apex + (wb.max_objects >> 4) && ((tick + oid * 31u) & 63u) == 0u) {
+            // Natural Geological Weathering: loose raw cobbles (OBJ_STONE) weather off rocky MAT_ORE outcrops & reefs!
+            u32 r = mix(seed ^ (tick * 0x9e3779b9u) ^ (oid * 0x517cc1b7u));
+            u32 px = r & MX;
+            u32 py = (r >> 10) & MY;
+            u32 pidx = (py << SY) | px;
+            if (wb.material[pidx] == MAT_ORE || (wb.terrain[pidx] > 1.55f && wb.terrain[pidx] < 2.75f && wb.water[pidx] > 0.2f)) {
+                ob.x = float(px) + 0.5f; ob.y = float(py) + 0.5f;
+                ob.vx = 0.0f; ob.vy = 0.0f;
+                ob.kind = OBJ_STONE;
+                ob.energy = 0.0f;
+                ob.integrity = 1.0f;
+                ob.carrier_id = INVALID_OBJ;
+                ob.age = 0u;
+                ob.flags = 0u;
+                ob.hardness = 105u; ob.thermal_cond = 170u; ob.buoyancy = 35u; ob.sharpness = 45u;
+                ob.bond_count = 0u; ob.trigger_mode = 0u; ob.signal_band = 0u; ob.creator_lin = 0u;
             }
         }
         return;
@@ -603,9 +628,12 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
         fy += (float(i32((rr >> 8) & 255u) - 128) * 0.0014f);
         ob.vx = clampf(ob.vx * 0.74f + fx + ld_nc_f32(wb.vx + idx) * 0.12f, -1.85f, 1.85f);
         ob.vy = clampf(ob.vy * 0.74f + fy + ld_nc_f32(wb.vy + idx) * 0.12f, -1.85f, 1.85f);
-        // Pure physical swimming wake (audible to ears in darkness) & bright daylight optical reflectance!
-        if ((tick & 1u) == 0u && (fabsf_dev(ob.vx) + fabsf_dev(ob.vy)) > 0.12f) {
-            atomic_add_f32(&wb.acoust_p[idx], 0.42f);
+        // Pure physical swimming wake: silent laminar gliding in sunlit shallow water (visual hunting by day!)
+        // vs turbulent loud thrashing in pitch-black darkness (acoustic + v1 sonar hunting by night!)
+        bool dark_now = (wb.light[idx] < 0.14f);
+        if ((dark_now || (tick & 1u) == 0u) && (fabsf_dev(ob.vx) + fabsf_dev(ob.vy)) > 0.10f) {
+            float wake_amp = dark_now ? 0.68f : ((wb.light[idx] >= 0.22f) ? 0.08f : 0.32f);
+            atomic_add_f32(&wb.acoust_p[idx], wake_amp);
         }
         float nx = ob.x + ob.vx;
         float ny = ob.y + ob.vy;
@@ -652,10 +680,11 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
         u32 rr = mix(seed ^ (tick * 19937u) ^ (oid * 4099u));
         fx += float(i32(rr & 255u) - 128) * 0.0022f;
         fy += float(i32((rr >> 8) & 255u) - 128) * 0.0022f;
-        float apex_cap = (wb.light[idx] < 0.28f) ? 1.25f : 0.95f;
+        bool dark_now = (wb.light[idx] < 0.16f);
+        float apex_cap = dark_now ? 1.38f : 0.95f;
         ob.vx = clampf(ob.vx * 0.80f + fx, -apex_cap, apex_cap);
         ob.vy = clampf(ob.vy * 0.80f + fy, -apex_cap, apex_cap);
-        if ((tick & 1u) == 0u) atomic_add_f32(&wb.acoust_p[idx], 0.65f);
+        if (dark_now || (tick & 1u) == 0u) atomic_add_f32(&wb.acoust_p[idx], dark_now ? 0.90f : 0.65f);
         float nx = ob.x + ob.vx;
         float ny = ob.y + ob.vy;
         if (nx < 0.0f) nx += WF;
@@ -731,7 +760,7 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
     // Physical Cooking & Cracking: heat at geothermal vent softens/cracks OBJ_POD & OBJ_MEGAPOD -> OBJ_FUEL!
     // STRICT HONESTY: ONLY count pods_cracked when a creature ACTUALLY handled/transported/struck the pod (flags & 1)!
     if (ob.kind == OBJ_POD || ob.kind == OBJ_MEGAPOD) {
-        if (wb.temp[idx] > 0.64f) ob.integrity -= (ob.kind == OBJ_MEGAPOD ? 0.09f : 0.11f);
+        if (wb.temp[idx] > 0.70f) ob.integrity -= (ob.kind == OBJ_MEGAPOD ? 0.09f : 0.11f);
         if (ob.integrity <= 0.0f) {
             ob.kind = OBJ_FUEL;
             ob.integrity = 0.0f;
@@ -809,7 +838,7 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
         float v1_hit = fabsf_dev(ld_nc_f32(wb.acoust_v1 + idx));
         bool stealth_day_prey = (ob.kind == OBJ_PREY && wb.light[idx] >= 0.22f);
         if (v1_hit > 0.03f && !stealth_day_prey) {
-            atomic_add_f32(&wb.acoust_p[idx], 1.35f * v1_hit);
+            atomic_add_f32(&wb.acoust_p[idx], 1.60f * v1_hit);
             if (ctr) atomic_add_u32(&ctr->total_echo_hits, 1u);
         }
         // Objects reflect ambient sunlight by day (virtually invisible in pitch-black night so EARS + v1 sonar own night!)

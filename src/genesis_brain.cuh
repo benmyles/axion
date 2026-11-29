@@ -1270,7 +1270,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
         bool got_food = false;
         if (take_b > 0.005f) {
             atomic_add_f32(&wb.chem_b[idx], -take_b);
-            float gain = take_b * 5.2f * digest_mul;
+            float gain = take_b * 7.6f * digest_mul;
             cr.atp += gain; cr.energy_gained += gain;
             if (ctr) atomic_add_u64(&ctr->total_energy_x100, u64(gain * 100.0f));
             cr.carry_b = clampf(cr.carry_b + take_b * 0.40f, 0.0f, 2.0f);
@@ -1278,7 +1278,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
         }
         if (take_c > 0.005f) {
             atomic_add_f32(&wb.chem_c[idx], -take_c);
-            float gain = take_c * 14.0f * digest_mul;
+            float gain = take_c * 16.5f * digest_mul;
             cr.atp += gain; cr.energy_gained += gain;
             if (ctr) atomic_add_u64(&ctr->total_energy_x100, u64(gain * 100.0f));
             cr.carry_c = clampf(cr.carry_c + take_c * 0.35f, 0.0f, 2.0f);
@@ -1296,11 +1296,13 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
     }
 
     if (bp.gland_power > 0.1f && cr.mot_catalyze > 0.22f && cr.carry_a > 0.05f && cr.carry_b > 0.05f) {
+        // Real anabolic thermodynamics: synthesizing structural/catalytic polymer C from A + B yields
+        // precious carry_c (for polymer walls, composite tool bonding & food caches), NOT free microbe ATP!
         float react_amt = clampf(bp.gland_power * 0.16f * (0.6f + env_temp) * motor_eff, 0.0f,
                                  cr.carry_a < cr.carry_b ? cr.carry_a : cr.carry_b);
         cr.carry_a -= react_amt; cr.carry_b -= react_amt;
-        cr.carry_c = clampf(cr.carry_c + react_amt * 1.25f, 0.0f, 2.0f);
-        float synth_atp = react_amt * 8.0f;
+        cr.carry_c = clampf(cr.carry_c + react_amt * 1.35f, 0.0f, 2.0f);
+        float synth_atp = react_amt * 0.8f;
         cr.atp += synth_atp; cr.energy_gained += synth_atp;
         if (ctr) {
             atomic_add_u64(&ctr->total_energy_x100, u64(synth_atp * 100.0f));
@@ -1312,15 +1314,29 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
     // 4. Physical Object Manipulation, Hunting, Compositional Tools & Structures (100% Real Physics!)
     u32 fidx = (u32(i32(cr.y + st * 1.5f + HF * 2.0f) & i32(MY)) << SY) |
                u32(i32(cr.x + ct * 1.5f + WF * 2.0f) & i32(MX));
+    bool has_spear_reach = (wb.objects && cr.carried_obj != INVALID_OBJ && cr.carried_obj < wb.max_objects &&
+                            (wb.objects[cr.carried_obj].kind == OBJ_SHARD ||
+                             wb.objects[cr.carried_obj].kind == OBJ_COMPOSITE) &&
+                            wb.objects[cr.carried_obj].sharpness >= 90u &&
+                            !(wb.terrain[fidx] > 3.5f || wb.material[fidx] == MAT_POLYMER));
+    u32 fidx2 = has_spear_reach
+                    ? ((u32(i32(cr.y + st * 2.5f + HF * 2.0f) & i32(MY)) << SY) |
+                       u32(i32(cr.x + ct * 2.5f + WF * 2.0f) & i32(MX)))
+                    : fidx;
     if (wb.objects && wb.max_objects > 0u) {
         u32 oid_here = wb.tile_obj_id[idx] ? wb.tile_obj_id[idx] : wb.tile_obj_id[fidx];
+        bool from_spear = false;
+        if (oid_here == 0u && has_spear_reach) {
+            oid_here = wb.tile_obj_id[fidx2];
+            from_spear = (oid_here != 0u);
+        }
         if (oid_here != 0u) {
             u32 oi = oid_here - 1u;
             if (oi < wb.max_objects && wb.objects[oi].carrier_id == INVALID_OBJ) {
                 WorldObject &ob = wb.objects[oi];
                 if (ob.kind == OBJ_PREY && bp.grasp_power > 0.12f && (cr.mot_eat > 0.15f || cr.mot_dig > 0.22f)) {
                     // Pure Newtonian pursuit physics: catching a fleeing glider requires real pursuit speed,
-                    // a carried sharp tool, or cornering the prey against a wall/obstacle (zero stationary-rock catch!)
+                    // a carried sharp tool/spear, or cornering the prey against a wall/obstacle (zero stationary-rock catch!)
                     float prey_spd2 = ob.vx * ob.vx + ob.vy * ob.vy;
                     bool has_sharp = (cr.carried_obj != INVALID_OBJ && cr.carried_obj < wb.max_objects &&
                                       wb.objects[cr.carried_obj].sharpness > 80u);
@@ -1346,7 +1362,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                             cr.atp -= 12.0f;
                         }
                     }
-                } else if ((ob.kind == OBJ_FUEL || ob.kind == OBJ_CACHE) && cr.mot_eat > 0.15f && ob.energy > 0.5f) {
+                } else if (!from_spear && (ob.kind == OBJ_FUEL || ob.kind == OBJ_CACHE) && cr.mot_eat > 0.15f && ob.energy > 0.5f) {
                     float bite_e = clampf(ob.energy, 0.0f, 10.0f);
                     float old_e = atomic_add_f32(&ob.energy, -bite_e);
                     if (old_e > 0.5f) {
@@ -1359,8 +1375,10 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                         ++cr.food_events;
                         if (old_e - bite_e <= 0.5f) ob.kind = OBJ_NONE;
                     }
-                } else if (ob.kind == OBJ_MEGAPOD && bp.grasp_power > 0.16f && (cr.mot_build > 0.28f || cr.mot_dig > 0.28f)) {
-                    // Pure physical force cracking: carried tools, physical grasp strength, or cooperative allies!
+                } else if ((ob.kind == OBJ_MEGAPOD || (ob.kind == OBJ_POD && cr.carried_obj != INVALID_OBJ)) &&
+                           bp.grasp_power > 0.16f && (cr.mot_build > 0.26f || cr.mot_dig > 0.26f)) {
+                    // Mohs Structural Hardness Physics: calcified megapod (hardness 200) physically resists bare-handed solo taps!
+                    // Cracking requires a carried hard/sharp tool, >= 2 cooperating creatures, or thermal kiln heat (>0.70)!
                     bool has_tool = (cr.carried_obj != INVALID_OBJ && cr.carried_obj < wb.max_objects &&
                                      (wb.objects[cr.carried_obj].kind == OBJ_STONE ||
                                       wb.objects[cr.carried_obj].kind == OBJ_SHARD ||
@@ -1368,14 +1386,16 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                     float tool_lev = 0.0f;
                     if (has_tool) {
                         const WorldObject &tl = wb.objects[cr.carried_obj];
-                        tool_lev = 0.85f + (float(tl.hardness) + float(tl.sharpness)) * (1.0f / 170.0f) + float(tl.bond_count) * 0.55f;
+                        tool_lev = 0.95f + (float(tl.hardness) + float(tl.sharpness)) * (1.0f / 150.0f) + float(tl.bond_count) * 0.65f;
                     }
                     bool coop_allies = (wb.cell_occ[idx] + wb.cell_occ[fidx] >= 2u);
                     float dmg = has_tool ? (tool_lev + 0.35f * bp.grasp_power)
-                                         : ((coop_allies ? 0.55f : 0.16f) + 0.30f * bp.grasp_power);
+                                         : (ob.kind == OBJ_MEGAPOD
+                                                ? (coop_allies ? (0.80f + 0.35f * bp.grasp_power) : 0.02f)
+                                                : (coop_allies ? 0.50f : 0.12f));
                     ob.flags |= 1u;
                     float old_int = atomic_add_f32(&ob.integrity, -dmg);
-                    atomic_add_f32(&wb.acoust_p[fidx], has_tool ? 0.85f : 0.50f);
+                    atomic_add_f32(&wb.acoust_p[from_spear ? fidx2 : fidx], has_tool ? 0.90f : (coop_allies ? 0.65f : 0.30f));
                     if (old_int > 0.0f && old_int - dmg <= 0.0f && ctr) {
                         if (has_tool) atomic_add_u32(&ctr->total_tool_cracks, 1u);
                         if (coop_allies) atomic_add_u32(&ctr->total_coop_cracks, 1u);
@@ -1394,9 +1414,10 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                     if ((has_tool || mob_n >= 3u) && bp.grasp_power > 0.16f && (cr.mot_build > 0.24f || cr.mot_dig > 0.24f)) {
                         float dmg = has_tool ? (weap_lev + 0.35f * bp.grasp_power) : (0.65f + 0.25f * bp.grasp_power);
                         atomic_add_f32(&ob.integrity, -dmg);
-                        atomic_add_f32(&wb.acoust_p[fidx], 0.90f);
-                    } else if (abl.challenge_tier >= 1u) {
-                        // Pure physical apex attack (mitigated ONLY by physical armor and physical polymer wall cover!)
+                        atomic_add_f32(&wb.acoust_p[from_spear ? fidx2 : fidx], 0.90f);
+                    } else if (!from_spear && abl.challenge_tier >= 1u) {
+                        // Pure physical apex attack (mitigated ONLY by physical armor and physical polymer wall cover;
+                        // spear reach lets armed hunters strike from 2.5 tiles out before the apex closes to biting range!)
                         float wall_cov = near_wall ? 0.35f : 1.0f;
                         float dmg_hp = 28.0f * (1.0f - 0.48f * bp.armor_factor) * wall_cov;
                         cr.hp -= dmg_hp;
@@ -1404,7 +1425,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                         atomic_add_f32(&wb.acoust_p[idx], 0.75f);
                         if (cr.hp <= 0.0f && ctr) atomic_add_u32(&ctr->total_apex_deaths, 1u);
                     }
-                } else if ((ob.kind == OBJ_POD || ob.kind == OBJ_STONE || ob.kind == OBJ_SHARD ||
+                } else if (!from_spear && (ob.kind == OBJ_POD || ob.kind == OBJ_STONE || ob.kind == OBJ_SHARD ||
                             ob.kind == OBJ_COMPOSITE || ob.kind == OBJ_FUEL) && cr.carried_obj == INVALID_OBJ &&
                            bp.grasp_power > 0.18f && cr.mot_dig > 0.25f) {
                     u16 want_k = ob.kind;
@@ -1434,7 +1455,9 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                 cr.carried_obj = INVALID_OBJ;
             } else if (cr.mot_build > 0.35f) {
                 u8 fm = wb.material[fidx];
-                u32 f_oid = wb.tile_obj_id[fidx];
+                u32 f_oid = wb.tile_obj_id[fidx] ? wb.tile_obj_id[fidx]
+                                                 : (wb.tile_obj_id[idx] ? wb.tile_obj_id[idx]
+                                                                        : (has_spear_reach ? wb.tile_obj_id[fidx2] : 0u));
                 bool f_valid = (f_oid != 0u && (f_oid - 1u) < wb.max_objects && (f_oid - 1u) != cr.carried_obj);
                 u16 f_kind = f_valid ? wb.objects[f_oid - 1u].kind : u16(OBJ_NONE);
                 bool on_stone_anvil = f_valid && (f_kind == OBJ_STONE || f_kind == OBJ_SHARD);
@@ -1533,17 +1556,21 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                             if (coop) atomic_add_u32(&ctr->total_coop_cracks, 1u);
                         }
                     }
-                    ob.carrier_id = INVALID_OBJ;
-                    ob.x = float(i32(cr.x + ct * 1.2f + WF * 2.0f) & i32(MX)) + 0.5f;
-                    ob.y = float(i32(cr.y + st * 1.2f + HF * 2.0f) & i32(MY)) + 0.5f;
-                    cr.carried_obj = INVALID_OBJ;
+                    // Retain carried tools while actively digging/striking; release deliberately when mot_build > 0.55 & not digging!
+                    if (!is_tool_obj || (cr.mot_build > 0.55f && cr.mot_dig < 0.20f)) {
+                        ob.carrier_id = INVALID_OBJ;
+                        ob.x = float(i32(cr.x + ct * 1.2f + WF * 2.0f) & i32(MX)) + 0.5f;
+                        ob.y = float(i32(cr.y + st * 1.2f + HF * 2.0f) & i32(MY)) + 0.5f;
+                        cr.carried_obj = INVALID_OBJ;
+                    }
                 }
             }
         }
     }
 
     // 5. Real Kinetic + Sharp-Tool Inter-Creature Predation & Strictly Energy-Conserving Kin Sharing!
-    u32 occ_f = wb.tile_occ_id[fidx];
+    u32 combat_idx = wb.tile_occ_id[fidx] ? fidx : (has_spear_reach ? fidx2 : fidx);
+    u32 occ_f = wb.tile_occ_id[combat_idx];
     if (occ_f != 0u) {
         u32 other = occ_f - 1u;
         if (other < pop_n && other != cid && creatures[other].alive == 1u) {
@@ -1553,7 +1580,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                 cr.atp -= 0.05f;
                 float victim_atp = creatures[other].atp;
                 if (victim_atp > 1.5f) {
-                    float crowd_div = 1.0f / float(wb.cell_occ[fidx] > 1u ? wb.cell_occ[fidx] : 1u);
+                    float crowd_div = 1.0f / float(wb.cell_occ[combat_idx] > 1u ? wb.cell_occ[combat_idx] : 1u);
                     float weap_m = 1.0f;
                     if (cr.carried_obj != INVALID_OBJ && cr.carried_obj < wb.max_objects) {
                         const WorldObject &wt = wb.objects[cr.carried_obj];
@@ -1752,12 +1779,14 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
         }
         cr.num_layers = 0u;
 
-        // 100% Closed-Mass Biomass Recycling: dissolved minerals + nutrients + physical edible OBJ_FUEL carcass!
+        // 100% Strictly Mass- & Energy-Conserving Biomass Recycling (First Law of Thermodynamics — ZERO corpse perpetual motion!)
+        // Returned dissolved organic energy + carcass is strictly bounded by real conserved ATP & physical body mass!
         float rem_atp = clampf(cr.atp, 0.0f, 30.0f);
-        atomic_add_f32(&wb.chem_a[idx], 0.18f + 0.025f * float(bp.total_cells));
-        atomic_add_f32(&wb.chem_b[idx], 0.26f + 0.030f * float(bp.total_cells));
-        atomic_add_f32(&wb.chem_c[idx], 0.08f + 0.015f * rem_atp);
-        if (wb.objects && wb.max_objects > 0u && bp.mass >= 4.0f) {
+        float body_m = clampf(bp.mass, 1.0f, 40.0f);
+        atomic_add_f32(&wb.chem_a[idx], clampf(0.16f + 0.015f * body_m, 0.16f, 0.80f));
+        atomic_add_f32(&wb.chem_b[idx], clampf(0.12f + 0.016f * rem_atp + 0.010f * body_m, 0.12f, 0.65f));
+        atomic_add_f32(&wb.chem_c[idx], clampf(0.04f + 0.008f * rem_atp, 0.04f, 0.25f));
+        if (wb.objects && wb.max_objects > 0u && cr.age >= 120u && bp.mass >= 4.0f) {
             u32 s_pod = (wb.max_objects * 7u) >> 5;
             if (s_pod > 0u) {
                 u32 sr = mix(seed ^ tick ^ (cid * 4099u));
@@ -1768,7 +1797,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                     WorldObject &carc = wb.objects[oi];
                     carc.x = cr.x; carc.y = cr.y;
                     carc.vx = 0.0f; carc.vy = 0.0f;
-                    carc.energy = clampf(6.0f + bp.mass * 1.4f + rem_atp * 0.5f, 8.0f, 64.0f);
+                    carc.energy = clampf(4.0f + 0.35f * rem_atp + 0.25f * body_m, 5.0f, 22.0f);
                     carc.integrity = 0.0f;
                     carc.age = 0u;
                     carc.flags = 1u;

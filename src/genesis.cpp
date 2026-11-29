@@ -199,8 +199,8 @@ struct GenesisGpu {
         wb.mask_x = world_w - 1u;
         wb.mask_y = world_h - 1u;
         wb.shift_y = (world_w >= 1024u) ? 10u : ((world_w >= 512u) ? 9u : 8u);
-        wb.num_reefs = (world_w >= 1024u) ? 64u : ((world_w >= 512u) ? 64u : 16u);
-        wb.num_vents = (world_w >= 1024u) ? 38u : ((world_w >= 512u) ? 28u : 10u);
+        wb.num_reefs = (world_w >= 1024u) ? 128u : ((world_w >= 512u) ? 64u : 16u);
+        wb.num_vents = (world_w >= 1024u) ? 56u : ((world_w >= 512u) ? 28u : 10u);
         wb.num_storms = (world_w >= 1024u) ? 20u : ((world_w >= 512u) ? 8u : 3u);
         wb.eco_state = reinterpret_cast<float *>(d_eco_state.ptr);
 
@@ -4991,7 +4991,7 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
 
 int command(int argc, char **argv) {
     if (argc < 3 || std::string_view(argv[2]) == "--help") {
-        std::cout << R"(Axion Genesis v58  |  Blackwell SM 12.0 Pure-Emergence Embodied Artificial Life
+        std::cout << R"(Axion Genesis v59  |  Blackwell SM 12.0 Pure-Emergence Embodied Artificial Life
 
   ./axion genesis bench    [--pop N] [--substeps S] [--repeats R] [--world 256|512|1024]
   ./axion genesis evolve   [--pop N] [--max-areas L] [--max-syn-slabs S] [--world 256|512|1024] [--ticks T] [--seed S] [--challenge 0|1|2] [--controls] [--load FILE] [--save FILE] [--video FILE] [--video-title TITLE]
@@ -5030,7 +5030,7 @@ objects on zero-spill 4 B/synapse Blackwell v4.u32 slabs) in a 256x256 / 512x512
     if (sub == "evolve") {
         u32 pop_n = 512, max_layers = 0, max_syn_slabs = 0, world_size = WORLD_W, ticks = 2000, seed = 42, challenge = 1;
         bool controls = false;
-        std::string load_path, save_path, video_path, video_title = "AXION GENESIS V58";
+        std::string load_path, save_path, video_path, video_title = "AXION GENESIS V59";
         for (int i = 3; i < argc; ++i) {
             std::string_view f = argv[i];
             if (f == "--controls") { controls = true; continue; }

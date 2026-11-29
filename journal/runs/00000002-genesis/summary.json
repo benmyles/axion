@@ -1,0 +1,39 @@
+{
+  "command": "genesis",
+  "kind": "genesis",
+  "archive": "",
+  "source": "/var/tmp/ax_v59_e1/e1.gen",
+  "device": "NVIDIA RTX PRO 2000 Blackwell Generation Laptop GPU",
+  "title": "Evolved Artificial Life — World, Growth & 3D Spiking Brain",
+  "subtitle": "1,024 organisms evolved for 36,000 ticks on a 1024×1024 ocean world · Gen 284 · 188 species · avg 29 neurons (up to 12 layers)",
+  "family": "Average brain size",
+  "measure": 29,
+  "unit": " neurons",
+  "stats": [
+    [
+      "Living / Births",
+      "980 / 122,408"
+    ],
+    [
+      "Species / Gen",
+      "188 / G284"
+    ],
+    [
+      "Brain Layers",
+      "4.3 avg (12 max)"
+    ]
+  ],
+  "narrative": [
+    "1,024 organisms grew from 1 seed cell each on a 1024×1024 GPU ocean world over 36,000 ticks (122,408 births, Generation 284).",
+    "Average brain reached 29 spiking neurons across 4.3 layers (peak 12 layers) with 5,006 prey hunted, 1,575 tools crafted, and 1,147,955 vocal replies.",
+    "Learns live during life via local spike-timing plasticity — zero LLMs, zero backpropagation, zero hardcoded behaviors."
+  ],
+  "bullets": [
+    "Total spikes: 711,558,747 · Live weight updates: 1,436,467,038."
+  ],
+  "id": 2,
+  "path": "runs/00000002-genesis",
+  "date": "2026-11-29T03:52:13Z",
+  "version": 1,
+  "genesis_mode": "evolve"
+}

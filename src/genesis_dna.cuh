@@ -413,7 +413,7 @@ AX_FN GenesisDNA mutate_dna(const GenesisDNA &pa, const GenesisDNA &pb, u32 seed
     else if (lroll >= 244u && ml > 1u) --ml;
     out.max_layers_gene = u8(ml);
 
-    if ((lroll & 63u) == 1u) out.birth_steps = u8(clamp_i32(i32(out.birth_steps) + ((lroll & 128u) ? 1 : -1), 6, 36));
+    if ((lroll & 15u) == 1u) out.birth_steps = u8(clamp_i32(i32(out.birth_steps) + ((lroll & 128u) ? 1 : -1), 6, 48));
     if ((lroll & 63u) == 2u) out.adult_steps = u8(clamp_i32(i32(out.adult_steps) + ((lroll & 128u) ? 1 : -1), 1, 6));
     return out;
 }
@@ -537,7 +537,7 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
     sync_block();
 
     // 2. UNIFORM DISCRETE CA-GRN CELLULAR GROWTH (Identical Schedule & Rules Across ALL Layers 0..63!)
-    u32 n_steps = is_maturation ? clamp_i32(i32(dna.adult_steps), 1, 6) : clamp_i32(i32(dna.birth_steps), 6, 36);
+    u32 n_steps = is_maturation ? clamp_i32(i32(dna.adult_steps), 1, 6) : clamp_i32(i32(dna.birth_steps), 6, 48);
     u32 diff_start = is_maturation ? 1u : ((n_steps >= 4u) ? (n_steps - 3u) : 1u);
     u32 stage_flag = is_maturation ? 1u : 0u;
 
@@ -1094,7 +1094,7 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
                 my_syn += fan;
                 if (fan > my_mxf) my_mxf = fan;
             }
-            float cm = (z > 0u) ? 0.004f
+            float cm = (z > 0u) ? 0.0005f
                        : (tk == TK_STRUCT ? 1.80f
                        : (tk == TK_GRASP ? 1.20f
                        : (tk == TK_MUSCLE ? 1.05f
@@ -1229,8 +1229,8 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
 
         // Clean linear metabolic upkeep strictly proportional to physical tissue mass, cells & synapses (ZERO arbitrary organ caps!)
         u32 deep_cells = (tot_cells > surf_cells) ? (tot_cells - surf_cells) : 0u;
-        float bcost = 0.018f + 0.00028f * float(surf_cells) + 0.000018f * float(deep_cells) +
-                      0.0000004f * float(tot_syn) + 0.00055f * mass;
+        float bcost = 0.018f + 0.00028f * float(surf_cells) + 0.000006f * float(deep_cells) +
+                      0.0000003f * float(tot_syn) + 0.00055f * mass;
 
         u32 sym_pct = (sym_p >= 3u) ? (100u * sym_m / sym_p) : (35u + sym_p * 15u);
 
