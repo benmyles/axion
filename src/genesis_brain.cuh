@@ -355,7 +355,7 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                 // Physical optical lens aperture: each photoreceptor integrates an angular cone (center + L/R edges)
                 float ang_off = clampf(dx_b * 0.16f, -0.90f, 0.90f);
                 float foc = clampf(-dy_b * 0.30f, -1.0f, 1.4f);
-                float d1 = 4.0f + foc, d2 = 10.0f + foc * 1.8f, d3 = 20.0f + foc * 2.5f;
+                float d1 = 5.0f + foc, d2 = 13.0f + foc * 2.0f, d3 = 26.0f + foc * 3.0f;
                 float rct = fast_cos(cr.theta + ang_off);
                 float rst = fast_sin(cr.theta + ang_off);
                 u32 i1 = sample_idx(fma_f32(rct, d1, x), fma_f32(rst, d1, y));
@@ -417,14 +417,14 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                 else if (ch == 2u) v = fabsf_dev(ld_nc_f32(wb.acoust_v2 + ie)) * 6.5f;
                 else {
                     float ap = fabsf_dev(ld_nc_f32(wb.acoust_p + ie));
-                    float flow = fabsf_dev(ld_nc_f32(wb.vx + ie)) + fabsf_dev(ld_nc_f32(wb.vy + ie)) +
-                                 fabsf_dev(cr.vx) + fabsf_dev(cr.vy);
+                    float flow = fabsf_dev(ld_nc_f32(wb.vx + ie)) + fabsf_dev(ld_nc_f32(wb.vy + ie));
                     v = ap * 6.0f + flow * 0.35f;
                 }
             } else if (tk == TK_CHEM) {
-                // Local external chemoreception + raw physical somatic interoception (ATP gain, injury, hunger/touch)!
+                // Local external chemoreception (actual organic nutrients & toxins — NOT inert background seawater chem_a!)
+                // + raw physical somatic interoception (ATP gain, injury, thermal stress, hunger/touch)!
                 if (ch == 0u) {
-                    v = ld_nc_f32(wb.chem_c + cidx_r) * 2.2f + ld_nc_f32(wb.chem_b + cidx_r) * 1.1f + ld_nc_f32(wb.chem_a + cidx_r) * 0.4f;
+                    v = clampf(ld_nc_f32(wb.chem_c + cidx_r) * 2.4f + ld_nc_f32(wb.chem_b + cidx_r) * 1.3f - 0.06f, 0.0f, 3.0f);
                 } else if (ch == 1u) {
                     float inj = (cr.last_d_hp < -0.05f) ? clampf(-cr.last_d_hp * 0.45f, 0.0f, 2.5f) : 0.0f;
                     float t_err = fabsf_dev(cr.body_temp - 0.50f);
@@ -1361,9 +1361,10 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                                 atomic_add_u32(&ctr->total_prey_caught, 1u);
                             }
                         } else {
-                            float dmg = 55.0f * (1.0f - 0.25f * bp.armor_factor);
+                            float dmg = 85.0f * (1.0f - 0.25f * bp.armor_factor);
                             cr.hp -= dmg;
-                            cr.atp -= 20.0f;
+                            cr.atp -= 25.0f;
+                            atomic_add_f32(&wb.chem_d[idx], 0.30f); // Neurotoxic prey rupture releases corrosive toxin plume!
                         }
                     }
                 } else if (!from_spear && (ob.kind == OBJ_FUEL || ob.kind == OBJ_CACHE) && cr.mot_eat > 0.15f && ob.energy > 0.5f) {
@@ -1399,8 +1400,9 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                                                 : (coop_allies ? 0.50f : 0.12f));
                     ob.flags |= 1u;
                     float old_int = atomic_add_f32(&ob.integrity, -dmg);
-                    atomic_add_f32(&wb.acoust_p[from_spear ? fidx2 : fidx], has_tool ? 0.90f : (coop_allies ? 0.65f : 0.30f));
-                    if (old_int > 0.0f && old_int - dmg <= 0.0f && ctr) {
+                    bool fractured = (old_int > 0.0f && old_int - dmg <= 0.0f);
+                    atomic_add_f32(&wb.acoust_p[from_spear ? fidx2 : fidx], fractured ? 1.80f : (has_tool ? 0.95f : (coop_allies ? 0.65f : 0.30f)));
+                    if (fractured && ctr) {
                         if (has_tool) atomic_add_u32(&ctr->total_tool_cracks, 1u);
                         if (coop_allies) atomic_add_u32(&ctr->total_coop_cracks, 1u);
                     }
@@ -1426,7 +1428,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                         float dmg_hp = 28.0f * (1.0f - 0.48f * bp.armor_factor) * wall_cov;
                         cr.hp -= dmg_hp;
                         cr.atp -= 7.5f * wall_cov;
-                        atomic_add_f32(&wb.acoust_p[idx], 0.75f);
+                        atomic_add_f32(&wb.acoust_p[idx], 1.45f); // Physical predator strike shockwave audible across SOFAR water!
                         if (cr.hp <= 0.0f && ctr) atomic_add_u32(&ctr->total_apex_deaths, 1u);
                     }
                 } else if (!from_spear && (ob.kind == OBJ_POD || ob.kind == OBJ_STONE || ob.kind == OBJ_SHARD ||

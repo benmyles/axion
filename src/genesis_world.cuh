@@ -125,7 +125,7 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
     u32 n_storms = (challenge_tier == 0u) ? 0u : min_u32(wb.num_storms ? wb.num_storms : 3u, 24u);
     if (flat < n_reefs) {
         u32 rf = flat;
-        u32 reef_epoch = (tick + rf * 59u) / 360u; // Nomadic oceanic blooms migrate every 360t -> rewards active swimmers!
+        u32 reef_epoch = (tick + rf * 59u) / 300u; // Nomadic upwelling blooms migrate every 300t -> defeats reef camping!
         u32 rx = mix(seed + reef_epoch * 1993u + rf * 4099u + (shift_chem ? 7717u : 0u)) & MX;
         u32 ry = mix(seed + reef_epoch * 3571u + rf * 7919u + (shift_chem ? 2203u : 0u)) & MY;
         u32 r_cyc = (tick + rf * 59u) % 150u;
@@ -310,7 +310,7 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
     bool in_cool_reef = false;
     bool reef_beacon = false;
     bool reef_ripe = false;
-    i32 reef_d2 = (W >= 1024u) ? 290 : 145; // Scale-invariant 11.0% active upwelling reef coverage across 256/512/1024!
+    i32 reef_d2 = (W >= 1024u) ? 210 : 145; // Scale-balanced oligotrophic reef oases (~4.0% @ 1024 vs 5.5% @ 512 -> ~50-75% pop occupancy!)
     for (u32 rf = 0; rf < n_reefs; ++rf) {
         u32 pk = s_reef[rf];
         i32 dx = i32(gx) - i32(pk & 1023u); if (dx > HW) dx -= i32(W); if (dx < -HW) dx += i32(W);
@@ -339,19 +339,19 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
         reef_beacon = false;
     }
 
-    // Patchy Ocean Productivity + Cryo-Drought Famine Cycles:
-    // - Passive coastal shelves stay lean (0.011 in Challenge 2) so passive reflex grazers CANNOT saturate pop slots!
-    // - Migrating alternating Warm/Cool upwelling reefs stay lush (pp_reef >= 0.62x) -> rewards navigation & lifetime learning!
-    // - Polar winter / Cryo-Eclipse drops shelf plankton to 0.28x -> rewards prey hunting, tools, caches & shelters!
+    // Oligotrophic Open Ocean + Nomadic Reef Oases + Cryo-Drought Famine Cycles:
+    // - Passive coastal shelves stay truly oligotrophic (0.0115 in C2) so blind/deaf chem grazers CANNOT saturate pop slots!
+    // - Fast-shifting nomadic alternating Warm/Cool reef oases stay lush (pp_reef >= 0.58x) -> rewards long-range sight, sonar & learning!
+    // - Polar winter / Cryo-Eclipse drops shelf plankton to 0.26x -> rewards prey hunting, tools, caches & shelters!
     float pp_s = s_pp_scale;
-    float pp_reef = (pp_s < 0.62f) ? 0.62f : pp_s;
-    float win_shelf = polar_winter ? 0.34f : 1.0f;
-    float win_reef = polar_winter ? 0.68f : 1.0f;
+    float pp_reef = (pp_s < 0.60f) ? 0.60f : pp_s;
+    float win_shelf = polar_winter ? 0.30f : 1.0f;
+    float win_reef = polar_winter ? 0.62f : 1.0f;
     bool is_shelf = (!in_decoy && !abyss_tile && w > 0.25f && ter > 1.18f && ter < 2.12f);
     if (in_reef && ca < 1.35f) ca += 0.095f * pp_reef * win_reef;
-    else if (is_shelf && ca < 0.74f) ca += 0.014f * pp_s * win_shelf;
-    float reef_pk = (reef_ripe ? 0.54f : 0.24f) * win_reef * pp_reef;
-    float shelf_base = (challenge_tier >= 2u) ? 0.0165f : 0.024f;
+    else if (is_shelf && ca < 0.72f) ca += 0.0125f * pp_s * win_shelf;
+    float reef_pk = (reef_ripe ? 0.53f : 0.23f) * win_reef * pp_reef;
+    float shelf_base = (challenge_tier >= 2u) ? 0.0138f : 0.0205f;
     float shelf_pk = is_shelf ? (shelf_base * win_shelf * pp_s) : 0.0f;
     float photo_k = (in_reef ? reef_pk : shelf_pk) * (polar_winter ? 0.55f : light_val) * clampf(w, 0.0f, 1.5f);
     float d_ab = photo_k * ca * (1.0f - clampf(cb, 0.0f, 1.0f));
@@ -428,19 +428,19 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
         bool wD = (s_ter[sy + 1u][sx] > 3.6f || s_mat[sy + 1u][sx] == MAT_POLYMER);
         float lap_p = (wL ? ap : s_ap[sy][sx - 1u]) + (wR ? ap : s_ap[sy][sx + 1u]) +
                       (wU ? ap : s_ap[sy - 1u][sx]) + (wD ? ap : s_ap[sy + 1u][sx]) - 4.0f * ap;
-        ap_next = clampf((1.88f * ap - 0.91f * ap_prev) + 0.34f * lap_p + storm_acoust + tri_precursor_p, -2.5f, 2.5f);
+        ap_next = clampf((1.915f * ap - 0.930f * ap_prev) + 0.36f * lap_p + storm_acoust + tri_precursor_p, -2.5f, 2.5f);
 
         float lap_v0 = (wL ? av0 : s_av0[sy][sx - 1u]) + (wR ? av0 : s_av0[sy][sx + 1u]) +
                        (wU ? av0 : s_av0[sy - 1u][sx]) + (wD ? av0 : s_av0[sy + 1u][sx]) - 4.0f * av0;
-        av0_next = clampf((1.94f * av0 - 0.948f * av0_prev) + 0.41f * lap_v0, -2.5f, 2.5f);
+        av0_next = clampf((1.950f * av0 - 0.958f * av0_prev) + 0.42f * lap_v0, -2.5f, 2.5f);
 
         float lap_v1 = (wL ? av1 : s_av1[sy][sx - 1u]) + (wR ? av1 : s_av1[sy][sx + 1u]) +
                        (wU ? av1 : s_av1[sy - 1u][sx]) + (wD ? av1 : s_av1[sy + 1u][sx]) - 4.0f * av1;
-        av1_next = clampf((1.87f * av1 - 0.90f * av1_prev) + 0.34f * lap_v1, -2.5f, 2.5f);
+        av1_next = clampf((1.900f * av1 - 0.918f * av1_prev) + 0.35f * lap_v1, -2.5f, 2.5f);
 
         float lap_v2 = (wL ? av2 : s_av2[sy][sx - 1u]) + (wR ? av2 : s_av2[sy][sx + 1u]) +
                        (wU ? av2 : s_av2[sy - 1u][sx]) + (wD ? av2 : s_av2[sy + 1u][sx]) - 4.0f * av2;
-        av2_next = clampf((1.90f * av2 - 0.92f * av2_prev) + 0.37f * lap_v2, -2.5f, 2.5f);
+        av2_next = clampf((1.925f * av2 - 0.938f * av2_prev) + 0.38f * lap_v2, -2.5f, 2.5f);
         if (wL || wR || wU || wD) {
             // Pure wavelength-dependent wall scattering: short-wave v1 & mid-wave v2 reflect off cliffs/walls into pressure p!
             if (fabsf_dev(av1) > 0.06f) ap_next = clampf(ap_next + av1 * 0.48f, -2.5f, 2.5f);
@@ -492,7 +492,7 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
             u32 r = mix(seed ^ (tick * 0x9e3779b9u) ^ (oid * 0x85ebca6bu));
             u32 bloom_phase = ((tick / 180u) ^ shift_chem) & 1u;
             u32 rf = ((r % half_reefs) * 2u) + (bloom_phase & 1u);
-            u32 reef_epoch = (tick + rf * 59u) / 360u;
+            u32 reef_epoch = (tick + rf * 59u) / 300u;
             u32 rx = mix(seed + reef_epoch * 1993u + rf * 4099u + (shift_chem ? 7717u : 0u)) & MX;
             u32 ry = mix(seed + reef_epoch * 3571u + rf * 7919u + (shift_chem ? 2203u : 0u)) & MY;
             u32 px = u32((i32(rx) + i32((r >> 8) % 19u) - 9) & i32(MX));
@@ -521,7 +521,7 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
             } else {
                 u32 bloom_phase = ((tick / 180u) ^ shift_chem) & 1u;
                 u32 rf = ((r % half_reefs) * 2u) + (bloom_phase & 1u);
-                u32 reef_epoch = (tick + rf * 59u) / 360u;
+                u32 reef_epoch = (tick + rf * 59u) / 300u;
                 u32 rx = mix(seed + reef_epoch * 1993u + rf * 4099u + (shift_chem ? 7717u : 0u)) & MX;
                 u32 ry = mix(seed + reef_epoch * 3571u + rf * 7919u + (shift_chem ? 2203u : 0u)) & MY;
                 px = u32((i32(rx) + i32((r >> 8) % 17u) - 8) & i32(MX));
@@ -714,14 +714,14 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
         fx += float(i32(rr & 255u) - 128) * 0.0022f;
         fy += float(i32((rr >> 8) & 255u) - 128) * 0.0022f;
         // Symmetric Day/Night Ambush Duality:
-        // - By day: stealth visual ambush predator (quiet glide 0.10, spotted 20 tiles out by TK_EYE!)
-        // - By night: invisible in pitch darkness, faster (1.50) & heavy loud footsteps (1.15 -> detected by TK_EAR!)
+        // - By day (light >= 0.24): silent laminar visual ambush predator (0.0 wake, spotted 26 tiles out ONLY by TK_EYE!)
+        // - By night / Midnight Zone: invisible in pitch darkness, faster (1.55) & heavy loud footsteps (1.25 -> detected by TK_EAR!)
         bool dark_now = (wb.light[idx] < 0.16f);
-        float apex_cap = dark_now ? 1.50f : 1.05f;
+        float apex_cap = dark_now ? 1.55f : 1.12f;
         ob.vx = clampf(ob.vx * 0.80f + fx, -apex_cap, apex_cap);
         ob.vy = clampf(ob.vy * 0.80f + fy, -apex_cap, apex_cap);
-        if (dark_now) atomic_add_f32(&wb.acoust_p[idx], 1.15f);
-        else if ((tick & 3u) == 0u) atomic_add_f32(&wb.acoust_p[idx], 0.10f);
+        if (dark_now) atomic_add_f32(&wb.acoust_p[idx], 1.25f);
+        else if (wb.light[idx] < 0.24f && (tick & 3u) == 0u) atomic_add_f32(&wb.acoust_p[idx], 0.12f);
         float nx = ob.x + ob.vx;
         float ny = ob.y + ob.vy;
         if (nx < 0.0f) nx += WF;

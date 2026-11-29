@@ -84,7 +84,7 @@ struct GenesisGpu {
     }
 
     static u32 snap_world(u32 w) { return (w >= 1024u) ? 1024u : ((w >= 512u) ? 512u : 256u); }
-    static u32 objects_for_world(u32 w) { return (w >= 1024u) ? 8192u : ((w >= 512u) ? 4096u : 1024u); }
+    static u32 objects_for_world(u32 w) { return (w >= 1024u) ? 16384u : ((w >= 512u) ? 4096u : 1024u); }
 
     GenesisGpu(Session &sess, u32 pop, u32 layers_cap, u32 w_size = WORLD_W, u32 syn_slabs_cap = 0u)
         : s(sess), pop_n(pop),
@@ -4991,7 +4991,7 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
 
 int command(int argc, char **argv) {
     if (argc < 3 || std::string_view(argv[2]) == "--help") {
-        std::cout << R"(Axion Genesis v61  |  Blackwell SM 12.0 Pure-Emergence Embodied Artificial Life
+        std::cout << R"(Axion Genesis v62  |  Blackwell SM 12.0 Pure-Emergence Embodied Artificial Life
 
   ./axion genesis bench    [--pop N] [--substeps S] [--repeats R] [--world 256|512|1024]
   ./axion genesis evolve   [--pop N] [--max-areas L] [--max-syn-slabs S] [--world 256|512|1024] [--ticks T] [--seed S] [--challenge 0|1|2] [--controls] [--load FILE] [--save FILE] [--video FILE] [--video-title TITLE]
