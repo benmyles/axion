@@ -41,7 +41,7 @@ def fmt_ms(vals: list[float], suffix: str = "", prec: int = 1) -> str:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Fast 512x512 multi-seed A/B harness for Axion Genesis")
-    ap.add_argument("--load", type=str, default="examples/genesis-v55.gen", help="Base checkpoint to load (or 'fresh')")
+    ap.add_argument("--load", type=str, default="examples/genesis-v56.gen", help="Base checkpoint to load (or 'fresh')")
     ap.add_argument("--seeds", type=str, default="601,602", help="Comma-separated seeds")
     ap.add_argument("--world", type=int, default=512, help="World dimension (256|512|1024)")
     ap.add_argument("--pop", type=int, default=512, help="Population slots")
@@ -54,7 +54,7 @@ def main() -> None:
     seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
     t0 = time.monotonic()
 
-    evo_stats: dict[str, list[float]] = {k: [] for k in ("alive", "births", "species", "mean_areas", "mean_neurons", "prey", "pods", "tools", "tempered", "shelters", "vocal_mi_bits", "composites", "traps", "beacons", "caches", "obs_im")}
+    evo_stats: dict[str, list[float]] = {k: [] for k in ("alive", "births", "species", "mean_areas", "mean_neurons", "prey", "pods", "tools", "tempered", "shelters", "vocal_mi_bits", "composites", "traps", "beacons", "caches", "kilns", "obs_im")}
     ctrl_gaps: dict[str, list[float]] = {k: [] for k in ("intact_E", "intact_alive", "frozen", "no_apical", "zero_delay", "no_neuromod", "blind", "deaf", "drift")}
     probe_stats: dict[str, list[float]] = {k: [] for k in ("stdp_gain", "bac_gain", "wm_ratio", "qa_hit", "qa_rev", "peer_stu", "ctx13", "c3", "syl2", "cmd16", "syl3", "gen18_v", "gen18_j", "epi19", "trans20", "td_plan", "obs_imit")}
 
@@ -138,8 +138,8 @@ def main() -> None:
                 addp("gen18_j", "compositional_generalization", "post_joint_hit", 100.0)
                 addp("epi19", "episodic_distractor_reasoning", "post_hit", 100.0)
                 addp("trans20", "relational_transitive_inference", "post_trans", 100.0)
-                addp("td_plan", "td_multistep_planning", "td_gain_pct")
-                addp("obs_imit", "observational_motor_imitation", "post_obs_hit", 100.0)
+                addp("td_plan", "td_multistep_planning", "td_sep")
+                addp("obs_imit", "observational_motor_imitation", "post_hit", 100.0)
 
     wall = time.monotonic() - t0
     print(f"\n=== Axion Genesis A/B Summary ({len(seeds)} seeds, {args.world}x{args.world}, pop={args.pop}, {wall:.1f}s) ===")
@@ -153,7 +153,7 @@ def main() -> None:
         print(
             f"Tech:    comp={fmt_ms(evo_stats['composites'], prec=0)}  traps={fmt_ms(evo_stats['traps'], prec=0)}  "
             f"beacons={fmt_ms(evo_stats['beacons'], prec=0)}  caches={fmt_ms(evo_stats['caches'], prec=0)}  "
-            f"obs_im={fmt_ms(evo_stats['obs_im'], prec=0)}"
+            f"kilns={fmt_ms(evo_stats['kilns'], prec=0)}  obs_im={fmt_ms(evo_stats['obs_im'], prec=0)}"
         )
     if ctrl_gaps["intact_E"]:
         print(
@@ -166,7 +166,7 @@ def main() -> None:
     if probe_stats["qa_hit"]:
         extra = ""
         if probe_stats["td_plan"]:
-            extra += f"  TDplan={fmt_ms(probe_stats['td_plan'], '%')}"
+            extra += f"  TDsep={fmt_ms(probe_stats['td_plan'], '', 3)}"
         if probe_stats["obs_imit"]:
             extra += f"  ObsIm={fmt_ms(probe_stats['obs_imit'], '%')}"
         print(

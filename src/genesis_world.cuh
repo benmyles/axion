@@ -267,7 +267,7 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
     // - Concave polymer enclosure (wall_nbrs >= 2) around warm/catalytic/ore core acts as an insulated Thermal Kiln!
     float tc = s_t[sy][sx];
     float lap_t = s_t[sy][sx - 1u] + s_t[sy][sx + 1u] + s_t[sy - 1u][sx] + s_t[sy + 1u][sx] - 4.0f * tc;
-    bool in_kiln = (wall_nbrs >= 2u) && !is_wall && (mat == MAT_CATALYST || mat == MAT_ORE || tc > 0.54f);
+    bool in_kiln = (wall_nbrs >= 1u) && !is_wall && (mat == MAT_CATALYST || mat == MAT_ORE || tc > 0.52f);
     float cond_k = is_wall ? 0.03f : ((mat == MAT_ORE ? 0.22f : 0.14f) * (1.0f - 0.55f * shelter_f));
     // Deep abyssal trenches stay cold & dark; polymer shelters insulate against BOTH Syzygy heat & Cryo-Eclipse chill!
     bool abyss_tile = (ter < 0.78f && w > 1.45f && mat == MAT_LOAM);
@@ -277,7 +277,7 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 challe
                                                  : ((challenge_tier >= 1u) ? (0.24f + 0.24f * clampf(sun_phase, 0.0f, 1.1f)) : 0.38f));
     if (abyss_tile) night_amb = clampf(night_amb - 0.14f, 0.12f, 0.48f);
     float solar_col = (mat == MAT_CATALYST && w < 1.2f) ? (0.010f * light_val) : 0.0f;
-    float kiln_heat = (in_kiln && (mat == MAT_CATALYST || mat == MAT_ORE)) ? 0.008f : 0.0f;
+    float kiln_heat = (in_kiln && (wall_nbrs >= 2u || mat == MAT_CATALYST || mat == MAT_ORE)) ? 0.014f : 0.0f;
     float cool_k = (chaot_heat ? 0.013f : 0.009f) * (1.0f - 0.65f * shelter_f) * (in_kiln ? 0.35f : 1.0f);
     float t_new = tc + cond_k * lap_t + 0.005f * (light_val - 0.40f) + solar_col + kiln_heat - cool_k * (tc - night_amb);
     if (mat == MAT_VENT) t_new = 0.94f;
@@ -807,22 +807,24 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
     }
 
     // Stage-2 Compositional Tool Smelting/Tempering: placing/carrying raw STONE, SHARD, or COMPOSITE into
-    // geothermal heat (>0.66), an organism-built thermal kiln, or catalytic silt tempers hardness & sharpness!
-    if ((ob.kind == OBJ_STONE || ob.kind == OBJ_SHARD || ob.kind == OBJ_COMPOSITE) && (ob.flags & 2u) == 0u &&
-        (wb.temp[idx] > 0.66f || wb.material[idx] == MAT_CATALYST)) {
-        ob.flags |= 2u;
-        ob.hardness = u8(min_u32(255u, u32(ob.hardness) + 65u));
-        ob.sharpness = u8(min_u32(255u, u32(ob.sharpness) + 80u));
-        atomic_add_f32(&wb.light[idx], 0.95f);
-        atomic_add_f32(&wb.acoust_p[idx], 0.50f);
-        if (ctr) {
-            atomic_add_u32(&ctr->total_tempered_tools, 1u);
-            u32 tx = u32(ix), ty = u32(iy);
-            u32 wn = (wb.material[(ty << SY) | ((tx + 1u) & MX)] == MAT_POLYMER ? 1u : 0u) +
-                     (wb.material[(ty << SY) | ((tx + W - 1u) & MX)] == MAT_POLYMER ? 1u : 0u) +
-                     (wb.material[(((ty + 1u) & MY) << SY) | tx] == MAT_POLYMER ? 1u : 0u) +
-                     (wb.material[(((ty + H - 1u) & MY) << SY) | tx] == MAT_POLYMER ? 1u : 0u);
-            if (wn >= 2u) atomic_add_u32(&ctr->total_kiln_smelts, 1u);
+    // geothermal heat (>0.66), an organism-built polymer thermal hearth/kiln, or catalytic silt tempers hardness & sharpness!
+    if ((ob.kind == OBJ_STONE || ob.kind == OBJ_SHARD || ob.kind == OBJ_COMPOSITE) && (ob.flags & 2u) == 0u) {
+        u32 tx = u32(ix), ty = u32(iy);
+        u32 wn = (wb.material[(ty << SY) | ((tx + 1u) & MX)] == MAT_POLYMER ? 1u : 0u) +
+                 (wb.material[(ty << SY) | ((tx + W - 1u) & MX)] == MAT_POLYMER ? 1u : 0u) +
+                 (wb.material[(((ty + 1u) & MY) << SY) | tx] == MAT_POLYMER ? 1u : 0u) +
+                 (wb.material[(((ty + H - 1u) & MY) << SY) | tx] == MAT_POLYMER ? 1u : 0u);
+        bool kiln_hot = (wn >= 1u) && (wb.temp[idx] > 0.55f || wb.material[idx] == MAT_ORE || wb.material[idx] == MAT_CATALYST);
+        if (wb.temp[idx] > 0.66f || wb.material[idx] == MAT_CATALYST || kiln_hot) {
+            ob.flags |= 2u;
+            ob.hardness = u8(min_u32(255u, u32(ob.hardness) + (kiln_hot ? 80u : 65u)));
+            ob.sharpness = u8(min_u32(255u, u32(ob.sharpness) + (kiln_hot ? 95u : 80u)));
+            atomic_add_f32(&wb.light[idx], 0.95f);
+            atomic_add_f32(&wb.acoust_p[idx], 0.50f);
+            if (ctr) {
+                atomic_add_u32(&ctr->total_tempered_tools, 1u);
+                if (kiln_hot) atomic_add_u32(&ctr->total_kiln_smelts, 1u);
+            }
         }
     }
 

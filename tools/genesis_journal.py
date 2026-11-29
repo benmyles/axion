@@ -1,4 +1,4 @@
-# Axion Genesis v56 — Single Consolidated High-Fidelity Visual Infographic (infographic.webp)
+# Axion Genesis v57 — Single Consolidated High-Fidelity Visual Infographic (infographic.webp)
 # 2400x1480 self-explanatory visual sheet designed for any software engineer with zero
 # neuroscience or project jargon:
 #   1. Left Hero       : High-fidelity living ocean world & swimming multi-organ creatures
@@ -705,7 +705,7 @@ def genesis_plate_drawing(data, b):
     # HEADER RIBBON (Plain English, Software-Engineer Friendly)
     # =========================================================================
     run_id = b.get("id", 0)
-    run_tag = f"AXION GENESIS v56   ·   RUN {run_id:05d}   ·   {b.get('date','')[:10]}   ·   ZERO LLMS · ZERO BACKPROP · 100% GPU PHYSICS"
+    run_tag = f"AXION GENESIS v57   ·   RUN {run_id:05d}   ·   {b.get('date','')[:10]}   ·   ZERO LLMS · ZERO BACKPROP · 100% GPU PHYSICS"
     d.text(32, 28, run_tag, 12.2, OBS_EMERALD, MONO, 700, space=1.4)
     d.text(32, 66, short(b.get("title", "Axion Genesis"), 64), 31.0, OBS_TEXT, SERIF, 600)
     d.text(32, 93, short(b.get("subtitle", ""), 132), 14.0, OBS_SUB, SANS, 400)
@@ -1073,7 +1073,7 @@ def genesis_plate_drawing(data, b):
         # 6 crisp plain-English behavior tiles
         beh_tiles = [
             ("PREY HUNTED", f"{_gen_i(sm,'prey'):,}", OBS_CYAN),
-            ("SPEARS & TOOLS", f"{_gen_i(sm,'composites') + _gen_i(sm,'tools') + _gen_i(sm,'tempered'):,}", OBS_GOLD),
+            ("SPEARS & KILNS", f"{_gen_i(sm,'composites') + _gen_i(sm,'tools') + _gen_i(sm,'tempered') + _gen_i(sm,'kilns'):,}", OBS_GOLD),
             ("BEACONS & TRAPS", f"{_gen_i(sm,'beacons') + _gen_i(sm,'traps'):,}", OBS_VIOLET),
             ("SHELTERS BUILT", f"{_gen_i(sm,'built'):,}", OBS_COPPER),
             ("VOCAL REPLIES", f"{_gen_i(sm,'vocal_replies'):,}", OBS_EMERALD),
@@ -1125,7 +1125,7 @@ def genesis_plate_drawing(data, b):
                 ("Stones Quarried", _gen_i(sm, "stones"), OBS_CYAN),
                 ("Cooperative Hunts/Vaults", _gen_i(sm, "coop"), OBS_VIOLET),
                 ("Vocal Echoes & Calls", _gen_i(sm, "vocal"), OBS_COPPER),
-                ("Peer Motor Imitations", _gen_i(sm, "obs_imitations"), "#9be564"),
+                ("Peer Motor Imitations", _gen_i(sm, "obs_im"), "#9be564"),
             ]
             emax = max(1, max(v for _, v, _ in eco_rows))
             for ri, (elbl, ev, ecol) in enumerate(eco_rows):

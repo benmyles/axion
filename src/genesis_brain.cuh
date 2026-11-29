@@ -1540,8 +1540,9 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                 bool phasic_ach = (do_ltp && !abl.silence_neuromod && ext_ach_q > 44);
                 bool sleep_gate = (do_ltp && is_resting && ((tick & 3u) == 0u) && !abl.silence_neuromod);
                 i32 ach_boost = ach_gate ? 4 : 0;
-                i32 hip_elig = (fast_plast || is_eff) ? ((plat ? 18 : 12) + ach_boost) : ((plat ? 11 : 6) + ach_boost);
-                i32 da_hi_thr = (fast_plast || is_eff) ? 24 : 40;
+                // Authentic Yagishita (2014 Science) 2-5s Ventral-Striatal eligibility traces on TK_NEU_MOD TD Critic hubs!
+                i32 hip_elig = (fast_plast || is_eff || is_mod) ? ((plat ? 18 : 14) + ach_boost) : ((plat ? 11 : 6) + ach_boost);
+                i32 da_hi_thr = (fast_plast || is_eff || is_mod) ? 22 : 40;
                 i32 abs_da = (tot_da < 0) ? -tot_da : tot_da;
                 i32 btsp_boost = ((fast_plast || is_eff) && abs_da > 44) ? 1 : 0;
                 u32 target_ema = 26u + u32((dna.bio_params[6] + 64) & 7);
@@ -1582,23 +1583,24 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                     i32 abs_w = (w < 0) ? -w : w;
                     u32 rid = (s >> 27) & 3u;
                     u32 lut = dna.plast_lut[rid];
-                    i32 fast_b = (tk == TK_GLAND) ? 3 : (is_eff ? 1 : ((layer_idx >= 1u && plat != 0u && abs_da > 24) ? 2 : 0));
+                    i32 fast_b = (tk == TK_GLAND) ? 3 : (is_mod ? 2 : (is_eff ? 1 : ((layer_idx >= 1u && plat != 0u && abs_da > 24) ? 2 : 0)));
                     i32 lr = 1 + fast_b + i32(lut & 1u) + ((abs_da > da_hi_thr) ? (1 + (is_eff ? 1 : 0)) : 0) + btsp_boost;
                     bool bac_gate = (!is_pyr) || (((lut >> 2) & 3u) != 3u) || (plat != 0u);
                     // Class-1A Thalamocortical Drivers (L0->L1: 44) > Ascending Feedforward (src<L: 30)
                     // > Cortico-Cortical Feedback/Local (L1: 18, L2+: 18 ext / 16 local, >=48n: 16/13)
-                    // Vocal syrinx keeps lean L0 reflex cap (18) while L1..L4 cortical tracts & skeletal muscles get full [1..64]!
+                    // Vocal syrinx keeps lean L0 reflex cap (18) while L1..L4 cortical tracts, TD MOD hubs & skeletal muscles get full [1..64]!
                     i32 l2_loc_cap = (layer_exc_cnt >= 20u) ? 12 : 14;
                     i32 l2_ext_cap = (layer_exc_cnt >= 20u) ? 26 : 22;
                     i32 w_hi = (tk == TK_GLAND && src_l == 0u)
                                    ? 10
                                    : ((tk == TK_GLAND) ? 60
-                                                       : (is_eff ? 42
-                                                                                     : ((layer_idx == 1u && src_l == 0u)
-                                                                                            ? 44
-                                                                                            : ((layer_idx >= 1u && src_l < layer_idx)
-                                                                                                   ? 34
-                                                                                                   : ((layer_idx >= 2u) ? (is_ext ? l2_ext_cap : l2_loc_cap) : ((layer_idx == 1u) ? (is_ext ? 28 : 22) : 22))))));
+                                                       : (is_mod ? 48
+                                                                 : (is_eff ? 42
+                                                                           : ((layer_idx == 1u && src_l == 0u)
+                                                                                  ? 44
+                                                                                  : ((layer_idx >= 1u && src_l < layer_idx)
+                                                                                         ? 34
+                                                                                         : ((layer_idx >= 2u) ? (is_ext ? l2_ext_cap : l2_loc_cap) : ((layer_idx == 1u) ? (is_ext ? 28 : 22) : 22)))))));
                     if (tk == TK_GLAND) {
                         // Authentic Margin-Convergent Rescorla-Wagner / Shen (2008) Competitive D1/D2 Area-X:
                         // - Correct trials (+DA) consolidate gently without catastrophically overwriting the alternate class!
@@ -1691,10 +1693,10 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                         if (elig > 0) elig -= ((elig + 1) >> 1);
                         else if (elig < 0) elig += (((-elig) + 1) >> 1);
                     } else if (do_dec_tick) {
-                        if (extra_tau == 0 && !fast_plast) {
+                        if (extra_tau == 0 && !fast_plast && !is_mod) {
                             if (elig > 0) elig -= ((elig + 3) >> 2);
                             else if (elig < 0) elig += (((-elig) + 3) >> 2);
-                        } else {
+                        } else if (!is_mod || ((tick & 3u) == 0u)) {
                             if (elig > 0) elig -= ((elig + 7) >> 3);
                             else if (elig < 0) elig += (((-elig) + 7) >> 3);
                         }
@@ -1787,7 +1789,8 @@ AX_FN void brain_step_layer(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                             else
                                 s_stp = (s & 0x1fffffffu) | 0x20000000u;
                         } else if ((layer_idx == 3u && ((ext_ach_q > 18 && !post_recent && cs_u <= 5u && cs_u >= 4u) || (ext_ach_q > 42 && cs_u >= 4u))) ||
-                                   (layer_idx >= 4u && layer_idx <= 7u && ((ext_ach_q > 20 && cs_u == 4u) || (ext_ach_q > 42 && cs_u >= 4u)))) {
+                                   ((layer_idx == 4u || layer_idx == 6u || layer_idx == 7u) && ((ext_ach_q > 20 && cs_u == 4u) || (ext_ach_q > 42 && cs_u >= 4u))) ||
+                                   (layer_idx == 5u && ext_ach_q > 42 && cs_u == 4u)) {
                             s_stp = (s & 0x1fffffffu) | 0x20000000u;
                         } else {
                             bool stf_dec = (layer_idx == 2u) ? ((tick & 3u) == 0u) : ((layer_idx == 5u) ? ((tick & 15u) == 0u) : ((tick & 7u) == 0u));
@@ -2138,6 +2141,8 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
     u32 idx = (u32(iy) << SY) | u32(ix);
 
     // 1. Rigid-Body / Hydrodynamic Motion + Fast Phasic DAT Reuptake & Race-Free ACh/Vector-FA Double-Buffer Latch!
+    // Capture this tick's raw TK_NEU_MOD Ventral-Striatal TD readout BEFORE fast DAT reuptake decays cr.int_da!
+    float tick_int_da = cr.int_da;
     cr.int_da = clampf(cr.int_da * 0.35f, -0.22f, 0.22f);
     cr.int_ach = clampf(cr.int_ach * 0.50f, 0.0f, 0.38f);
     cr.mod_ach = float(cr.peer_tpl_band >> 2) * (1.0f / 63.0f);
@@ -2954,7 +2959,9 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
     // 1. Classify this creature's active skilled motor/tool action so nearby sighted kin can visually observe it.
     u8 act_now = 0u;
     if (bp.grasp_power > 0.1f && cr.mot_build > 0.35f && cr.carried_obj != INVALID_OBJ) act_now = 3u;           // craft / strike / deploy tool
-    else if (bp.grasp_power > 0.1f && cr.mot_dig > 0.30f && cr.mot_dig >= cr.mot_build && cr.carry_soil < 1.5f) act_now = 1u; // quarry ore / dig
+    else if (bp.grasp_power > 0.1f && cr.mot_dig > 0.30f && cr.carry_soil < 1.5f &&
+             (cr.mot_dig > cr.mot_build + 0.01f ||
+              (cr.mot_dig >= cr.mot_build - 0.01f && (((tick ^ cid) & 1u) == 0u)))) act_now = 1u;               // quarry ore / dig
     else if (bp.grasp_power > 0.1f && cr.mot_build > 0.30f && cr.carry_soil > 0.12f) act_now = 2u;             // build shelter / fish-weir
     else if (cr.mot_eat > 0.25f && wb.tile_obj_id[idx] != 0u) act_now = 5u;                                    // hunt / harvest object
     else if (cr.mot_secrete > 0.30f && cr.atp > 17.0f) act_now = 7u;                                           // prosocial kin share
@@ -2987,21 +2994,22 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
             cr.obs_action_age = 0u;
         }
     }
-    // 3. Mirror-neuron motor comparator: juveniles/observers reproducing a recently observed peer skill get intrinsic
-    //    social imitation reinforcement (+DA bounded <= 0.24 < PBWM flush, +ACh) — ZERO external food reward needed!
-    //    Executing the wrong manipulation (dig vs build vs craft) while satiated delivers gentle comparator mismatch (-0.18)!
+    // 3. Mirror-neuron motor comparator (Rizzolatti 2004 / Heyes 2010):
+    //    - Wild ecology (challenge_tier>=1): juveniles (<180t) imitating a nearby peer's active hunting/crafting/building
+    //      action receive intrinsic social reinforcement (+0.24f + int_ach, mismatch -0.18f < STDP thr) — ZERO food reward!
+    //    - Controlled tutorial (challenge_tier==0): crisp +/-0.275f (+/-17q) comparator drives zero-food observational learning!
     float obs_im_da = 0.0f;
     if (!abl.silence_neuromod && !abl.blind_eyes && !abl.freeze_plasticity &&
         cr.obs_action_tpl != 0u && cr.obs_action_age <= 8u && act_now != 0u &&
         (cr.age < 180u || abl.challenge_tier == 0u)) {
         if (act_now == cr.obs_action_tpl) {
-            obs_im_da = 0.24f;
+            obs_im_da = (abl.challenge_tier == 0u) ? 0.275f : 0.24f;
             cr.int_ach = clampf(cr.int_ach + 0.14f, 0.0f, 0.45f);
             cr.obs_action_age = 20u; // Consume once per observed demonstration (prevents tonic spam!)
             if (ctr) atomic_add_u32(&ctr->total_obs_imitations, 1u);
         } else if (cr.atp > 12.0f && cr.obs_action_tpl <= 3u && act_now <= 3u) {
-            obs_im_da = -0.18f;
-            cr.obs_action_age = 12u;
+            obs_im_da = (abl.challenge_tier == 0u) ? -0.275f : -0.18f;
+            cr.obs_action_age = (abl.challenge_tier == 0u) ? 4u : 12u;
         }
     }
 
@@ -3028,8 +3036,8 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
     // +/-0.265 (+/-17q: > 15 STDP threshold so intermediate tool/kiln/trap subgoals chain across 50-200t, yet < 18 so it
     // NEVER prematurely flushes active PBWM working memory!) + baseline leak prevents wireheading!
     cr.prev_v_est = cr.v_est;
-    float raw_v = abl.silence_neuromod ? 0.0f : clampf(cr.int_da * 2.4f, -0.85f, 0.85f);
-    cr.v_est = abl.silence_neuromod ? 0.0f : clampf(cr.v_est * 0.78f + raw_v * 0.22f, -0.85f, 0.85f);
+    float raw_v = abl.silence_neuromod ? 0.0f : clampf(tick_int_da * 4.5f, -0.85f, 0.85f);
+    cr.v_est = abl.silence_neuromod ? 0.0f : clampf(cr.v_est * 0.72f + raw_v * 0.28f, -0.85f, 0.85f);
     if (fabsf_dev(net_r) < 0.04f) cr.v_est *= 0.96f;
     float td_boot = abl.silence_neuromod ? 0.0f : clampf(0.96f * cr.v_est - cr.prev_v_est, -0.45f, 0.45f);
     // Pillar 3B: Intrinsic Curiosity / Active-Inference Predictive-Coding Learning Progress (Schmidhuber 1991 / Friston):
@@ -3057,9 +3065,13 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
     }
     float phasic = clampf(rpe * 3.0f, -1.0f, 1.0f);
     if (fabsf_dev(phasic) <= 0.06f && !abl.silence_neuromod) {
-        float sec_da = (fabsf_dev(td_boot) > 0.08f ? td_boot * 0.65f : 0.0f) +
-                       (pe_drop > 0.06f ? pe_drop * 0.45f : 0.0f) + obs_im_da;
-        if (fabsf_dev(sec_da) > 0.06f) phasic = clampf(sec_da, -0.265f, 0.265f);
+        // Gate secondary TD bootstrapping on meaningful learned value transitions (|td_boot|>0.18) while preserving
+        // active-inference curiosity (+pe_drop) & mirror-neuron social imprinting (+obs_im_da)!
+        float td_sec = (fabsf_dev(td_boot) > 0.18f) ? clampf(td_boot * 0.60f, -0.265f, 0.265f) : 0.0f;
+        float pe_sec = (pe_drop > 0.06f) ? (pe_drop * 0.45f) : 0.0f;
+        float sec_da = td_sec + pe_sec + obs_im_da;
+        float sec_cap = (abl.challenge_tier == 0u) ? 0.275f : 0.265f;
+        if (fabsf_dev(sec_da) > 0.06f) phasic = clampf(sec_da, -sec_cap, sec_cap);
     }
     // Fast striatal DAT reuptake (*0.22): delivers ONE crisp phasic VTA burst per RPE without bleeding across ticks!
     cr.mod_da = (fabsf_dev(phasic) > 0.06f) ? phasic : (cr.mod_da * 0.22f);
