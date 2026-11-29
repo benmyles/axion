@@ -1,4 +1,4 @@
-# Axion Genesis v60 — Single Consolidated High-Fidelity Visual Infographic (infographic.webp)
+# Axion Genesis v61 — Single Consolidated High-Fidelity Visual Infographic (infographic.webp)
 # 2400x1480 self-explanatory visual sheet designed for any software engineer with zero
 # neuroscience or project jargon:
 #   1. Left Hero       : High-fidelity living ocean world & swimming multi-organ creatures
@@ -705,7 +705,7 @@ def genesis_plate_drawing(data, b):
     # HEADER RIBBON (Plain English, Software-Engineer Friendly)
     # =========================================================================
     run_id = b.get("id", 0)
-    run_tag = f"AXION GENESIS v60   ·   RUN {run_id:05d}   ·   {b.get('date','')[:10]}   ·   PURE EMERGENCE · ZERO DESIGNED BRAINS · 100% GPU PHYSICS"
+    run_tag = f"AXION GENESIS v61   ·   RUN {run_id:05d}   ·   {b.get('date','')[:10]}   ·   PURE EMERGENCE · ZERO DESIGNED BRAINS · 100% GPU PHYSICS"
     d.text(32, 28, run_tag, 12.2, OBS_EMERALD, MONO, 700, space=1.4)
     d.text(32, 66, short(b.get("title", "Axion Genesis"), 64), 31.0, OBS_TEXT, SERIF, 600)
     d.text(32, 93, short(b.get("subtitle", ""), 132), 14.0, OBS_SUB, SANS, 400)

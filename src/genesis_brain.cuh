@@ -1154,7 +1154,8 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
     float water_d = wb.water[idx];
     float drag = 0.72f + 0.12f * clampf(water_d, 0.0f, 1.5f);
     float cur_spd = fast_sqrt(cr.vx * cr.vx + cr.vy * cr.vy + 0.01f);
-    float qdrag = drag / (1.0f + 0.10f * cur_spd);
+    // Real quadratic hydrodynamic drag (Re > 100): penalizes reckless blind full-throttle Roomba sprinting!
+    float qdrag = drag / (1.0f + 0.18f * cur_spd * cur_spd);
     float action_drag = 1.0f - 0.28f * (cr.mot_dig > 0.35f ? 1.0f : 0.0f) - 0.20f * (cr.mot_eat > 0.25f ? 1.0f : 0.0f);
     float f_fwd = cr.mot_thrust * bp.thrust_cap * bp.inv_mass * 0.90f * action_drag * motor_eff * sym_eff;
     float trq = clampf(cr.mot_turn * bp.torque_cap / (0.18f * bp.inertia + 0.8f) * 0.65f, -0.38f, 0.38f);
@@ -1230,7 +1231,8 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
     atomic_add_u32(&wb.cell_occ[idx], 1u);
     wb.tile_occ_id[idx] = cid + 1u;
     if (cr.mot_thrust > 0.30f) {
-        atomic_add_f32(&wb.acoust_p[idx], 0.06f * cr.mot_thrust * clampf(bp.mass * 0.06f, 0.4f, 1.8f));
+        // Turbulent swimming wake scales with speed: reckless sprinting scares 360° prey & alerts predators; stalking is quiet!
+        atomic_add_f32(&wb.acoust_p[idx], 0.12f * cr.mot_thrust * cur_spd * clampf(bp.mass * 0.06f, 0.4f, 1.8f));
     }
 
     // 2. Physical Thermal Conduction, Huddling & Corrosive Hazard Physics
@@ -1251,7 +1253,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
     }
 
     float act_work = 0.010f * cr.mot_eat + 0.010f * cr.mot_dig + 0.010f * cr.mot_build + 0.018f * m_overlap;
-    float work_cost = 0.0045f * cr.mot_thrust * bp.thrust_cap + 0.0020f * fabsf_dev(cr.mot_turn) * bp.torque_cap + act_work;
+    float work_cost = 0.0095f * cr.mot_thrust * bp.thrust_cap + 0.0020f * fabsf_dev(cr.mot_turn) * bp.torque_cap + act_work;
     float total_burn = bp.basal_cost + work_cost + therm_cost + tox_cost;
     cr.atp -= total_burn;
     // Closed-mass cellular respiration: metabolized ATP returns inorganic carbon/mineral chem_a back to the water!

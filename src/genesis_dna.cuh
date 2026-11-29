@@ -1100,7 +1100,7 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
                        : (tk == TK_MUSCLE ? 1.05f
                        : (tk == TK_GLAND ? 0.40f
                        : (tk == TK_STEM ? 0.25f
-                       : (tk_is_neuron(tk) ? 0.20f : 0.30f))))));
+                       : (tk_is_neuron(tk) ? 0.10f : 0.08f)))))); // Featherweight epithelial sensory cells (eyes/ears/chem)!
             my_mass += cm;
             my_cx += px * cm;
             my_cy += py * cm;
