@@ -1471,6 +1471,21 @@ int run_bench(Session &s, u32 pop_n, u32 substeps, u32 repeats, u32 world_size =
     s.d.event_free(b);
     s.d.event_free(a);
 
+    // Time a frozen live-world frame, including the synchronous host readback used by the recorder.
+    // Keep recording work outside every coupled-tick sample.
+    constexpr u32 map_side = GenesisVideoRecorder::MAP_PX;
+    std::vector<u32> map_pixels(size_t(map_side) * map_side);
+    size_t map_bytes = map_pixels.size() * sizeof(u32);
+    Temporary map_device(s.d, map_bytes);
+    gpu.download_video_map(map_device, map_pixels);
+    std::vector<double> map_times;
+    for (u32 r = 0; r < repeats; ++r) {
+        auto start = std::chrono::steady_clock::now();
+        gpu.download_video_map(map_device, map_pixels);
+        map_times.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count());
+    }
+    std::sort(map_times.begin(), map_times.end());
+
     u32 bytes_per_layer = TISSUE_CELLS * (2u * sizeof(u64) + 2u * sizeof(u8)) + LAYER_SYN_QUADS * sizeof(SynQuad) + 256u;
     u32 bytes_per_creature = sizeof(GenesisDNA) + sizeof(BodyPhenotype) + sizeof(CreatureState) + bytes_per_layer;
     u32 world_kib = (gpu.field_bytes +
@@ -1500,6 +1515,9 @@ int run_bench(Session &s, u32 pop_n, u32 substeps, u32 repeats, u32 world_size =
               << "  Mcells/s=" << std::setprecision(2) << (double(gpu.world_cells) / world_us)
               << "  regs=" << regs_wld << "  local_B=" << lmem_wld << "  shared_B=" << smem_wld << '\n';
 
+    std::cout << "genesis_bench=video_map  viewport=" << map_side << "x" << map_side
+              << "  host_bytes=" << map_bytes << "  render_download_us=" << std::fixed << std::setprecision(2)
+              << map_times[map_times.size() / 2] << '\n';
     std::cout << "genesis_bench=ca_morphogenesis  creatures=" << pop_n
               << "  total_ms=" << std::setprecision(3) << dev_ms
               << "  us_per_creature=" << std::setprecision(2) << (dev_ms * 1000.0 / double(pop_n))

@@ -163,6 +163,9 @@ def main() -> None:
         dev = b_rows["ca_morphogenesis"]
         cpl = b_rows["coupled_alife"]
 
+        video_map = b_rows["video_map"]
+        assert video_map["viewport"] == "768x768" and int(video_map["host_bytes"]) == 768 * 768 * 4, video_map
+        assert float(video_map["render_download_us"]) > 0.0, video_map
         assert int(inf["bytes_per_synapse"]) == 4, f"expected 4 B/synapse, got {inf}"
         assert int(inf["local_B"]) == 0, f"non-zero register spill in SNN inference: {inf}"
         assert int(pla["local_B"]) == 0, f"non-zero register spill in SNN plastic: {pla}"
