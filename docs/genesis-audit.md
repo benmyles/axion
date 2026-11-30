@@ -13,7 +13,7 @@ The v70 selected population completed 100,000 ticks on a 1024×1024 ocean at 544
 | Survival and assays | Rescue is opt-in through `--rescue`. Resumed populations retain founder generations and lineages. Selected and drift arms start from the same cohort. An extinct arm records zero subjects and zero assay ticks. The four-channel signal probe measures cue separation, and the observer probe counts physical tutor demonstrations. |
 | Files and reporting | Checkpoint reads validate lengths. Checkpoint and AV1 writes use same-directory staging and propagate failure. Headless `--metrics-only` runs omit journal generation. Journal retries recognize previously published receipts. Population summaries distinguish slot capacity, births, deaths and rescues. |
 
-The isolated GPU physics regression steps the actual 256×256 ocean through 192 ticks. Relative drift was −5.42×10⁻⁷ for dissolved chemicals plus sediment and −1.01×10⁻⁸ for liquid plus atmospheric water. This test covers ocean transport and reactions. The complete organism, terrain and object system has additional transfers and external heat and light inputs.
+The isolated GPU physics regression steps the actual 256×256 ocean through 192 ticks. On v70.1, relative drift was −5.42×10⁻⁷ for dissolved chemicals plus sediment and −1.04×10⁻⁸ for liquid plus atmospheric water. This test covers ocean transport and reactions. The complete organism, terrain and object system has additional transfers and external heat and light inputs.
 
 ## Population selection and behavior
 
@@ -38,15 +38,40 @@ The vocal question-and-answer probe had zero eligible vocalists. The motor demon
 
 Measurements used the RTX PRO 2000 Blackwell Laptop GPU. Each coupled timing is the median of three processes, each with seven 32-tick samples. Every sample redeveloped 512 organisms from the archived v68 founder file in a fresh ocean. The v69 comparison used its original cubin and the corrected host timing procedure. The old timing procedure could report a fast result after the population died. Across versions, the development and physics changes also change the number of layers that execute.
 
-| Ocean | v69 ticks/s | Audited ticks/s | v69 / audited final worklist layers |
-| --- | ---: | ---: | ---: |
-| 256×256 | 8,395 | 7,779 | 1,756 / 1,996 |
-| 512×512 | 6,170 | 5,583 | 1,853 / 2,057 |
-| 1024×1024 | 2,125 | 2,221 | 1,949 / 2,054 |
+| Ocean | v69 ticks/s | v70 ticks/s | v70.1 ticks/s | Active layers, v69 / v70 / v70.1 |
+| --- | ---: | ---: | ---: | ---: |
+| 256×256 | 8,395 | 7,779 | 6,539 | 1,756 / 1,996 / 1,913 |
+| 512×512 | 6,170 | 5,583 | 4,782 | 1,853 / 2,057 / 2,003 |
+| 1024×1024 | 2,125 | 2,221 | 2,037 | 1,949 / 2,054 / 2,045 |
 
-Within the audited physics, changing the ocean kernel's memory-access pattern to aligned 64×4 tiles reduced its isolated 1024×1024 step from 406.0 to 304.7 µs (1.33×). Six tile shapes and two halo-loading strategies yielded identical hashes of the water/temperature, velocity, chemical, acoustic, light, material, terrain, sediment and vapor fields after 144 ticks. In the coupled benchmark, the same layout change raised throughput from 1,792 to 2,221 ticks/s (1.24×). The official video run used the earlier 16×16 layout.
+Holding v70 physics fixed, changing the ocean kernel's memory-access pattern to aligned 64×4 tiles reduced its isolated 1024×1024 step from 406.0 to 304.7 µs (1.33×). Six tile shapes and two halo-loading strategies yielded identical hashes of the water/temperature, velocity, chemical, acoustic, light, material, terrain, sediment and vapor fields after 144 ticks. In the coupled benchmark, the same layout change raised throughput from 1,792 to 2,221 ticks/s (1.24×). The official video run used the earlier 16×16 layout.
 
-The 22-probe command on the archived v69 endpoint took 11.60 s in the old build and 3.44 s in the audited build with journal output. Writing only the requested packed GPU lanes removed whole-field read–modify–write round trips. The audited metrics-only invocation took 1.54 s. Those single-process wall times include the full probe command. The project has yet to demonstrate 100× coupled simulation throughput.
+The 22-probe command on the archived v69 endpoint took 11.60 s in v69, 3.44 s in v70 and 3.45 s in v70.1 with journal output. The v70.1 metrics-only invocation took 1.55 s. Stimulus writes and partial chemical clears operate on the requested packed GPU lanes. Those single-process wall times include the full probe command.
+
+The v70.1 coupled benchmark was 4.2% slower than v69 at 1024×1024 and about 22% slower at the smaller sizes. It executes the corrected physics and redeveloped neural connections. At 1024×1024 the median profiled ocean and brain stages took 315 and 130 µs per tick, respectively. A 100× improvement over v69 would allow 4.7 µs for the entire tick. Reading and writing just the four packed ocean fields at that rate represents 10.7 TB/s of logical field traffic. The measured gap puts a concrete budget on proposals to reuse field data across ticks. [Individual measurements](../journal/runs/00000014-genesis/audit-measurements.json)
+
+## v70.1 results
+
+The earlier 100,000-tick experiment used v70. In v70.1 the growth rule specifies the target class, affinity and synaptic compartment. Local sprouts inherit the compartment and receptor of an established projection. Evolved cellular traits specify the channel and polarity of internal secretion. Sparse terrain weathering completes before neighboring tiles read the terrain. Mining divides the excavated material between soil and carried mineral.
+
+Each active vocal effector emits into its own frequency band and draws ATP. A physical resonator responds to movement at a frequency set by its material. The GPU regression drives three bands simultaneously after a recorded emission on the preceding tick, measures the metabolic cost, and checks a resonator at rest and in motion. A second regression redevelops a colony whose growth rules all request apical contacts and checks every reported champion synapse.
+
+Three separate v70.1 worlds started from the v70 endpoint and ran for 8,000 ticks at 512×512. They finished with 512, 499 and 512 survivors and zero rescues. Their mean brain sizes were 30.8, 54.2 and 34.9 neurons. Freezing weights reduced held-out energy by 4.5%, 3.8% and 6.9%, respectively. The blind control varied from a 43.4% loss to a 3.7% gain. The continuations share a selected lineage. The de novo scouts above measure the separate difficulty of establishing one.
+
+A second 100,000-tick run used the v70.1 simulation in `823abc9` and the same archived founders, ocean seed 704 and challenge level. The selected arm averaged 559.3 ticks/s with recording. Starting from 512 founders, it recorded 268,744 births, 268,235 deaths and zero rescues. At the endpoint 1,021 organisms survived, with 176 body morphologies, a maximum generation of 290, and 66.4 mean neurons (113.7 at hatching). The recorded video displays cumulative harvested ATP for its featured organism. [Observations](../journal/runs/00000014-genesis/observations.json.gz) · [Checkpoint](../examples/genesis-v70.1.gen) · [Run infographic](../journal/runs/00000014-genesis/infographic.webp)
+
+| v70.1 arm | Harvested ATP in two held-out worlds | Difference from intact |
+| --- | ---: | ---: |
+| Intact | 308,016.3 | baseline |
+| Frozen weights | 293,221.1 | −4.8% |
+| Apical input silenced | 210,697.2 | −31.6% |
+| Uniform axon delays | 302,401.3 | −1.8% |
+| Internal signals silenced | 305,185.8 | −0.9% |
+| Blind | 305,884.4 | −0.7% |
+| Deaf | 308,901.2 | +0.3% |
+| Random reproduction | extinct | no living assay subjects |
+
+The revised vocal effectors emitted sound during evolution. The held-out question-and-answer assay again found zero eligible vocalists. In the observational motor probe, 32 observers saw 709 physical demonstrations. Motor accuracy went from 26.6% to 14.3%, with 17.8% in the blind control. This cohort showed no positive imitation result. [All 22 probe results](../journal/runs/00000014-genesis/audit-measurements.json)
 
 ## Reproduction
 
@@ -55,7 +80,9 @@ make NATIVE=1 -j
 make test
 ./axion genesis bench --metrics-only --world 1024 --pop 512 --repeats 7 --load examples/genesis-v68-founder.gen
 python3 tools/genesis_ab.py --load fresh --seeds 701,702,703 --ticks 8000 --challenge 1
-./axion genesis probe --metrics-only --load examples/genesis-v70.gen
+./axion genesis probe --metrics-only --load examples/genesis-v70.1.gen
 ```
 
 The native GPU test enumerates every kernel in the loaded module and checks `CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES`. It also checks field conservation, occupancy visibility, stimulus lane isolation, food decay and the 64-layer source encoding. The CLI suite covers checkpoint round trips, truncated files, extinct populations, tissue fates, controls, probes, conversation and journal artifacts. Compute Sanitizer memory, initialization and synchronization checks exercised a loaded 64-organism evolution and its snapshot. These checks establish coverage of those paths, with numerical tolerance and stochastic outcomes remaining part of the model.
+
+Compute Sanitizer also reported zero shared-memory hazards in single-launch checks of development, wiring and all four neural execution widths. The host CLI suite passed with Clang AddressSanitizer and UndefinedBehaviorSanitizer. This CUDA driver required AddressSanitizer’s shadow gap protection to be disabled. Leak detection was disabled for that run. On this workstation, the build used `CXX=/usr/bin/g++ CUDA_CLANG=/usr/bin/clang++` to bypass a loop between two local compiler wrappers.

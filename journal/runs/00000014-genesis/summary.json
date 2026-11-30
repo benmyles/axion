@@ -1,0 +1,39 @@
+{
+  "command": "genesis",
+  "kind": "genesis",
+  "archive": "",
+  "source": "examples/genesis-v70-founder.gen",
+  "device": "NVIDIA RTX PRO 2000 Blackwell Generation Laptop GPU",
+  "title": "Evolved Artificial Life — World, Growth & 3D Spiking Brain",
+  "subtitle": "1,021/1,024 slots occupied after 100,000 ticks on a 1024×1024 ocean · Gen 290 · 176 morphologies · 66 mean neurons",
+  "family": "Average brain size",
+  "measure": 66,
+  "unit": " neurons",
+  "stats": [
+    [
+      "Living / Births",
+      "1,021 / 268,744"
+    ],
+    [
+      "Morphologies / Gen",
+      "176 / G290"
+    ],
+    [
+      "Brain Layers",
+      "3.7 avg (8 max)"
+    ]
+  ],
+  "narrative": [
+    "The selected population finished at 1,021 of 1,024 slots after 268,744 natural births and 0 rescue additions.",
+    "At tick 100,000, survivors averaged 66.4 neurons and 3.7 tissue layers. The deepest surviving organism had 8 layers."
+  ],
+  "bullets": [
+    "Total spikes: 9,789,410,131 · Live weight updates: 7,471,741,929."
+  ],
+  "receipt": "02cba041f4b9c67d6708d7a1e1f0f38e18766c693f9e51cd87b7f06702901940",
+  "id": 14,
+  "path": "runs/00000014-genesis",
+  "date": "2026-11-30T00:19:19Z",
+  "version": 1,
+  "genesis_mode": "evolve"
+}

@@ -7,7 +7,7 @@
 
 Every organism begins as ONE undifferentiated stem cell carrying a compact, expandable cellular-automata genome (`GenesisDNA`). Through uniform local morphogen diffusion, asymmetric mitosis, cell differentiation, and 3D crawling axon growth cones, each embryo grows its own body, sensory organs (`EYE`, `EAR`, `CHEM`), effectors (`MUSCLE`, `GRASP`, `GLAND`), and 1–64 layered spiking neural tissue — then lives, hunts, avoids predators, builds polymer shelters, crafts tools, learns online through evolvable local synaptic plasticity LUTs, emits physical acoustic waves, and reproduces under open-ended natural selection.
 
-![Genesis v70 ocean, developed organisms, tissue layers and held-out assays](journal/runs/00000013-genesis/infographic.webp)
+![Genesis v70.1 ocean, developed organisms, tissue layers and held-out assays](journal/runs/00000014-genesis/infographic.webp)
 
 ---
 
@@ -24,6 +24,14 @@ Every organism begins as ONE undifferentiated stem cell carrying a compact, expa
 4. **GPU execution.** Active tissue layers run on four CUDA execution widths (32, 64, 128 and 256 threads). Synapses occupy four bytes and neuron state eight bytes. The physics regression enumerates the loaded kernels and checks their local memory on the actual GPU.
 
 ---
+
+## Current release, v70.1
+
+The same 512 archived founders completed 100,000 ticks in a 1024×1024 ocean with **1,021 survivors, 268,744 natural births and zero rescues**. The population reached generation 290 and represented 176 body morphologies. Mean brain size fell from 113.7 to 66.4 neurons. With video capture running, the selected arm averaged 559 ticks/s.
+
+Freezing synapses reduced harvested energy by 4.8% across two held-out worlds. Silencing apical input reduced it by 31.6%. The vocal question-and-answer assay had zero eligible vocalists, and the observational motor probe showed no improvement after demonstrations.
+
+[Audit and GPU timings](docs/genesis-audit.md) · [Founder genomes](examples/genesis-v70-founder.gen) · [Endpoint checkpoint](examples/genesis-v70.1.gen) · [Run evidence](journal/runs/00000014-genesis/observations.json.gz) · [AV1 video](journal/genesis-v70.1.mp4)
 
 ## Audited v70 run
 
@@ -68,9 +76,9 @@ python3 tools/genesis_ab.py --load fresh --seeds 901,902 --ticks 8000 --challeng
 # Run Blackwell SM 12.0 hardware roofline benchmark (verified 0 B spill)
 ./axion genesis bench --pop 1024 --substeps 256 --repeats 7
 
-# Inspect the v70 endpoint and run its held-out probes
-./axion genesis probe --load examples/genesis-v70.gen
-./axion genesis inspect --load examples/genesis-v70.gen
+# Inspect the v70.1 endpoint and run its held-out probes
+./axion genesis probe --load examples/genesis-v70.1.gen
+./axion genesis inspect --load examples/genesis-v70.1.gen
 
 # Repeat the second era from the archived v70 founders
 ./axion genesis evolve --pop 1024 --world 1024 --max-areas 32768 --max-syn-slabs 262144 --ticks 100000 --seed 704 --challenge 1 --load examples/genesis-v70-founder.gen --controls --save evolved.gen
@@ -85,5 +93,5 @@ python3 tools/genesis_ab.py --load fresh --seeds 901,902 --ticks 8000 --challeng
 - `src/main.cpp`, `src/journal.cpp`, `src/cuda_driver.hpp`, `src/life_runtime.hpp`, `tools/assemble.cpp` — Minimal CLI, zero-dependency CUDA driver loader, native cubin assembler, and embedded journal launcher.
 - `tools/genesis_journal.py`, `tools/journal.py`, `tools/genesis_ab.py` — Unified `2400×1480` plain-English visual infographic renderer (`runs/<run>/infographic.webp`), `JOURNAL.md` publisher, and fast `512×512` multi-seed A/B harness.
 - `tests/genesis.py` — Automated GPU verification, `0 B` spill checks, single-infographic assertions, and regression tests.
-- `examples/genesis-v70.gen` (plus the archived founders and v58–v69 checkpoints) — Official pure-emergence checkpoints (`AXGEN016`, tracked via Git LFS).
+- `examples/genesis-v70.1.gen` (plus the archived founders and v58–v70 checkpoints) — Official pure-emergence checkpoints (`AXGEN016`, tracked via Git LFS).
 - `docs/genesis.md` — Detailed technical architecture, biophysics, world laws, and future environmental research roadmap.
