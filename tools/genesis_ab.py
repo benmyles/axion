@@ -35,14 +35,16 @@ def run_cmd(args: list[str], jdir: Path) -> str:
 def fmt_ms(vals: list[float], suffix: str = "", prec: int = 1) -> str:
     if not vals:
         return "n/a"
+    if len(vals) == 1:
+        return f"{vals[0]:.{prec}f}{suffix}"
     m = statistics.mean(vals)
-    sd = statistics.pstdev(vals) if len(vals) > 1 else 0.0
+    sd = statistics.pstdev(vals)
     return f"{m:.{prec}f}±{sd:.{prec}f}{suffix}"
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Fast 512x512 multi-seed A/B harness for Axion Genesis")
-    ap.add_argument("--load", type=str, default="examples/genesis-v70.1.gen", help="Base checkpoint to load (or 'fresh')")
+    ap.add_argument("--load", type=str, default="examples/genesis-v70.2.gen", help="Base checkpoint to load (or 'fresh')")
     ap.add_argument("--seeds", type=str, default="601,602", help="Comma-separated seeds")
     ap.add_argument("--world", type=int, default=512, help="World dimension (256|512|1024)")
     ap.add_argument("--pop", type=int, default=512, help="Population slots")
@@ -55,6 +57,7 @@ def main() -> None:
     seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
     t0 = time.monotonic()
     extinct = 0
+    probe_runs = 0
 
     evo_stats: dict[str, list[float]] = {k: [] for k in ("alive", "births", "rescues", "species", "mean_areas", "mean_neurons", "prey", "pods", "tools", "tempered", "shelters", "vocal_mi_bits", "composites", "traps", "beacons", "caches", "kilns", "obs_im")}
     ctrl_gaps: dict[str, list[float]] = {k: [] for k in ("intact_E", "intact_alive", "frozen", "no_apical", "zero_delay", "no_neuromod", "blind", "deaf", "drift")}
@@ -127,10 +130,11 @@ def main() -> None:
 
             if not args.skip_probe and int(sr["alive"]) > 0:
                 pout = run_cmd(["genesis", "probe", "--load", str(ckpt), "--seed", str(sd + 100)], jdir)
+                probe_runs += 1
                 pr = {parse_kv(l)["genesis_probe"]: parse_kv(l) for l in pout.splitlines() if l.startswith("genesis_probe=")}
                 def addp(k: str, row: str, field: str, scale: float = 1.0) -> None:
                     result = pr.get(row, {})
-                    if field not in result or any(int(result.get(n, "1")) == 0 for n in ("eligible", "vocalists", "agents", "observers")):
+                    if field not in result or any(int(result.get(n, "1")) == 0 for n in ("eligible", "eligible_pairs", "vocalists", "agents", "observers")):
                         return
                     value = float(result[field]) * scale
                     if math.isfinite(value):
@@ -176,7 +180,8 @@ def main() -> None:
             f"bld={fmt_ms(ctrl_gaps['blind'], '%')}  deaf={fmt_ms(ctrl_gaps['deaf'], '%')}  "
             f"drft={fmt_ms(ctrl_gaps['drift'], '%')}"
         )
-    if probe_stats["qa_hit"]:
+    if probe_runs:
+        qa_seeds = len(probe_stats["qa_hit"])
         extra = ""
         if probe_stats["signal_rms"]:
             extra += f"  SignalRMS={fmt_ms(probe_stats['signal_rms'], '', 3)}"
@@ -184,7 +189,7 @@ def main() -> None:
             extra += f"  ObsIm={fmt_ms(probe_stats['obs_imit'], '%')}"
         print(
             f"Probes:  A1_STDP={fmt_ms(probe_stats['stdp_gain'], '%')}  A1_BAC={fmt_ms(probe_stats['bac_gain'], '%')}  "
-            f"Q&A={fmt_ms(probe_stats['qa_hit'], '%')}/{fmt_ms(probe_stats['qa_rev'], '%')}  "
+            f"Q&A={fmt_ms(probe_stats['qa_hit'], '%')}/{fmt_ms(probe_stats['qa_rev'], '%')} ({qa_seeds} {'seed' if qa_seeds == 1 else 'seeds'})  "
             f"Peer={fmt_ms(probe_stats['peer_stu'], '%')}  Ctx13={fmt_ms(probe_stats['ctx13'], '%')}  "
             f"2Syl={fmt_ms(probe_stats['syl2'], '%')}  3Syl={fmt_ms(probe_stats['syl3'], '%')}  "
             f"Cmd16={fmt_ms(probe_stats['cmd16'], '%')}  Gen18={fmt_ms(probe_stats['gen18_v'], '%')}/{fmt_ms(probe_stats['gen18_j'], '%')}  "

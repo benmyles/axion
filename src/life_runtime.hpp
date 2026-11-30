@@ -1,5 +1,6 @@
 #pragma once
 #include "cuda_driver.hpp"
+#include <cstring>
 
 extern "C" const char axion_genesis[] __attribute__((weak));
 
@@ -49,9 +50,29 @@ struct Session {
     void bind(Function &f, const std::string &symbol, Image image = Image::genesis) {
         const char *sources[]{axion_genesis};
         auto &module = modules[int(image)];
-        if (!module)
-            d.check(d.module_load(&module, sources[int(image)], 0, nullptr, nullptr), "load CUDA kernel image");
+        if (!module) load_image(module, sources[int(image)]);
         d.check(d.function(&f, module, symbol.c_str()), symbol.c_str());
+    }
+private:
+    void load_image(Module &module, const char *source) {
+        if (static_cast<unsigned char>(source[0]) == 0x7f) {
+            d.check(d.module_load(&module, source, 0, nullptr, nullptr), "load native CUDA module");
+            return;
+        }
+        // Use the same driver linker as the native build for the embedded PTX.
+        struct Link {
+            Driver &driver;
+            LinkState state{};
+            ~Link() { if (state) driver.link_destroy(state); }
+        } link{d};
+        d.check(d.link_create(0, nullptr, nullptr, &link.state), "start PTX link");
+        constexpr int ptx_input = 1; // CU_JIT_INPUT_PTX
+        d.check(d.link_add(link.state, ptx_input, const_cast<char *>(source), std::strlen(source) + 1,
+                           "genesis.ptx", 0, nullptr, nullptr), "link embedded PTX");
+        void *binary = nullptr;
+        size_t bytes = 0;
+        d.check(d.link_complete(link.state, &binary, &bytes), "finish PTX link");
+        d.check(d.module_load(&module, binary, 0, nullptr, nullptr), "load linked CUDA module");
     }
 };
 

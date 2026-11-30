@@ -1,5 +1,48 @@
 # Genesis correctness and performance audit
 
+## v70.2 performance and validation
+
+On the RTX PRO 2000 Blackwell Laptop GPU, the v70.2 simulation in `c61f518` improved live 1024×1024 throughput by 10.7–18.9%. Each number below is the median of five independent processes. Each process took the median of seven 32-tick samples and restarted each sample with 512 organisms from the indicated checkpoint. The v70.1 and v70.2 processes ran in interleaved order. The smaller worlds gained 2.0–2.7% at 512×512 and measured 0.1–0.9% slower at 256×256. [Individual timings, layer counts and field fingerprints](../journal/runs/00000015-genesis/measurements.json)
+
+| 1024×1024 cohort | v70.1 ticks/s | v70.2 ticks/s | Gain |
+| --- | ---: | ---: | ---: |
+| v68 founders | 2,035.3 | 2,419.6 | 18.9% |
+| v70.1 endpoint | 1,835.3 | 2,118.6 | 15.4% |
+| v65 endpoint | 1,643.3 | 1,819.9 | 10.7% |
+
+The large ocean uses one allocation for the dense fields. It requests lossless GPU memory compression and checks what the driver actually granted. If the request fails, it uses ordinary device memory. At 1024×1024, reusing the previous acoustic sample's plane reduced the field storage from 87 to 79 MiB (80 MiB after mapping-page rounding on this GPU). The driver confirmed compression on every large-world benchmark run. In the isolated allocation experiment the 1024×1024 step took 310.6 µs with plain memory and 287.3 µs with compression. [NVIDIA allocation properties](https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/structCUmemAllocationProp__v1.html)
+
+The ocean kernel now reads the reef and storm mask for each 16×16 area directly. Only the first creature to publish a tile records its representative ID and cleanup entry. This preserves the count for co-located bodies and clears the old snapshot even after its publisher dies. In the coupled v68-founder benchmark the median profiled ocean stage fell from 314.9 to 253.5 µs. The 100× target over the audited v69 baseline still allows only 4.7 µs for the entire tick.
+
+Ten fields produced the same byte-level hashes as the earlier binary at ticks 1, 17, 72 and 192 across three grid sizes, all three challenge tiers and two seeds. The fixture includes nonzero current and previous acoustic bands and weatherable walls. These comparisons cover the isolated ocean. Concurrent creatures can follow different trajectories when several arrive on one tile. The native regression also checks a sound wave crossing the periodic boundary, two bodies sharing tile zero, cleanup after death, and ordinary allocation after the driver declines a memory mapping. The GPU test checks all 22 kernels for zero local bytes. Compute Sanitizer reported zero errors on a loaded 1024×1024 evolution and zero shared-memory hazards in the ocean-kernel check. The host CLI suite passed under AddressSanitizer and UndefinedBehaviorSanitizer with the driver options documented below. The optional `NATIVE=0` build links its embedded PTX through the same CUDA driver linker as the native build. Direct PTX loading had generated 8 local bytes per thread in the synthetic plasticity benchmark. Both build modes now report zero on the same 22 kernels.
+
+### Extinction and measured time
+
+The unobserved random-reproduction control checks for complete extinction every 256 ticks. The selected arm retains the requested horizon by default. `--stop-on-extinction` enables the same census for a selected scout, and `--rescue` keeps both arms running. Checkpoints, journals and throughput use the actual completed tick. A fresh 64-organism scout at 256×256, seed 701, ran its requested million ticks in 46.72 s and ended extinct. Two independent runs with extinction stopping confirmed zero survivors at tick 1,280 and took 0.53 and 0.47 s. The saved time comes from ending an empty-world experiment. [Scout timings and population balances](../journal/runs/00000015-genesis/measurements.json)
+
+### Milestone and communication assays
+
+A 1024×1024 repeat used the same 512 archived founders, ocean seed 704 and challenge level as v70 and v70.1. The selected arm completed 100,000 ticks at 665.7 ticks/s with AV1 capture. It recorded 264,460 births and 263,950 deaths, leaving 1,022 survivors and zero rescues. They represented 128 body morphologies and reached generation 280. Mean brain size fell from 113.7 to 4.8 neurons. The v70.1 repeat ended at 66.4 mean neurons, so the two recorded-run speeds include different neural workloads. The drift census confirmed extinction at tick 13,312. [Run infographic](../journal/runs/00000015-genesis/infographic.webp) · [Observations](../journal/runs/00000015-genesis/observations.json.gz) · [Checkpoint](../examples/genesis-v70.2.gen)
+
+| Held-out arm | Combined harvested ATP | Difference from intact |
+| --- | ---: | ---: |
+| Intact | 360,185.4 | baseline |
+| Frozen weights | 364,416.8 | +1.2% |
+| Apical input silenced | 361,478.0 | +0.4% |
+| Uniform axon delays | 352,894.6 | −2.0% |
+| Internal signals silenced | 359,768.0 | −0.1% |
+| Blind | 270,972.8 | −24.8% |
+| Deaf | 279,646.0 | −22.4% |
+| Random reproduction | extinct | no living assay subjects |
+
+Earlier communication assays screened the first 512 fitness-ranked candidates and interactive conversation screened the first 256. Eleven assays now share one population-wide screen in batches of up to 512. Each source individual is selected at most once before any replication needed to fill a chamber. The chamber redevelops the selected genomes and reports its eligible subjects. External ATP penalties preserve the reserve and cannot raise a depleted individual's ATP.
+
+On the v70.2 endpoint the earlier Q&A procedure reported zero vocalists. In the new screen, 849 of the 1,022 hatchlings expressed exposed ears and two expressed glands. Both gland-bearing subjects also expressed ears. The Q&A hit rate was 8.3% of scored response samples and 16.7% after reversal in the archived probe. The peer-teaching chamber had one eligible pair. Student accuracy went from 25% to 0% after exposure. Two Q&A subjects and one peer pair leave learned communication unestablished. Rescreening v70.1 found six gland-bearing hatchlings and no hatchling with both tissues. Reports mark that Q&A result as having no eligible subjects. [All 22 assays for both endpoints](../journal/runs/00000015-genesis/measurements.json)
+
+Three 8,000-tick continuations at 512×512 (seeds 701–703) ended with 509, 511 and 508 survivors and zero rescues. Their mean brain sizes were 1.7, 8.4 and 2.7 neurons. Freezing synapses changed held-out harvested energy by +3.3%, +7.8% and −2.7%. A repeat finished with 512, 511 and 512 survivors and zero rescues. Both sets of continuations share the selected v70.2 endpoint. [Follow-up measurements](../journal/runs/00000015-genesis/measurements.json)
+
+## Earlier milestones
+
 The v70 selected population completed 100,000 ticks on a 1024×1024 ocean at 544.9 ticks/s with video capture. Starting with 512 founders, it recorded 344,852 births, 344,341 deaths, and zero rescues. The 1,023 survivors represented 105 body morphologies. Their mean brain size fell from 113.7 to 41.8 neurons. The largest generation number was 332. [Run evidence](../journal/runs/00000013-genesis/observations.json.gz) · [Checkpoint](../examples/genesis-v70.gen)
 
 ## Correctness findings
@@ -78,9 +121,10 @@ The revised vocal effectors emitted sound during evolution. The held-out questio
 ```sh
 make NATIVE=1 -j
 make test
+./build/genesis-world-test --fingerprint 1024 2 77
 ./axion genesis bench --metrics-only --world 1024 --pop 512 --repeats 7 --load examples/genesis-v68-founder.gen
 python3 tools/genesis_ab.py --load fresh --seeds 701,702,703 --ticks 8000 --challenge 1
-./axion genesis probe --metrics-only --load examples/genesis-v70.1.gen
+./axion genesis probe --metrics-only --load examples/genesis-v70.2.gen
 ```
 
 The native GPU test enumerates every kernel in the loaded module and checks `CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES`. It also checks field conservation, occupancy visibility, stimulus lane isolation, food decay and the 64-layer source encoding. The CLI suite covers checkpoint round trips, truncated files, extinct populations, tissue fates, controls, probes, conversation and journal artifacts. Compute Sanitizer memory, initialization and synchronization checks exercised a loaded 64-organism evolution and its snapshot. These checks establish coverage of those paths, with numerical tolerance and stochastic outcomes remaining part of the model.

@@ -68,7 +68,7 @@ def _gen_i(row, key, default=0):
 
 
 def _probe_score(row, key):
-    if any(name in row and _gen_i(row, name) == 0 for name in ("eligible", "vocalists", "agents", "observers")):
+    if any(name in row and _gen_i(row, name) == 0 for name in ("eligible", "eligible_pairs", "vocalists", "agents", "observers")):
         return "no subjects"
     value = _gen_f(row, key, float("nan"))
     return f"{100 * value:.0f}%" if math.isfinite(value) else "unavailable"
@@ -1201,7 +1201,7 @@ def genesis_plate_drawing(data, b):
             ("Spoken Question & Answer", _probe_score(qa, "hit_rate"), _gen_f(qa, "hit_rate"), f"Reversal {_probe_score(qa, 'rev_hit')}", OBS_CYAN),
             ("Context-Aware Dialogue", _probe_score(cx, "post_hit"), _gen_f(cx, "post_hit"), f"Before training {_probe_score(cx, 'pre_hit')}", OBS_EMERALD),
             ("Memory Past Distractors", _probe_score(e19, "post_hit"), _gen_f(e19, "post_hit"), "Response after an interrupting cue", OBS_CYAN),
-            ("Peer-to-Peer Teaching", f"{_gen_f(pt,'post_stu_hit')*100:.0f}%", _gen_f(pt, "post_stu_hit"), f"{_gen_i(pt,'peer_replies'):,} post-sound emissions", OBS_GOLD),
+            ("Peer-to-Peer Teaching", _probe_score(pt, "post_stu_hit"), _gen_f(pt, "post_stu_hit"), f"{_gen_i(pt,'peer_replies'):,} post-sound emissions", OBS_GOLD),
             ("Transitive Reasoning (A>B>C)", _probe_score(t20, "post_trans"), _gen_f(t20, "post_trans"), "Never trained directly on A vs C", OBS_VIOLET),
             ("Action Imitation (No Food)", _probe_score(o22, "post_hit"), _gen_f(o22, "post_hit"), f"Blind control {_probe_score(o22, 'blind_hit')} · {_gen_i(o22,'observed_demonstrations'):,} demonstrations", OBS_COPPER),
         ]

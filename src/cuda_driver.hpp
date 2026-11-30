@@ -10,6 +10,7 @@ namespace axion::cuda {
 using DevicePtr = unsigned long long;
 using Context = struct CUctx_st *;
 using Module = struct CUmod_st *;
+using LinkState = struct CUlinkState_st *;
 using Function = struct CUfunc_st *;
 using Event = struct CUevent_st *;
 using Stream = struct CUstream_st *;
@@ -41,6 +42,10 @@ struct Driver {
     Result (*pop)(Context *);
     Result (*module_load)(Module *, const void *, unsigned, int *, void **);
     Result (*module_free)(Module);
+    Result (*link_create)(unsigned, int *, void **, LinkState *);
+    Result (*link_add)(LinkState, int, void *, size_t, const char *, unsigned, int *, void **);
+    Result (*link_complete)(LinkState, void **, size_t *);
+    Result (*link_destroy)(LinkState);
     Result (*function)(Function *, Module, const char *);
     Result (*func_attr)(int *, int, Function);
     size_t compression_granularity{};
@@ -115,6 +120,10 @@ struct Driver {
         load(pop, "cuCtxPopCurrent_v2");
         load(module_load, "cuModuleLoadDataEx");
         load(module_free, "cuModuleUnload");
+        load(link_create, "cuLinkCreate_v2");
+        load(link_add, "cuLinkAddData_v2");
+        load(link_complete, "cuLinkComplete");
+        load(link_destroy, "cuLinkDestroy");
         load(function, "cuModuleGetFunction");
         load(func_attr, "cuFuncGetAttribute");
         load(alloc, "cuMemAlloc_v2");

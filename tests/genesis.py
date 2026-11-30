@@ -114,6 +114,11 @@ def check_extinction_horizon(workdir: Path) -> None:
     assert int(full["ticks"]) == 4096 and full["alive"] == selected["alive"] and full["deaths"] == selected["deaths"]
     rescued = summary(run_axion([*args, "--stop-on-extinction", "--rescue", "--metrics-only"], journal))
     assert int(rescued["ticks"]) == 4096 and int(rescued["rescues"]) > 0
+    scout = subprocess.check_output(
+        [sys.executable, str(ROOT / "tools/genesis_ab.py"), "--load", str(fixture), "--world", "256", "--pop", "64",
+         "--ticks", "32", "--seeds", "77", "--skip-controls"], cwd=ROOT, text=True)
+    probe_summary = next(line for line in scout.splitlines() if line.startswith("Probes:"))
+    assert "Q&A=n/a/n/a (0 seeds)" in probe_summary and "Peer=n/a" in probe_summary, probe_summary
 
 
 def check_population_screen(checkpoint: Path, workdir: Path) -> None:

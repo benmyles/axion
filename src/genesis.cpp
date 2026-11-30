@@ -2877,6 +2877,14 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
         gpu.wb.max_objects = 0u;
         gpu.upload_dnas_and_spawn(pt_cohort, 64u, mix(seed ^ 0xbbb1u));
         gpu.step_develop(mix(seed ^ 0xbbb1u));
+        std::array<BodyPhenotype, 64> pair_bodies{};
+        s.d.check(s.d.download(pair_bodies.data(), gpu.d_bodies.ptr, sizeof(pair_bodies)), "peer-assay phenotypes");
+        std::array<bool, 32> eligible_pairs{};
+        SurfaceRequirement speaker_listener{.ears = 1, .glands = 1};
+        for (size_t pair = 0; pair < eligible_pairs.size(); ++pair) {
+            eligible_pairs[pair] = speaker_listener.matches(pair_bodies[2 * pair]) &&
+                                   speaker_listener.matches(pair_bodies[2 * pair + 1]);
+        }
         AblationFlags abl{}; abl.challenge_tier = 0u;
 
         std::vector<float> flat_l(WORLD_CELLS, 0.70f);
@@ -2906,7 +2914,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
 
         u32 sim_t = 0u;
         // Returns (stu_v0, stu_v2, stu_hit, tut_hit)
-        auto run_pt = [&](bool is_q1, bool tutor_da, bool together) -> std::tuple<double, double, double, double> {
+        auto run_pt = [&](bool is_q1, bool train_tutor, bool together) -> std::tuple<double, double, double, double> {
             s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "pt r dl");
             for (u32 p = 0; p < 32u; ++p) {
                 float bx = 18.0f + float((p & 7u) * 30u);
@@ -2965,7 +2973,8 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                 if (k >= 2u) {
                     s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "pt m");
                     bool dirty = false;
-                    for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u) {
+                    for (u32 i = 0; i < 64u; ++i) {
+                        if (!eligible_pairs[i / 2] || cs[i].alive != 1u || cs[i ^ 1u].alive != 1u) continue;
                         bool is_tut = ((i & 1u) == 0u);
                         bool ans_v2 = (cs[i].mot_vocal2 > cs[i].mot_vocal0 + 0.02f && cs[i].mot_vocal2 > cs[i].mot_vocal1 + 0.02f && cs[i].mot_vocal2 > 0.12f);
                         bool ans_v0 = (cs[i].mot_vocal0 > cs[i].mot_vocal2 + 0.02f && cs[i].mot_vocal0 > cs[i].mot_vocal1 + 0.02f && cs[i].mot_vocal0 > 0.12f);
@@ -2975,7 +2984,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                         bool bad = (is_q1 ? ans_v0 : ans_v2) || off_v1 || chord_m;
                         if (is_tut) {
                             ++tn; if (ok) ++th;
-                            if (tutor_da && k <= 6u) {
+                            if (train_tutor && k <= 6u) {
                                 if (ok && (rew[i] & 1u) == 0u) { cs[i].atp += 2.4f; rew[i] |= 1u; dirty = true; }
                                 else if (bad && rew[i] == 0u) { cs[i].atp = assay_atp_after_delta(cs[i].atp, -1.6f, 10.0f); rew[i] |= 2u; dirty = true; }
                                 else if (k == 5u && rew[i] == 0u) { cs[i].atp = assay_atp_after_delta(cs[i].atp, -0.9f, 10.0f); rew[i] |= 2u; dirty = true; }
@@ -3014,7 +3023,8 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
         double post_stu_hit = 0.5 * (po1_h + po2_h);
         double tut_hit = 0.5 * (po1_th + po2_th);
         auto pt_ctr = gpu.read_counters();
-        std::cout << "genesis_probe=cultural_peer_teaching  pairs=32  trials=16"
+        std::cout << "genesis_probe=cultural_peer_teaching  pairs=32  trials=16  eligible_pairs="
+                  << std::count(eligible_pairs.begin(), eligible_pairs.end(), true)
                   << "  tutor_hit=" << std::fixed << std::setprecision(3) << tut_hit
                   << "  pre_stu_sep=" << pre_stu_sep << "  post_stu_sep=" << post_stu_sep
                   << "  pre_stu_hit=" << pre_stu_hit << "  post_stu_hit=" << post_stu_hit
