@@ -2360,9 +2360,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                             ob.kind == OBJ_COMPOSITE || ob.kind == OBJ_FUEL) && cr.carried_obj == INVALID_OBJ &&
                            bp.grasp_power > 0.18f && cr.mot_dig > 0.25f) {
                     u16 want_k = ob.kind;
-                    u32 expect = u32(want_k) | (u32(INVALID_OBJ) << 16);
-                    u32 want_v = u32(want_k) | (u32(u16(cid)) << 16);
-                    if (atomic_cas_u32(reinterpret_cast<u32 *>(&ob.kind), expect, want_v) == expect) {
+                    if (claim_object(ob, want_k, want_k, u16(cid))) {
                         ob.flags |= 1u;
                         cr.carried_obj = u16(oi);
                     }
@@ -2382,13 +2380,22 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                 cr.atp += gain; cr.energy_gained += gain;
                 harvested += gain;
                 if (take > 0.0f) ++cr.food_events;
-                if (ob.energy > 0.0f) publish_object(ob, OBJ_FUEL);
+                if (ob.energy > 0.0f) {
+                    ob.x = cr.x; ob.y = cr.y;
+                    publish_object(ob, OBJ_FUEL, RESERVED_OBJECT_OWNER);
+                }
                 else {
                     release_object_solids(wb, idx, ob);
                     publish_object(ob, OBJ_NONE, RESERVED_OBJECT_OWNER);
                 }
                 cr.carried_obj = INVALID_OBJ;
             } else if (cr.mot_build > 0.35f) {
+                auto place = [&](u16 kind) {
+                    ob.x = float(i32(cr.x + ct * 1.2f + WF * 2.0f) & i32(MX)) + 0.5f;
+                    ob.y = float(i32(cr.y + st * 1.2f + HF * 2.0f) & i32(MY)) + 0.5f;
+                    publish_object(ob, kind, RESERVED_OBJECT_OWNER);
+                    cr.carried_obj = INVALID_OBJ;
+                };
                 u8 fm = wb.material[fidx];
                 u32 f_oid = wb.tile_obj_id[fidx] ? wb.tile_obj_id[fidx]
                                                  : (wb.tile_obj_id[idx] ? wb.tile_obj_id[idx]
@@ -2444,7 +2451,6 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                     atomic_add_f16(&wb.light[fidx], 0.75f);
                     if (ctr) atomic_add_u32(&ctr->total_composites, 1u);
                 } else if (is_tool_obj && cr.carry_c >= 0.12f && cr.mot_secrete > 0.30f) {
-                    ob.kind = OBJ_BEACON;
                     ob.trigger_mode = 1u;
                     ob.buoyancy = 210u;
                     cr.carry_c -= 0.12f;
@@ -2453,31 +2459,23 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                     ob.creator_lin = cr.lineage_id;
                     ob.age = 0u;
                     ob.flags |= 1u;
-                    ob.carrier_id = INVALID_OBJ;
-                    ob.x = float(i32(cr.x + ct * 1.2f + WF * 2.0f) & i32(MX)) + 0.5f;
-                    ob.y = float(i32(cr.y + st * 1.2f + HF * 2.0f) & i32(MY)) + 0.5f;
-                    cr.carried_obj = INVALID_OBJ;
+                    place(OBJ_BEACON);
                     if (ctr) atomic_add_u32(&ctr->total_beacons, 1u);
                 } else if ((ob.kind == OBJ_SHARD || ob.kind == OBJ_COMPOSITE) && cr.carry_soil > 0.10f && cr.mot_dig > 0.25f) {
                     cr.carry_soil -= 0.10f;
                     ob.solid_material += 0.10f;
-                    ob.kind = OBJ_TRAP;
                     ob.trigger_mode = 2u;
                     ob.buoyancy = 20u;
                     ob.integrity = 1.60f;
                     ob.creator_lin = cr.lineage_id;
                     ob.age = 0u;
                     ob.flags |= (1u | 128u);
-                    ob.carrier_id = INVALID_OBJ;
-                    ob.x = float(i32(cr.x + ct * 1.2f + WF * 2.0f) & i32(MX)) + 0.5f;
-                    ob.y = float(i32(cr.y + st * 1.2f + HF * 2.0f) & i32(MY)) + 0.5f;
-                    cr.carried_obj = INVALID_OBJ;
+                    place(OBJ_TRAP);
                 } else if (ob.kind == OBJ_FUEL && (cr.carry_soil > 0.08f || near_wall)) {
                     if (cr.carry_soil > 0.08f) {
                         cr.carry_soil -= 0.08f;
                         ob.solid_material += 0.08f;
                     }
-                    ob.kind = OBJ_CACHE;
                     ob.trigger_mode = 3u;
                     ob.buoyancy = 20u;
                     float deposit = clampf((120.0f - ob.energy) / FOOD_ATP_PER_UNIT, 0.0f, cr.carry_b);
@@ -2486,10 +2484,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                     ob.creator_lin = cr.lineage_id;
                     ob.age = 0u;
                     ob.flags |= (1u | 4u);
-                    ob.carrier_id = INVALID_OBJ;
-                    ob.x = float(i32(cr.x + ct * 1.2f + WF * 2.0f) & i32(MX)) + 0.5f;
-                    ob.y = float(i32(cr.y + st * 1.2f + HF * 2.0f) & i32(MY)) + 0.5f;
-                    cr.carried_obj = INVALID_OBJ;
+                    place(OBJ_CACHE);
                     if (ctr) atomic_add_u32(&ctr->total_caches, 1u);
                 } else {
                     if (ob.kind == OBJ_POD && (fm == MAT_ORE || fm == MAT_POLYMER || fm == MAT_CATALYST || on_stone_anvil)) {
@@ -2506,10 +2501,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                     }
                     // Retain carried tools while actively digging/striking; release deliberately when mot_build > 0.55 & not digging!
                     if (!is_tool_obj || (cr.mot_build > 0.55f && cr.mot_dig < 0.20f)) {
-                        ob.carrier_id = INVALID_OBJ;
-                        ob.x = float(i32(cr.x + ct * 1.2f + WF * 2.0f) & i32(MX)) + 0.5f;
-                        ob.y = float(i32(cr.y + st * 1.2f + HF * 2.0f) & i32(MY)) + 0.5f;
-                        cr.carried_obj = INVALID_OBJ;
+                        place(ob.kind);
                     }
                 }
             }

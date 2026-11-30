@@ -281,13 +281,17 @@ inline constexpr u16 RESERVED_OBJECT_OWNER = 0xfffeu;
 
 // kind and carrier_id share a naturally aligned 32-bit word. A retired slot stays
 // reserved until the object phase, so a published tile cannot see a replacement in the same body step.
-AX_FN bool reserve_object(WorldObject &object, u16 kind) {
+AX_FN bool claim_object(WorldObject &object, u16 kind, u16 next_kind, u16 owner) {
     u32 expected = u32(kind) | (u32(INVALID_OBJ) << 16);
-    u32 reserved = u32(RESERVED_OBJECT_OWNER) << 16;
+    u32 reserved = u32(next_kind) | (u32(owner) << 16);
     u32 observed;
     asm volatile("atom.acquire.gpu.global.cas.b32 %0, [%1], %2, %3;" : "=r"(observed)
                  : "l"(&object.kind), "r"(expected), "r"(reserved) : "memory");
     return observed == expected;
+}
+
+AX_FN bool reserve_object(WorldObject &object, u16 kind) {
+    return claim_object(object, kind, OBJ_NONE, RESERVED_OBJECT_OWNER);
 }
 
 AX_FN void publish_object(WorldObject &object, u16 kind, u16 owner = INVALID_OBJ) {

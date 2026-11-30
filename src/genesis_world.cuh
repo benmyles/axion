@@ -561,6 +561,8 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
     u32 s_prey = (wb.max_objects * 18u) >> 5; // 576 @ 1024, 2304 @ 4096
     u32 s_apex = (wb.max_objects * 21u) >> 5; // 672 @ 1024, 2688 @ 4096 (50% stronger predator presence; rest = OBJ_STONE!)
     WorldObject &ob = wb.objects[oid];
+    // A drop becomes visible at its new coordinates when this phase rebuilds the tile map.
+    if (ob.carrier_id == RESERVED_OBJECT_OWNER) ob.carrier_id = INVALID_OBJ;
 
     float impact = wb.object_impulse[oid];
     wb.object_impulse[oid] = 0.0f;

@@ -278,11 +278,20 @@ void check(Session &s, u32 side, u32 tier, u32 seed, bool print_hashes) {
     feeder.carried_obj = 0u; feeder.mot_eat = 1.0f;
     run_body(feeder);
     s.d.check(s.d.download(&fuel, DevicePtr(w.objects), sizeof(fuel)), "uneaten fraction");
-    require(fuel.kind == OBJ_FUEL && fuel.carrier_id == INVALID_OBJ && fuel.energy == 0.25f && fuel.solid_material == 0.125f,
+    require(fuel.kind == OBJ_FUEL && fuel.carrier_id != 0u && fuel.carrier_id != INVALID_OBJ && fuel.energy == 0.25f && fuel.solid_material == 0.125f,
             "a partial carried meal discarded food or binder");
-    u16 food_id = 1u;
-    s.d.check(s.d.upload(DevicePtr(w.tile_obj_id + tile), &food_id, sizeof(food_id)), "publish remainder");
+    u16 stale = 1u;
+    s.d.check(s.d.upload(DevicePtr(w.tile_obj_id + tile), &stale, sizeof(stale)), "stale object reference");
     feeder.carried_obj = INVALID_OBJ;
+    run_body(feeder);
+    s.d.check(s.d.download(&fuel, DevicePtr(w.objects), sizeof(fuel)), "deferred meal");
+    require(fuel.energy == 0.25f, "a stale tile served a meal before its new position was published");
+    s.d.check(s.d.zero(DevicePtr(w.tile_obj_id_next + tile), 0, sizeof(u16)), "clear retired tile");
+    s.d.check(s.d.launch(objects, 1, 1, 1, 128, 1, 1, 0, nullptr, object_args, nullptr), "publish dropped meal");
+    u16 food_id{};
+    s.d.check(s.d.download(&food_id, DevicePtr(w.tile_obj_id_next + tile), sizeof(food_id)), "dropped object map");
+    require(food_id == 1u, "dropped meal was not published in the next object phase");
+    std::swap(w.tile_obj_id, w.tile_obj_id_next);
     run_body(feeder);
     s.d.check(s.d.download(&fuel, DevicePtr(w.objects), sizeof(fuel)), "exhausted meal");
     require(fuel.kind == OBJ_NONE && fuel.solid_material == 0.0f && fuel.energy == 0.0f &&
@@ -407,6 +416,33 @@ void check(Session &s, u32 side, u32 tier, u32 seed, bool print_hashes) {
         require(double(living) * CELL_MATERIAL + embryo.carry_a + half_value(u16(mineral)) + sediment ==
                 supply.inherited_cells * CELL_MATERIAL + half_value(supply.dissolved_half), "chamber lost material");
     }
+
+    // An assay may switch a populated ocean to a calm chamber and back, or skip ticks.
+    // Every active location must have exactly its bit in each intersecting 16x16 bin.
+    auto check_source_masks = [&](u32 reefs, u32 weather, u32 at_tick) {
+        w.num_reefs = reefs; w.challenge_tier = weather;
+        step_fields(at_tick);
+        WorldSources positions{};
+        s.d.check(s.d.download(&positions, DevicePtr(w.sources), sizeof(positions)), "source locations");
+        u32 tiles = side >> 4;
+        std::vector<u32> expected(size_t(tiles) * tiles * 5u), actual(expected.size());
+        auto mark = [&](u32 packed, i32 radius, u32 word, u32 bit) {
+            if (packed == ~0u) return;
+            i32 x = i32(packed & 1023u), y = i32((packed >> 10) & 1023u);
+            for (i32 j = (y - radius) >> 4; j <= (y + radius) >> 4; ++j)
+                for (i32 i = (x - radius) >> 4; i <= (x + radius) >> 4; ++i) {
+                    u32 cell = (u32(j) & (tiles - 1u)) * tiles + (u32(i) & (tiles - 1u));
+                    expected[cell * 5u + word] |= 1u << bit;
+                }
+        };
+        for (u32 i = 0; i < reefs; ++i) mark(positions.reefs[i], 15, i >> 5, i & 31);
+        if (weather) for (u32 i = 0; i < w.num_storms; ++i) mark(positions.storms[i], 35, 4, i);
+        s.d.check(s.d.download(actual.data(), DevicePtr(w.source_masks), actual.size() * sizeof(u32)), "source tile masks");
+        require(actual == expected, "stale or missing source footprint after a chamber or epoch change");
+    };
+    check_source_masks(0u, 0u, 311u);
+    check_source_masks(16u, 2u, 1067u);
+    check_source_masks(16u, 2u, 1747u);
 
     std::cout << "OK GPU physics: " << count << " kernels, 0 local bytes, relative mineral drift "
               << (end - start) / start << ", relative water drift " << water_drift << '\n';
