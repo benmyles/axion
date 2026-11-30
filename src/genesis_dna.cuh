@@ -249,6 +249,27 @@ AX_FN float atomic_add_f32(float *addr, float val) {
     asm volatile("atom.global.add.f32 %0, [%1], %2;" : "=f"(old) : "l"(addr), "f"(val));
     return old;
 }
+AX_FN void return_sediment(double *addr, float amount) {
+    asm volatile("red.global.add.f64 [%0], %1;" :: "l"(addr), "d"(double(amount)) : "memory");
+}
+
+AX_FN float take_sediment(double *addr, float requested) {
+    u64 before;
+    asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(before) : "l"(addr) : "memory");
+    for (;;) {
+        double stock = __builtin_bit_cast(double, before);
+        float available;
+        asm("cvt.rm.f32.f64 %0, %1;" : "=f"(available) : "d"(stock));
+        float take = clampf(available, 0.0f, requested);
+        if (take == 0.0f) return 0.0f;
+        double after = stock - double(take);
+        u64 observed;
+        asm volatile("atom.global.cas.b64 %0, [%1], %2, %3;" : "=l"(observed)
+                     : "l"(addr), "l"(before), "l"(__builtin_bit_cast(u64, after)) : "memory");
+        if (observed == before) return float(stock - after);
+        before = observed;
+    }
+}
 AX_FN u32 atomic_cas_u32(u32 *addr, u32 cmp, u32 val) {
     u32 old;
     asm volatile("atom.global.cas.b32 %0, [%1], %2, %3;" : "=r"(old) : "l"(addr), "r"(cmp), "r"(val) : "memory");
@@ -274,7 +295,7 @@ AX_FN void deposit_chem(const WorldBuffers &wb, u32 tile, u32 lane, float amount
             if (observed != before) { before = observed; continue; }
         }
         float residual = amount - (f16_to_f32(after) - stock);
-        if (residual > 0.0f) atomic_add_f32(wb.sediment + tile, residual);
+        if (residual > 0.0f) return_sediment(wb.sediment + tile, residual);
         return;
     }
 }
@@ -302,7 +323,7 @@ AX_FN void publish_object(WorldObject &object, u16 kind, u16 owner = INVALID_OBJ
 }
 
 AX_FN void release_object_solids(const WorldBuffers &wb, u32 tile, WorldObject &object) {
-    if (object.solid_material > 0.0f) atomic_add_f32(wb.sediment + tile, object.solid_material);
+    if (object.solid_material > 0.0f) return_sediment(wb.sediment + tile, object.solid_material);
     object.solid_material = 0.0f;
 }
 
@@ -542,7 +563,8 @@ AX_FN void mutate_dna_into(GenesisDNA &out, const GenesisDNA &pa, const GenesisD
             if (b == 0u) {
                 rl.match_state ^= u8(1u << (r2 & 7u));
             } else if (b == 1u) {
-                rl.match_tk = u8(u32((u64(r2) * 5ull) >> 32));
+                // Broad classes and individual tissue kinds share this byte.
+                rl.match_tk ^= u8(1u << (r2 & 7u));
             } else if (b == 2u) {
                 rl.chem_min[0] = i8(clamp_i32(i32(rl.chem_min[0]) + i32((r2 & 15u)) - 7, -124, 124));
             } else if (b == 3u) {
@@ -591,7 +613,7 @@ AX_FN void mutate_dna_into(GenesisDNA &out, const GenesisDNA &pa, const GenesisD
         out.bio_params[i] = i8(bv);
     }
 
-    // Ohno Gene Duplication + Divergence & Deletion of CA Rules (Unbounded Rulebook Evolution 8..96!)
+    // Rule duplication, divergence and deletion inside the finite rulebook.
     u32 groll = mix(r ^ 0x4cf5ad43u) & 255u;
     if (groll < 20u && na < MAX_DNA_RULES) {
         u32 src = u32((u64(mix(r + 7u)) * u64(na)) >> 32);
@@ -617,8 +639,8 @@ AX_FN void mutate_dna_into(GenesisDNA &out, const GenesisDNA &pa, const GenesisD
     else if (lroll >= 244u && ml > 1u) --ml;
     out.max_layers_gene = u8(ml);
 
-    i32 bs = i32(pa.birth_steps);
-    if ((lroll & 15u) == 1u) bs = clamp_i32(bs + ((lroll & 128u) ? 1 : -1), 6, 40);
+    i32 bs = clamp_i32(i32(pa.birth_steps), MIN_BIRTH_STEPS, MAX_BIRTH_STEPS);
+    if ((lroll & 15u) == 1u) bs = clamp_i32(bs + ((lroll & 128u) ? 1 : -1), MIN_BIRTH_STEPS, MAX_BIRTH_STEPS);
     out.birth_steps = u8(bs);
     i32 as = i32(pa.adult_steps);
     if ((lroll & 63u) == 2u) as = clamp_i32(as + ((lroll & 128u) ? 1 : -1), 1, 6);
@@ -876,7 +898,7 @@ AX_FN void develop_grow_organism(const GenesisDNA &dna, BodyPhenotype &body, Cre
 
     // 2. UNIFORM DISCRETE CA-GRN CELLULAR GROWTH (Identical Schedule & Rules Across ALL Layers 0..63!)
     // Supports up to 36 embryogenic steps so deep 16..64-layer cortices can bud freely (early-exits when converged)!
-    u32 n_steps = is_maturation ? clamp_i32(i32(dna.adult_steps), 1, 6) : clamp_i32(i32(dna.birth_steps), 6, 36);
+    u32 n_steps = is_maturation ? clamp_i32(i32(dna.adult_steps), 1, 6) : clamp_i32(i32(dna.birth_steps), MIN_BIRTH_STEPS, MAX_BIRTH_STEPS);
     u32 diff_start = is_maturation ? 1u : ((n_steps >= 4u) ? (n_steps - 3u) : 1u);
 
     for (u32 step = 0; step < n_steps; ++step) {

@@ -148,10 +148,11 @@ void check(Session &s, u32 side, u32 tier, u32 seed, bool print_hashes) {
     };
     if (print_hashes) { fingerprint(s, w, seed, step_fields); return; }
     std::vector<u64> chem(n);
-    std::vector<float> bed(n);
+    std::vector<double> bed(n);
+    std::vector<float> vapor(n);
     auto mineral_mass = [&]() {
         s.d.check(s.d.download(chem.data(), DevicePtr(w.chem), n * sizeof(u64)), "chemical stocks");
-        s.d.check(s.d.download(bed.data(), DevicePtr(w.sediment), n * sizeof(float)), "sediment stocks");
+        s.d.check(s.d.download(bed.data(), DevicePtr(w.sediment), n * sizeof(double)), "sediment stocks");
         double total = 0;
         for (size_t i = 0; i < n; ++i) {
             require(std::isfinite(bed[i]) && bed[i] >= 0.0f, "invalid mineral bed");
@@ -163,11 +164,11 @@ void check(Session &s, u32 side, u32 tier, u32 seed, bool print_hashes) {
     auto water_mass = [&]() {
         std::vector<u32> water(n);
         s.d.check(s.d.download(water.data(), DevicePtr(w.wt), n * sizeof(u32)), "water");
-        s.d.check(s.d.download(bed.data(), DevicePtr(w.vapor), n * sizeof(float)), "vapor");
+        s.d.check(s.d.download(vapor.data(), DevicePtr(w.vapor), n * sizeof(float)), "vapor");
         double total = 0;
         for (size_t i = 0; i < n; ++i) {
-            require(std::isfinite(bed[i]) && bed[i] >= 0.0f, "invalid vapor stock");
-            total += half_value(u16(water[i])) + bed[i];
+            require(std::isfinite(vapor[i]) && vapor[i] >= 0.0f, "invalid vapor stock");
+            total += half_value(u16(water[i])) + vapor[i];
         }
         return total;
     };
@@ -398,18 +399,18 @@ void check(Session &s, u32 side, u32 tier, u32 seed, bool print_hashes) {
         embryo.atp = float(supply.energy_cells) * CELL_ASSEMBLY_ATP;
         u64 mineral = supply.dissolved_half;
         s.d.check(s.d.upload(DevicePtr(w.chem + tile), &mineral, sizeof(mineral)), "chamber substrate");
-        s.d.check(s.d.zero(DevicePtr(w.sediment + tile), 0, sizeof(float)), "chamber sediment");
+        s.d.check(s.d.zero(DevicePtr(w.sediment + tile), 0, sizeof(double)), "chamber sediment");
         s.d.check(s.d.upload(animal.ptr, &embryo, sizeof(embryo)), "chamber embryo");
         s.d.check(s.d.upload(genome.ptr, &growth, sizeof(growth)), "chamber genome");
         const u32 schedule[5]{1u};
         s.d.check(s.d.upload(cursor.ptr, schedule, sizeof(schedule)), "reset development cursor");
         s.d.check(s.d.launch(grow, 1, 1, 1, TISSUE_CELLS, 1, 1, 0, nullptr, grow_args, nullptr), "funded development");
         BodyPhenotype tissue{};
-        float sediment{};
+        double sediment{};
         s.d.check(s.d.download(&tissue, phenotype.ptr, sizeof(tissue)), "chamber tissue");
         s.d.check(s.d.download(&embryo, animal.ptr, sizeof(embryo)), "chamber reserves");
         s.d.check(s.d.download(&mineral, DevicePtr(w.chem + tile), sizeof(mineral)), "remaining chamber substrate");
-        s.d.check(s.d.download(&sediment, DevicePtr(w.sediment + tile), sizeof(float)), "remaining chamber sediment");
+        s.d.check(s.d.download(&sediment, DevicePtr(w.sediment + tile), sizeof(sediment)), "remaining chamber sediment");
         u32 living = std::count_if(std::begin(tissue.surface), std::end(tissue.surface), [](u8 kind){ return kind != TK_EMPTY; });
         require(living == supply.expected_cells && embryo.atp == (supply.energy_cells - supply.divisions) * CELL_ASSEMBLY_ATP,
                 "division exceeded material or ATP, or apoptosis refunded assembly energy");
@@ -443,6 +444,47 @@ void check(Session &s, u32 side, u32 tier, u32 seed, bool print_hashes) {
     check_source_masks(0u, 0u, 311u);
     check_source_masks(16u, 2u, 1067u);
     check_source_masks(16u, 2u, 1747u);
+
+    // Exercise the production offspring mutation on a known donor. Historically
+    // no number of point mutations from the broad selectors could reach an exact tissue selector.
+    constexpr u32 family_size = 1024u;
+    Function propagate{};
+    s.bind(propagate, "genesis_check_extinct");
+    Temporary family_genes(s.d, family_size * sizeof(GenesisDNA)), family(s.d, family_size * sizeof(CreatureState));
+    Temporary pending(s.d, family_size), layer_bits(s.d, family_size / 8u);
+    s.d.check(s.d.zero(family.ptr, 0, family_size * sizeof(CreatureState)), "empty family");
+    s.d.check(s.d.zero(layer_bits.ptr, 0, family_size / 8u), "empty family slab pool");
+    s.d.check(s.d.zero(pending.ptr, 0, family_size), "clear family queue");
+    s.d.check(s.d.zero(family_genes.ptr, 0, family_size * sizeof(GenesisDNA)), "clear family genomes");
+    GenesisDNA donor{};
+    donor.num_rules = MAX_DNA_RULES; donor.birth_steps = 40u; donor.max_layers_gene = 1u; donor.adult_steps = 1u;
+    for (u32 i = 0u; i < donor.num_rules; ++i) donor.rules[i].match_tk = u8(i % 5u);
+    CreatureState parent{};
+    parent.alive = 1u; parent.generation = 1u; parent.lineage_id = 1u;
+    s.d.check(s.d.upload(family.ptr, &parent, sizeof(parent)), "sole donor");
+    s.d.check(s.d.upload(family_genes.ptr, &donor, sizeof(donor)), "broad-selector donor");
+    TissuePool family_pool{};
+    family_pool.max_layers = family_size;
+    family_pool.layer_bitmap = reinterpret_cast<u32 *>(layer_bits.ptr);
+    u32 capacity = family_size, target = family_size, draw_seed = 1234u, draw_tick = 10u;
+    void *family_args[]{&family_genes.ptr, &family.ptr, &pending.ptr, &family_pool, &capacity, &target,
+                        &side, &side, &draw_seed, &draw_tick, &harvest_counter.ptr};
+    s.d.check(s.d.launch(propagate, 1, 1, 1, 256, 1, 1, 0, nullptr, family_args, nullptr), "offspring mutation");
+    std::vector<GenesisDNA> children(family_size);
+    s.d.check(s.d.download(children.data(), family_genes.ptr, children.size() * sizeof(GenesisDNA)), "mutated rules");
+    u32 exact_kinds = 0u, shorter = 0u;
+    for (u32 i = 1u; i < family_size; ++i) {
+        const auto &child = children[i];
+        require(child.birth_steps == MAX_BIRTH_STEPS || child.birth_steps == MAX_BIRTH_STEPS - 1,
+                "legacy growth length did not mutate from its expressed value");
+        shorter += child.birth_steps < MAX_BIRTH_STEPS;
+        for (u32 j = 0u; j < child.num_rules; ++j) {
+            u32 code = child.rules[j].match_tk;
+            if (code >= 5u) exact_kinds |= 1u << ((code - 5u) % TK_TYPES);
+        }
+    }
+    require(std::popcount(exact_kinds & ~3u) >= 6 && shorter > 0u,
+            "offspring did not explore tissue-specific predicates or shorter development");
 
     // Compare an odd-sized crop of the device viewport against host color math.
     // Vary slopes across both periodic boundaries and use positive and negative sound samples.
@@ -487,6 +529,16 @@ void check(Session &s, u32 side, u32 tier, u32 seed, bool print_hashes) {
             sample(waves[i], 1), sample(waves[i], 2), sample(waves[i], 3)});
         require(pixels[py * viewport + px] == expected, "GPU viewport disagrees with host RGBA");
     }
+
+    // Concentrated basins coexist with tiny dissolved fluxes in long runs.
+    // The old single-precision bed lost material even with no animals in this chamber.
+    s.d.check(s.d.launch(init, side / 16, side / 16, 1, 16, 16, 1, 0, nullptr, init_args, nullptr), "reset deep basin");
+    s.d.check(s.d.download(bed.data(), DevicePtr(w.sediment), n * sizeof(double)), "read deep basin");
+    for (u32 i = 0u; i < n; ++i) if ((axion::mix(i ^ 71u) & 255u) == 0u) bed[i] += 8192.0;
+    s.d.check(s.d.upload(DevicePtr(w.sediment), bed.data(), n * sizeof(double)), "seed deep basin");
+    double deep_start = mineral_mass();
+    for (u32 t = 0; t < 128u; ++t) step_fields(t);
+    require(std::abs(mineral_mass() - deep_start) < 0.001, "concentrated bed dropped small mineral transfers");
 
     std::cout << "OK GPU physics: " << count << " kernels, 0 local bytes, relative mineral drift "
               << (end - start) / start << ", relative water drift " << water_drift << '\n';

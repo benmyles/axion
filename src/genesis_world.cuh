@@ -441,9 +441,12 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick) {
     float win_shelf = polar_winter ? 0.30f : 1.0f;
     float win_reef = polar_winter ? 0.62f : 1.0f;
     bool is_shelf = (!in_decoy && !abyss_tile && w > 0.25f && ter > 1.18f && ter < 2.12f);
-    float sediment = wb.sediment[idx];
+    // Long-lived basins concentrate thousands of units, while individual fluxes can be below 1e-5.
+    double sediment = wb.sediment[idx];
+    float available;
+    asm("cvt.rm.f32.f64 %0, %1;" : "=f"(available) : "d"(sediment));
     float dissolving = in_reef && ca < 1.35f ? 0.095f * win_reef : (is_shelf && ca < 0.72f ? 0.0125f * win_shelf : 0.0f);
-    float released = clampf(dissolving + weathering, 0.0f, sediment);
+    float released = clampf(dissolving + weathering, 0.0f, available);
     ca += released;
     float reef_base = (challenge_tier >= 2u) ? (reef_ripe ? 0.60f : 0.26f) : (reef_ripe ? 0.56f : 0.24f);
     float reef_pk = reef_base * win_reef;
@@ -509,13 +512,13 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick) {
     u16 ha = dissolved(ca), hb = dissolved(cb), hc = dissolved(cc), hd = dissolved(cd);
     float ab = (h4_lane(ch_c, 0u) - f16_to_f32(ha)) + (h4_lane(ch_c, 1u) - f16_to_f32(hb));
     float cd_change = (h4_lane(ch_c, 2u) - f16_to_f32(hc)) + (h4_lane(ch_c, 3u) - f16_to_f32(hd));
-    float bed = sediment + (transported + (ab + cd_change));
+    double bed = sediment + double(transported + (ab + cd_change));
     u16 liquid;
     asm("cvt.rz.f16.f32 %0, %1;" : "=h"(liquid) : "f"(w_new));
     wb.vapor[idx] = vapor + (w_new - f16_to_f32(liquid));
     wb.wt_next[idx] = u32(liquid) | (u32(f32_to_f16(t_out)) << 16);
     wb.chem_next[idx] = u64(ha) | (u64(hb) << 16) | (u64(hc) << 32) | (u64(hd) << 48);
-    wb.sediment[idx] = bed > 0.0f ? bed : 0.0f;
+    wb.sediment[idx] = bed > 0.0 ? bed : 0.0;
 
     // 6. Pure Physical 2D Damped Acoustic Wave Equations (4 Packed fp16 Wavefields: p, v0, v1, v2 — ZERO Semantic Scripts!)
     wb.tile_obj_id_next[idx] = 0u;
@@ -697,7 +700,7 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
             u32 py = (r >> 10) & MY;
             u32 pidx = (py << SY) | px;
             if (wb.material[pidx] == MAT_ORE || (wb.terrain[pidx] > 1.55f && wb.terrain[pidx] < 2.75f && ld_water(wb.wt, pidx) > 0.2f)) {
-                float fragment = take_stock(wb.sediment + pidx, 0.0625f);
+                float fragment = take_sediment(wb.sediment + pidx, 0.0625f);
                 if (fragment <= 0.0f) return;
                 ob.solid_material = fragment;
                 ob.x = float(px) + 0.5f; ob.y = float(py) + 0.5f;
@@ -937,9 +940,9 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
 
     if (ob.kind == OBJ_PREY || ob.kind == OBJ_APEX) {
         float work = 0.003f + 0.004f * (ob.vx * ob.vx + ob.vy * ob.vy);
-        float burned = clampf(work, 0.0f, ob.energy);
-        ob.energy -= burned;
-        deposit_chem(wb, idx, 0u, burned / FOOD_ATP_PER_UNIT);
+        float previous = ob.energy;
+        ob.energy = clampf(previous - work, 0.0f, previous);
+        deposit_chem(wb, idx, 0u, (previous - ob.energy) / FOOD_ATP_PER_UNIT);
         if (ob.energy <= 0.0f) {
             release_object_solids(wb, idx, ob);
             ob.kind = OBJ_NONE; ob.flags = 0u; return;

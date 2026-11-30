@@ -576,7 +576,7 @@ struct GenesisGpu {
         s.d.check(s.d.launch(fn_check_extinct, 1, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr), "genesis rescue");
     }
 
-    // An explicit census reads completed device state outside the timed simulation loop.
+    // An explicitly requested census reads completed device state.
     // All sums are dry-material units. Food-object energy has a fixed B-equivalent mass.
     struct Inventory {
         double terrain{}, sediment{}, dissolved{}, carried{}, tissue{}, object_food{}, object_solids{};
@@ -584,9 +584,9 @@ struct GenesisGpu {
     };
     Inventory material_inventory() {
         Inventory stock;
-        std::vector<float> plane(world_cells);
-        auto sum_plane = [&](const float *source) {
-            s.d.check(s.d.download(plane.data(), DevicePtr(source), plane.size() * sizeof(float)), "inventory surface");
+        auto sum_plane = [&]<class T>(const T *source) {
+            std::vector<T> plane(world_cells);
+            s.d.check(s.d.download(plane.data(), DevicePtr(source), plane.size() * sizeof(T)), "inventory surface");
             return std::accumulate(plane.begin(), plane.end(), 0.0);
         };
         stock.terrain = sum_plane(wb.terrain);
@@ -1597,7 +1597,7 @@ AssayResult run_heldout_assay(Session &s, const std::vector<GenesisDNA> &seed_dn
 
 int run_evolve(Session &s, u32 pop_n, u32 max_layers, u32 ticks, u32 seed, u32 challenge_tier, bool controls,
                const std::string &load_path, const std::string &save_path,
-               const std::string &video_path = "", const std::string &video_title = "AXION GENESIS V70.4",
+               const std::string &video_path = "", const std::string &video_title = "AXION GENESIS V70.5",
                u32 world_size = WORLD_W, u32 max_syn_slabs = 0u, bool rescue = false, bool stop_on_extinction = false, bool material_budget = false) {
     std::vector<GenesisDNA> loaded_dnas;
     std::vector<CreatureState> ancestors;
@@ -1750,6 +1750,7 @@ int run_evolve(Session &s, u32 pop_n, u32 max_layers, u32 ticks, u32 seed, u32 c
                               << "  spikes=" << ctr.total_spikes << "  edits=" << ctr.total_edits << '\n';
                 }
             }
+            if (material_budget && do_log && !last && completed > 1u) report_material("sample", completed);
             if (extinct) break;
         }
         if (vid.is_open()) {
@@ -1786,7 +1787,7 @@ int run_evolve(Session &s, u32 pop_n, u32 max_layers, u32 ticks, u32 seed, u32 c
     double vocal_mi = compute_vocal_mi(sel_ctr);
     double mean_neural = sel_ps.mean_organs[TK_NEU_EXC] + sel_ps.mean_organs[TK_NEU_PV] +
                          sel_ps.mean_organs[TK_NEU_SST] + sel_ps.mean_organs[TK_NEU_MOD];
-    std::cout << "genesis_summary=complete  release=v70.4  device=\"" << s.name << "\"  world=" << world_size
+    std::cout << "genesis_summary=complete  release=v70.5  device=\"" << s.name << "\"  world=" << world_size
               << "  pop=" << pop_n << "  ticks=" << selected_ticks << "  requested_ticks=" << ticks
               << "  challenge=" << challenge_tier << "  wall_ms=" << std::fixed << std::setprecision(1) << sel_ms
               << "  ticks/s=" << std::setprecision(1) << ticks_s
@@ -5274,7 +5275,7 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
 
 int command(int argc, char **argv) {
     if (argc < 3 || std::string_view(argv[2]) == "--help") {
-        std::cout << R"(Axion Genesis v70.4  |  Blackwell SM 12.0 Pure-Emergence Embodied Artificial Life
+        std::cout << R"(Axion Genesis v70.5  |  Blackwell SM 12.0 Pure-Emergence Embodied Artificial Life
 
   ./axion genesis bench    [--pop N] [--substeps S] [--repeats R] [--world 256|512|1024]
   ./axion genesis evolve   [--pop N] [--max-areas L] [--max-syn-slabs S] [--world 256|512|1024] [--ticks T] [--seed S] [--challenge 0|1|2] [--controls] [--rescue] [--stop-on-extinction] [--material-budget] [--load FILE] [--save FILE] [--video FILE] [--video-title TITLE]
@@ -5321,7 +5322,7 @@ objects on zero-spill 4 B/synapse Blackwell v4.u32 slabs) in a 256x256 / 512x512
     if (sub == "evolve") {
         u32 pop_n = 512, max_layers = 0, max_syn_slabs = 0, world_size = WORLD_W, ticks = 2000, seed = 42, challenge = 1;
         bool controls = false, rescue = false, stop_on_extinction = false, material_budget = false;
-        std::string load_path, save_path, video_path, video_title = "AXION GENESIS V70.4";
+        std::string load_path, save_path, video_path, video_title = "AXION GENESIS V70.5";
         for (int i = 3; i < argc; ++i) {
             std::string_view f = argv[i];
             if (f == "--controls") { controls = true; continue; }

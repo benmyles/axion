@@ -38,6 +38,8 @@ inline constexpr u32 WORLD_CELLS = WORLD_W * WORLD_H;
 inline constexpr u32 TISSUE_W = 16;
 inline constexpr u32 TISSUE_H = 16;
 inline constexpr u32 TISSUE_CELLS = TISSUE_W * TISSUE_H; // 256 unified somatic+neural cells / layer
+inline constexpr i32 MIN_BIRTH_STEPS = 6;
+inline constexpr i32 MAX_BIRTH_STEPS = 36;
 // One full tissue sheet contains one dry-material unit; B stores 7.6 ATP per unit.
 inline constexpr float CELL_MATERIAL = 1.0f / float(TISSUE_CELLS);
 inline constexpr float CELL_ASSEMBLY_ATP = 8.0f * CELL_MATERIAL;
@@ -150,7 +152,7 @@ enum TerrainMat : u8 {
 // ---------------------------------------------------------------------------
 struct alignas(16) CARule {
     u8 match_state; // Required cell gene_state (0..15, or >=16 wildcard matching state & 15 / any!)
-    u8 match_tk;    // 0 = any living cell, 1 = stem only, 2 = sensor/neuron, 3..15 = specific TissueKind + 2
+    u8 match_tk;    // 0 any living, 1 stem, 2 sensors, 3 neurons, 4 inhibitory, 5+ exact (code - 5) % TK_TYPES
     i8 chem_min[2]; // Wolpert morphogen lower concentration window on channels (c0, c1)
     i8 chem_max[2]; // Wolpert morphogen upper concentration window on channels (c0, c1)
     u8 opcode;      // CAOpcode (0..4)
@@ -177,8 +179,8 @@ struct alignas(16) GenesisDNA {
     i8 bio_params[12];           //   12 B
     u8 num_rules;                //    1 B: active CA rules (6..MAX_DNA_RULES; duplicates & diverges freely!)
     u8 max_layers_gene;          //    1 B: evolved tissue depth ceiling (1..MAX_LAYERS_PER_CREATURE)
-    u8 birth_steps;              //    1 B: embryonic CA steps at hatching (6..11)
-    u8 adult_steps;              //    1 B: post-natal juvenile->adult maturation growth steps (2..5)
+    u8 birth_steps;              //    1 B: embryonic CA steps at hatching (6..36 expressed)
+    u8 adult_steps;              //    1 B: post-natal growth steps per maturation (1..6 expressed)
 };
 static_assert(sizeof(GenesisDNA) == 1568);
 
@@ -385,7 +387,7 @@ struct WorldBuffers {
     u32 challenge_tier;
     u32 bloom_season;  // Current ocean season, including the held-out chemistry reversal
     float *vapor;          // Atmospheric water exchanged with the surface
-    float *sediment;       // Finite undissolved mineral stock per tile
+    double *sediment;       // Finite undissolved mineral stock per tile
     u32 *occupied_tiles;   // One entry per creature slot, owned by the first body to reach each tile
     u32 *occupied_tiles_next; // Tile index + 1, or zero for a slot with no tile to clear
 };
