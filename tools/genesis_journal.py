@@ -578,7 +578,7 @@ def genesis_summary(data):
             "Average brain size",
             round(m_neu),
             " neurons",
-            [["Living / Births", f"{alive:,} / {births:,}"], ["Species / Gen", f"{sp} / G{mg}"], ["Brain Layers", f"{m_ar:.1f} avg ({mx_ar} max)"]],
+            [["Living / Births", f"{alive:,} / {births:,}"], ["Morphologies / Gen", f"{sp} / G{mg}"], ["Brain Layers", f"{m_ar:.1f} avg ({mx_ar} max)"]],
             [
                 population + ".",
                 "No living organisms remained at the endpoint." if alive == 0 else f"At tick {t_n:,}, survivors averaged {m_neu:,.1f} neurons and {m_ar:.1f} tissue layers. The deepest surviving organism had {mx_ar} layers.",
@@ -647,11 +647,11 @@ def genesis_summary(data):
         r = insp[-1]
         return (
             "Saved Colony Inspection — World, Growth & 3D Spiking Brain",
-            f"Tick {r.get('tick','0')} · {r.get('alive','0')} living organisms · {r.get('species','0')} species · Gen {r.get('max_gen','0')}",
+            f"Tick {r.get('tick','0')} · {r.get('alive','0')} living organisms · {r.get('species','0')} body morphologies · Gen {r.get('max_gen','0')}",
             "Living creatures",
             _gen_f(r, "alive"),
             " alive",
-            [["Living", _gen_i(r, "alive")], ["Species", _gen_i(r, "species")], ["Max Gen", _gen_i(r, "max_gen")]],
+            [["Living", _gen_i(r, "alive")], ["Morphologies", _gen_i(r, "species")], ["Max Gen", _gen_i(r, "max_gen")]],
             ["Reloaded and inspected saved colony directly on GPU."],
             [f"Checkpoint: {r.get('path','')}"],
         )
@@ -753,7 +753,7 @@ def genesis_plate_drawing(data, b):
         "1 · THE LIVING OCEAN WORLD & ITS CREATURES",
         "Real-Time GPU Ecosystem (Terrain, Ocean Currents, Shelters, Tools & Wildlife)",
         OBS_EMERALD, world_badge,
-        "Creatures swim, hunt prey, dodge predators, craft spears, build shelters & traps, and communicate via real sound waves.",
+        "The map shows sampled organisms and objects. Rings mark acoustic emissions in the water.",
     )
 
     WX, WY, WS = 48.0, 212.0, 1044.0
@@ -813,7 +813,7 @@ def genesis_plate_drawing(data, b):
                 d.dot(ox, oy, 7.5, OBS_CYAN, 'opacity="0.25"')
                 d.path(f"M{ox-6:.1f} {oy+5:.1f} L{ox+6:.1f} {oy-5:.1f}", "#eafaff", 2.3)
                 d.dot(ox + 6, oy - 5, 2.4, OBS_GOLD)
-            elif ok == 9:  # Etched humming tribal beacon!
+            elif ok == 9:  # Acoustic resonator
                 d.add(f'<circle cx="{ox:.1f}" cy="{oy:.1f}" r="11.5" fill="none" stroke="{OBS_VIOLET}" stroke-width="1.1" opacity="0.55"/>')
                 d.dot(ox, oy, 4.4, OBS_VIOLET, 'stroke="#ffffff" stroke-width="0.9"')
                 d.dot(ox, oy, 1.8, OBS_GOLD)
@@ -872,12 +872,12 @@ def genesis_plate_drawing(data, b):
     # Plain-English Visual Map Key (2 crisp rows below viewport)
     d.rect(48, 1272, 1044, 144, OBS_INNER, 10, f'stroke="{OBS_BORDER}" stroke-width="1.2"')
     d.text(66, 1296, "MAP KEY — WHAT YOU ARE LOOKING AT IN THE OCEAN WORLD", 11.2, OBS_EMERALD, MONO, 700, space=1.0)
-    d.text(1074, 1296, f"{len(ag_list)} creatures shown · {obj_count} active world objects · {n_species} distinct body species", 10.8, OBS_SUB, MONO, 500, "end")
+    d.text(1074, 1296, f"{len(ag_list)} creatures shown · {obj_count} active world objects · {n_species} distinct body morphologies", 10.8, OBS_SUB, MONO, 500, "end")
 
     # Row 1 of visual swatches (generous column widths, zero overlap!)
     row1 = [
         ("creature", OBS_GOLD, "Swimming Creature"),
-        ("vocal", OBS_VIOLET, "Speaking (sound rings)"),
+        ("vocal", OBS_VIOLET, "Acoustic emission"),
         ("spear", OBS_CYAN, "Crafted Spear / Tool"),
         ("prey", "#67f5ff", "Shy Prey (flees noise)"),
         ("apex", OBS_CORAL, "Apex Predator"),
@@ -904,7 +904,7 @@ def genesis_plate_drawing(data, b):
         ("#f6702e", "Volcanic Vent (heat)"),
         ("#b672f6", "Built Polymer Shelter"),
         ("#3ee6a8", "Food Bloom / Reef"),
-        (OBS_VIOLET, "Etched Tribal Beacon"),
+        (OBS_VIOLET, "Acoustic Resonator"),
         (OBS_COPPER, "Snare Trap / Cache"),
     ]
     for i, (scol, slbl) in enumerate(row2):
@@ -934,7 +934,7 @@ def genesis_plate_drawing(data, b):
         stages = [
             ("step0", "1. SINGLE SEED CELL", "1 stem cell + DNA rules", OBS_EMERALD, True),
             ("step3", "2. CELL DIVISION", "Body axes & symmetry", OBS_CYAN, False),
-            ("step6", "3. ORGANS BUDDING", "Eyes, muscles & brain", OBS_VIOLET, False),
+            ("step6", "3. ORGANS BUDDING", "Tissue differentiation", OBS_VIOLET, False),
             ("step9", "4. MATURE CREATURE", f"{ch_cells:,} cells grown" if ch_cells else "Full living body", OBS_GOLD, False),
         ]
         sx_start = 1154
@@ -965,7 +965,7 @@ def genesis_plate_drawing(data, b):
             (OBS_CYAN, "Ears (Hearing)", f"{cnt9[6]} sensors · hears 3 sound bands"),
             ("#f06461", "Muscles (Swim)", f"{cnt9[3]} fibers · thrust & steering torque"),
             (OBS_COPPER, "Claws / Jaw", f"{cnt9[7]} cells · dig, craft, build & eat"),
-            (OBS_VIOLET, "Vocal Organ", f"{cnt9[8]} folds · emits musical calls"),
+            (OBS_VIOLET, "Vocal Organ", f"{cnt9[8]} cells · drive sound waves"),
             (OBS_EMERALD, "Brain & Armor", f"{_gen_i(bs,'active_neurons',cnt9[9]):,} neurons · {cnt9[2]} armor"),
         ]
         for oi, (ocol, oname, odesc) in enumerate(org_items):
@@ -976,7 +976,7 @@ def genesis_plate_drawing(data, b):
 
         # Bottom strip of Panel 2: Evolved Species Gallery (shows biodiversity across lineages!)
         d.rect(1154, 434, 1198, 84, OBS_INNER, 10, f'stroke="{OBS_BORDER}" stroke-width="1.1"')
-        d.text(1170, 456, "OTHER EVOLVED SPECIES", 10.8, OBS_CYAN, MONO, 700, space=1.0)
+        d.text(1170, 456, "BODY MORPHOLOGIES", 10.8, OBS_CYAN, MONO, 700, space=1.0)
         d.text(1170, 474, "Evolution freely mutates DNA rules,", 10.8, OBS_SUB, SANS, 400)
         d.text(1170, 491, "producing completely different body", 10.8, OBS_SUB, SANS, 400)
         d.text(1170, 508, "shapes, organs, and brain sizes.", 10.8, OBS_SUB, SANS, 400)
@@ -985,7 +985,7 @@ def genesis_plate_drawing(data, b):
         for spi, sr in enumerate(sp_cards):
             sx = 1434 + spi * 230
             _render_organic_organism(d, sx, 443, 66, sr.get("grid", ""), "", "", GEN_LINEAGE_COLORS[spi % 8])
-            st_lbl = "★ Champion" if spi == 0 else f"Species #{spi+1}"
+            st_lbl = "★ Champion" if spi == 0 else f"Morphology #{spi+1}"
             d.text(sx + 76, 460, st_lbl, 11.4, GEN_LINEAGE_COLORS[spi % 8], MONO, 700)
             d.text(sx + 76, 478, f"Gen {_gen_i(sr,'gen',1)} · {_gen_i(sr,'layers',1)}L · {_gen_i(sr,'neurons',0):,} neu", 10.8, OBS_TEXT, SANS, 600)
             d.text(sx + 76, 496, f"{_gen_i(sr,'eye',0)} eye · {_gen_i(sr,'ear',0)} ear · {_gen_i(sr,'mu',0)} mus", 10.2, OBS_SUB, MONO, 400)

@@ -227,19 +227,19 @@ AX_FN void snn_run_single_stripe(const GenesisDNA &dna, u32 tid, u32 layer_idx, 
         if (allow_rewire && do_plast && !is_ext && ((tick & 63u) == 0u)) {
             u32 slot = (tick >> 6) & 15u;
             u32 s = syn_reg[slot];
-            if (bfe_s32(s, 8u, 8u) == 0) {
+            if (bfe_s32(s, 8u, 8u) == 0 && syn_reg[0] != 0u) {
                 u32 cand = mix(tick * 2654435761u + tid * 31337u + layer_idx * 97u) & 255u;
                 if (cand != tid && (s_ring[cand] & 0x0fu) != 0u) {
                     u8 pt = s_tk[cand];
-                    bool pre_ok = is_eff ? (pt == TK_NEU_EXC) : (tk_is_sensor(pt) || tk_is_neuron(pt));
+                    bool pre_ok = tk_is_sensor(pt) || tk_is_neuron(pt);
                     if (pre_ok) {
                         bool pre_inh = tk_is_inhibitory(pt);
                         i32 ddx = i32(tid & 15u) - i32(cand & 15u);
                         i32 ddy = i32(tid >> 4) - i32(cand >> 4);
                         u32 delay = u32(clamp_i32(i32(fast_sqrt(float(ddx * ddx + ddy * ddy)) * 0.45f), 0, 7));
-                        u32 comp = (pt == TK_NEU_SST) ? 1u : (pt == TK_NEU_PV ? 0u : bfe_u32(s, 26u, 1u));
+                        u32 comp = bfe_u32(syn_reg[0], 26u, 1u);
                         u32 init_stp = (fast_plast && !pre_inh) ? 2u : 6u;
-                        syn_reg[slot] = pack_synapse(cand, pre_inh ? -18 : 16, 0, delay, comp, (tid + slot) & 3u, init_stp);
+                        syn_reg[slot] = pack_synapse(cand, pre_inh ? -18 : 16, 0, delay, comp, (syn_reg[0] >> 27u) & 3u, init_stp);
                         dirty_q |= (1u << (slot >> 2));
                         ++rewire_acc;
                     }
@@ -839,9 +839,10 @@ AX_FN void brain_step_warp(const GenesisDNA *dnas, const BodyPhenotype *bodies, 
 
             // Phase 2d: Anonymous internal diffusible signal secretion (channels 0..3)
             if (layer_has_mod && !abl.silence_neuromod && tk == TK_NEU_MOD && mod_spk_acc > 0u) {
-                u32 mpos = u32(s_pos[lane]);
-                i32 sign_m = ((mpos & 4u) != 0u) ? -1 : 1;
-                atomic_add_gen_u32(reinterpret_cast<u32 *>(&s_mod_ch[mpos & 3u]), u32(sign_m * i32(mod_spk_acc)));
+                u64 tissue = ld_nc_u64(pool.tissue + nbase + s_pos[lane]);
+                u32 channel = tis_budget(tissue) >> 6;
+                i32 pulses = (tis_tag(tissue) & 8u) ? -i32(mod_spk_acc) : i32(mod_spk_acc);
+                atomic_add_gen_u32(reinterpret_cast<u32 *>(&s_mod_ch[channel]), u32(pulses));
             }
             sync_warp();
 
@@ -982,7 +983,7 @@ AX_FN void brain_step_warp(const GenesisDNA *dnas, const BodyPhenotype *bodies, 
                     u32 cand = u32((u64(mix(tick * 2654435761u + my_pos * 31337u + layer_idx * 97u)) * u64(n_act)) >> 32);
                     if (cand != lane && (s_ring[cand] & 0x0fu) != 0u) {
                         u8 pt = s_tk[cand];
-                        bool pre_ok = is_eff ? (pt == TK_NEU_EXC) : (tk_is_sensor(pt) || tk_is_neuron(pt));
+                        bool pre_ok = tk_is_sensor(pt) || tk_is_neuron(pt);
                         if (pre_ok) {
                             u32 sp_st = u32(__builtin_ctz(lm_eb & 0xffffu));
                             u64 sp_base = u64(s_lss[sp_st]) * LAYER_SYN_QUADS;
@@ -997,10 +998,12 @@ AX_FN void brain_step_warp(const GenesisDNA *dnas, const BodyPhenotype *bodies, 
                                     i32 ddx = i32(my_pos & 15u) - i32(c_pos & 15u);
                                     i32 ddy = i32(my_pos >> 4) - i32(c_pos >> 4);
                                     u32 delay = u32(clamp_i32(i32(fast_sqrt(float(ddx * ddx + ddy * ddy)) * 0.45f), 0, 7));
-                                    u32 empty_slot = (g << 2) | slot_j;
-                                    u32 comp = (pt == TK_NEU_SST) ? 1u : (pt == TK_NEU_PV ? 0u : (empty_slot & 1u));
+                                    // A branch inherits its existing local projection's compartment and receptor.
+                                    u32 anchor = pool.syn_slabs[sp_base + syn_quad_idx(lane, 0u)].x;
+                                    if (anchor == 0u) break;
+                                    u32 comp = (anchor >> 26u) & 1u;
                                     u32 sp_stp = (fp_p && !pre_inh) ? 2u : 6u;
-                                    u32 ns = pack_synapse(cand, pre_inh ? -16 : 14, 0, delay, comp, (my_pos + empty_slot) & 3u, sp_stp);
+                                    u32 ns = pack_synapse(cand, pre_inh ? -16 : 14, 0, delay, comp, (anchor >> 27u) & 3u, sp_stp);
                                     if (slot_j == 0u) q0 = ns;
                                     else if (slot_j == 1u) q1 = ns;
                                     else if (slot_j == 2u) q2 = ns;
@@ -1633,9 +1636,10 @@ AX_FN void brain_step_block(const GenesisDNA *dnas, const BodyPhenotype *bodies,
 
             // Phase 2d: Secrete internal diffusible signals from spiking TK_NEU_MOD cells (anonymous channels 0..3!)
             if (layer_has_mod && !abl.silence_neuromod && tk == TK_NEU_MOD && mod_spk_acc > 0u) {
-                u32 mpos = u32(s_pos[tid]);
-                i32 sign_m = ((mpos & 4u) != 0u) ? -1 : 1;
-                atomic_add_gen_u32(reinterpret_cast<u32 *>(&s_mod_ch[mpos & 3u]), u32(sign_m * i32(mod_spk_acc)));
+                u64 tissue = ld_nc_u64(pool.tissue + nbase + s_pos[tid]);
+                u32 channel = tis_budget(tissue) >> 6;
+                i32 pulses = (tis_tag(tissue) & 8u) ? -i32(mod_spk_acc) : i32(mod_spk_acc);
+                atomic_add_gen_u32(reinterpret_cast<u32 *>(&s_mod_ch[channel]), u32(pulses));
             }
             sync_block();
             any_loc_spk = s_loc_spk_any;
@@ -1777,7 +1781,7 @@ AX_FN void brain_step_block(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                     u32 cand = u32((u64(mix(tick * 2654435761u + my_pos * 31337u + layer_idx * 97u)) * u64(n_act)) >> 32);
                     if (cand != tid && (s_ring[cand] & 0x0fu) != 0u) {
                         u8 pt = s_tk[cand];
-                        bool pre_ok = is_eff ? (pt == TK_NEU_EXC) : (tk_is_sensor(pt) || tk_is_neuron(pt));
+                        bool pre_ok = tk_is_sensor(pt) || tk_is_neuron(pt);
                         if (pre_ok) {
                             u32 sp_st = u32(__builtin_ctz(lm_eb & 0xffffu));
                             u64 sp_base = u64(s_lss[sp_st]) * LAYER_SYN_QUADS;
@@ -1792,10 +1796,12 @@ AX_FN void brain_step_block(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                                     i32 ddx = i32(my_pos & 15u) - i32(c_pos & 15u);
                                     i32 ddy = i32(my_pos >> 4) - i32(c_pos >> 4);
                                     u32 delay = u32(clamp_i32(i32(fast_sqrt(float(ddx * ddx + ddy * ddy)) * 0.45f), 0, 7));
-                                    u32 empty_slot = (g << 2) | slot_j;
-                                    u32 comp = (pt == TK_NEU_SST) ? 1u : (pt == TK_NEU_PV ? 0u : (empty_slot & 1u));
+                                    // A branch inherits its existing local projection's compartment and receptor.
+                                    u32 anchor = pool.syn_slabs[sp_base + syn_quad_idx(tid, 0u)].x;
+                                    if (anchor == 0u) break;
+                                    u32 comp = (anchor >> 26u) & 1u;
                                     u32 sp_stp = (fp_p && !pre_inh) ? 2u : 6u;
-                                    u32 ns = pack_synapse(cand, pre_inh ? -16 : 14, 0, delay, comp, (my_pos + empty_slot) & 3u, sp_stp);
+                                    u32 ns = pack_synapse(cand, pre_inh ? -16 : 14, 0, delay, comp, (anchor >> 27u) & 3u, sp_stp);
                                     if (slot_j == 0u) q0 = ns;
                                     else if (slot_j == 1u) q1 = ns;
                                     else if (slot_j == 2u) q2 = ns;
@@ -2424,11 +2430,12 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                     ob.flags |= 1u;
                     atomic_add_f16(&wb.light[fidx], 0.75f);
                     if (ctr) atomic_add_u32(&ctr->total_composites, 1u);
-                } else if (is_tool_obj && cr.last_vocal_tick > 0u && tick <= cr.last_vocal_tick + 8u && cr.mot_secrete > 0.30f) {
+                } else if (is_tool_obj && cr.carry_c >= 0.12f && cr.mot_secrete > 0.30f) {
                     ob.kind = OBJ_BEACON;
                     ob.trigger_mode = 1u;
                     ob.buoyancy = 210u;
-                    ob.signal_band = cr.last_vocal_band;
+                    cr.carry_c -= 0.12f;
+                    ob.signal_band = u8(((u32(ob.hardness) + u32(ob.sharpness)) * 3u) >> 9);
                     ob.creator_lin = cr.lineage_id;
                     ob.age = 0u;
                     ob.flags |= 1u;
@@ -2505,9 +2512,10 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
             }
             float capacity = 1.5f - cr.carry_soil;
             float dig_amt = take_stock(&wb.terrain[fidx], clampf(0.06f * bp.grasp_power * motor_eff * dig_tool_m, 0.0f, capacity), 0.35f);
-            cr.carry_soil += dig_amt;
-            if (fmat == MAT_ORE) {
-                cr.carry_a = clampf(cr.carry_a + dig_amt * 1.9f, 0.0f, 2.0f);
+            if (fmat == MAT_ORE && dig_amt > 0.0f) {
+                float extracted = clampf(dig_amt * 0.5f, 0.0f, 2.0f - cr.carry_a);
+                cr.carry_a += extracted;
+                dig_amt -= extracted;
                 u32 sr = mix(seed ^ tick ^ (cid * 7919u));
                 u32 stone_base = (wb.max_objects * 21u) >> 5;
                 if (wb.objects && wb.max_objects > stone_base && (sr & 3u) == 0u) {
@@ -2532,6 +2540,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                     }
                 }
             }
+            cr.carry_soil += dig_amt;
             cr.atp -= 0.012f;
             ++cr.tiles_dug;
             if (ctr) atomic_add_u32(&ctr->total_dug, 1u);
@@ -2554,21 +2563,21 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
         if (ctr) atomic_add_u32(&ctr->total_built, 1u);
     }
 
-    // 7. Pure Physical 3-Band Acoustic Emission & Passive Communication Telemetry (ZERO Hardcoded Semantics!)
-    // Honest physical metabolic emission cost (0.048 ATP, 5-tick refractory) + predator eavesdropping prunes idle chatter!
-    if (bp.gland_power > 0.1f && (cr.last_vocal_tick == 0u || tick >= cr.last_vocal_tick + 5u) &&
-        (cr.mot_vocal0 > 0.24f || cr.mot_vocal1 > 0.24f || cr.mot_vocal2 > 0.24f)) {
-        float res = (wb.material[fidx] == MAT_POLYMER || near_wall) ? 1.50f : 1.0f;
-        u32 dom_b = 0u;
-        float dom_v = cr.mot_vocal0;
-        if (cr.mot_vocal1 > dom_v) { dom_b = 1u; dom_v = cr.mot_vocal1; }
-        if (cr.mot_vocal2 > dom_v) { dom_b = 2u; dom_v = cr.mot_vocal2; }
-        if (dom_v > 0.24f) {
-            float amp = 0.80f * bp.gland_power * dom_v * res;
-            atomic_add_acoust(wb.acoust, idx, dom_b + 1u, amp);
-            cr.atp -= 0.048f * dom_v;
+    // Each active effector drives its band. The dominant band is used only for telemetry.
+    float vocal_drive = cr.mot_vocal0 + cr.mot_vocal1 + cr.mot_vocal2;
+    if (bp.gland_power > 0.0f && vocal_drive > 0.0f) {
+        float resonance = (wb.material[fidx] == MAT_POLYMER || near_wall) ? 1.50f : 1.0f;
+        float drive_cost = 0.048f * bp.gland_power * vocal_drive;
+        float paid = clampf(cr.atp, 0.0f, drive_cost);
+        if (paid > 0.0f) {
+            float scale = 0.80f * bp.gland_power * resonance * (paid / drive_cost);
+            if (cr.mot_vocal0 > 0.0f) atomic_add_acoust(wb.acoust, idx, 1u, scale * cr.mot_vocal0);
+            if (cr.mot_vocal1 > 0.0f) atomic_add_acoust(wb.acoust, idx, 2u, scale * cr.mot_vocal1);
+            if (cr.mot_vocal2 > 0.0f) atomic_add_acoust(wb.acoust, idx, 3u, scale * cr.mot_vocal2);
+            cr.atp -= paid;
             ++cr.vocal_pulses;
-
+            u32 dom_b = cr.mot_vocal1 > cr.mot_vocal0 ? 1u : 0u;
+            if (cr.mot_vocal2 > (dom_b ? cr.mot_vocal1 : cr.mot_vocal0)) dom_b = 2u;
             // Passive scientific telemetry for measuring emergent context-linked vocalization
             u32 vctx = 3u;
             u32 oid_v = wb.tile_obj_id[idx] ? u32(wb.tile_obj_id[idx]) : u32(wb.tile_obj_id[fidx]);

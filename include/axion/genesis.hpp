@@ -62,7 +62,7 @@ enum ObjectKind : u16 {
     OBJ_APEX = 6,      // Autonomous roaming apex predator (hunts lone swimmers; blocked by POLYMER walls)
     OBJ_SHARD = 7,     // Sharp mineral flake/blade chipped from ore (high sharpness, combinable!)
     OBJ_COMPOSITE = 8, // Multi-part bound composite spear/pick/tool (hardness+sharpness leverage up to 3.8x!)
-    OBJ_BEACON = 9,    // Etched persistent acoustic/optical tribal landmark humming its crafter's formant band!
+    OBJ_BEACON = 9,    // Coated resonator driven by motion in the water
     OBJ_TRAP = 10,     // Armed mechanical pressure snare (immobilizes/wounds passing prey/apex + audible snap!)
     OBJ_CACHE = 11     // Insulated multi-portion storage cache (preserves up to 120 ATP for 3,200 ticks!)
 };
@@ -83,8 +83,8 @@ struct alignas(16) WorldObject {
     u8 buoyancy;      // Hydrodynamic drift (20=anchored trap, 128=neutral, 220=floating beacon)
     u8 sharpness;     // Cutting/hunting/harvesting edge
     u8 bond_count;    // Bound composite components (0=raw, 1=hafted, 2+=multi-part mechanism)
-    u8 trigger_mode;  // 0=passive, 1=etched beacon, 2=pressure snare trap, 3=insulated storage cache
-    u8 signal_band;   // Etched cultural/landmark acoustic formant signature (0..5)
+    u8 trigger_mode;  // 0=passive, 1=coated resonator, 2=pressure snare trap, 3=insulated storage cache
+    u8 signal_band;   // Acoustic resonance band (0..2)
     u8 _pad_obj;
     u32 creator_lin;  // Lineage ID of crafter (enables cross-generational artifact telemetry!)
     u32 _pad_obj2;

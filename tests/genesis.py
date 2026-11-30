@@ -67,6 +67,22 @@ def check_checkpoint_errors(checkpoint: Path, workdir: Path) -> None:
     assert not journal.exists(), "metrics-only mode wrote a journal"
 
 
+def check_growth_cone_compartment(checkpoint: Path, workdir: Path) -> None:
+    data = bytearray(checkpoint.read_bytes())
+    _, pop, _, _ = struct.unpack_from("<8sIII", data)
+    for i in range(pop):
+        start = 20 + i * 1568
+        for rule in range(start, start + 16 * 96, 16):
+            if data[rule + 6] == 3:  # OP_GROWTH_CONE
+                data[rule + 9] |= 0x20  # Every projection requests the apical compartment.
+                data[rule + 14:rule + 16] = b"\0\0"  # No affinity restriction in this fixture.
+    fixture = workdir / "apical.gen"
+    fixture.write_bytes(data)
+    out = run_axion(["genesis", "inspect", "--load", str(fixture)], workdir / "projection-journal")
+    stats = next(parse_kv(line) for line in out.splitlines() if line.startswith("genesis_brain_stats="))
+    assert int(stats["apical_syn"]) > 0 and int(stats["basal_syn"]) == 0, stats
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory(prefix="axion-genesis-test-") as td:
         tdir = Path(td)
@@ -130,6 +146,7 @@ def main() -> None:
         assert int(ctrl_rows["evolved_intact"]["edits"]) > 0, f"intact arm must have >0 plastic edits: {ctrl_rows['evolved_intact']}"
         assert ckpt.is_file() and ckpt.stat().st_size > 1024, "checkpoint not written"
         check_somatic_differentiation(ckpt, tdir)
+        check_growth_cone_compartment(ckpt, tdir)
         check_checkpoint_errors(ckpt, tdir)
 
         # 3. Continuous Multi-Epoch --load Resume + Inspect Round-Trip

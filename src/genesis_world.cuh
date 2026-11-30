@@ -77,6 +77,25 @@ AX_FN void world_init_cell(WorldBuffers wb, u32 x, u32 y, u32 seed, u32 shift_ch
     wb.vapor[idx] = 0.0f;
 }
 
+// The preceding tick is complete before this sparse terrain update.
+AX_FN void weather_surface(WorldBuffers wb, u32 tick) {
+    u32 first = cta_x() * ntid_x() + tid_x();
+    u32 cells = wb.w * wb.h;
+    for (u32 i = first; i < cells / 256u; i += ncta_x() * ntid_x()) {
+        u32 idx = (i << 8) | ((0u - tick) & 255u);
+        u8 material = wb.material[idx];
+        if (material == MAT_POLYMER) {
+            float height = wb.terrain[idx];
+            float weathered = clampf(height - 0.22f, 0.3f, height);
+            wb.terrain[idx] = weathered;
+            wb.sediment[idx] += height - weathered;
+            if (weathered < 2.25f) wb.material[idx] = MAT_LOAM;
+        } else if (material == MAT_CATALYST && ((tick + idx) & 511u) == 0u && ld_temp(wb.wt, idx) < 0.65f) {
+            wb.material[idx] = MAT_LOAM;
+        }
+    }
+}
+
 // Weather and source locations are common to every ocean tile in this tick.
 AX_FN void world_sources(WorldBuffers wb, u32 tick, u32 shift_chem, u32 seed) {
     u32 flat = tid_x(), challenge_tier = wb.challenge_tier;
@@ -523,15 +542,6 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick) {
     }
     wb.acoust_next[idx] = ac_next;
 
-    // Natural hydrological weathering of unmaintained polymer walls & transplanted catalyst silt!
-    if (mat == MAT_POLYMER && ((tick + idx) & 255u) == 0u) {
-        ter = clampf(ter - 0.22f, 0.3f, 4.0f);
-        wb.terrain[idx] = ter;
-        if (ter < 2.25f) wb.material[idx] = MAT_LOAM;
-    } else if (mat == MAT_CATALYST && ((tick + idx) & 511u) == 0u && t_new < 0.65f) {
-        wb.material[idx] = MAT_LOAM;
-    }
-
     wb.cell_occ_next[idx] = 0u;
     wb.tile_occ_id_next[idx] = 0u;
     wb.tile_obj_id_next[idx] = 0u;
@@ -844,11 +854,13 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
         ob.vx = ob.vx * 0.75f + cur_vx * b_drift;
         ob.vy = ob.vy * 0.75f + cur_vy * b_drift;
         if (ob.kind == OBJ_BEACON && ob.trigger_mode == 1u) {
-            // Persistent Etched Tribal Landmark Beacon: emits gentle light + etched formant pulse across generations!
-            atomic_add_f16(&wb.light[idx], 0.55f);
-            if (((tick + oid) & 7u) == 0u) {
-                u32 sb = ob.signal_band % 3u;
-                atomic_add_acoust(wb.acoust, idx, sb + 1u, 0.42f);
+            // Motion drives a coated resonator at its material's frequency.
+            float speed2 = ob.vx * ob.vx + ob.vy * ob.vy;
+            if (speed2 > 0.0f) {
+                ob.vx *= 0.875f;
+                ob.vy *= 0.875f;
+                float amplitude = 0.25f * fast_sqrt(speed2);
+                atomic_add_acoust(wb.acoust, idx, ob.signal_band % 3u + 1u, amplitude);
             }
         } else if (ob.kind == OBJ_CACHE && ob.energy > 0.5f) {
             atomic_add_f16(&wb.light[idx], 0.22f); // Faint bioluminescent pantry marker
@@ -1003,7 +1015,7 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
             float l_add = (ob.kind == OBJ_FUEL) ? 0.34f
                         : (ob.kind == OBJ_PREY ? 0.85f
                         : (ob.kind == OBJ_MEGAPOD ? 0.44f
-                        : ((ob.kind == OBJ_STONE && (ob.flags & 2u)) ? 0.22f : 0.0f)));
+                        : ((ob.kind == OBJ_BEACON || (ob.kind == OBJ_STONE && (ob.flags & 2u))) ? 0.22f : 0.0f)));
             if (l_add > 0.0f) wb.light[idx] = f32_to_f16(clampf(l_obj + l_add * day_scale, 0.05f, 2.0f));
         }
     }

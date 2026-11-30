@@ -42,14 +42,14 @@ def fmt_ms(vals: list[float], suffix: str = "", prec: int = 1) -> str:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Fast 512x512 multi-seed A/B harness for Axion Genesis")
-    ap.add_argument("--load", type=str, default="examples/genesis-v63.gen", help="Base checkpoint to load (or 'fresh')")
+    ap.add_argument("--load", type=str, default="examples/genesis-v70.1.gen", help="Base checkpoint to load (or 'fresh')")
     ap.add_argument("--seeds", type=str, default="601,602", help="Comma-separated seeds")
     ap.add_argument("--world", type=int, default=512, help="World dimension (256|512|1024)")
     ap.add_argument("--pop", type=int, default=512, help="Population slots")
     ap.add_argument("--ticks", type=int, default=1800, help="Evolution ticks per seed (1800 triggers 1200t controls)")
     ap.add_argument("--challenge", type=int, default=2, help="Challenge tier (0|1|2)")
-    ap.add_argument("--skip-probe", action="store_true", help="Skip 20-assay probe battery")
-    ap.add_argument("--skip-controls", action="store_true", help="Skip 7-arm physical ablation controls")
+    ap.add_argument("--skip-probe", action="store_true", help="Skip the 22-assay probe battery")
+    ap.add_argument("--skip-controls", action="store_true", help="Skip the held-out physical ablation controls")
     args = ap.parse_args()
 
     seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]

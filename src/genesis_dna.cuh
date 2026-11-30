@@ -1385,22 +1385,16 @@ AX_FN void develop_wire_target_layer(const GenesisDNA &dna, BodyPhenotype &body,
                                 if (post == u32(last_post)) continue;
                                 u64 tgt = s_nxt[post];
                                 u8 t_tk = tis_kind(tgt);
-                                bool target_ok = false;
-                                if (tk_is_sensor(s_tk) || s_tk == TK_NEU_MOD) target_ok = tk_is_neuron(t_tk);
-                                else if (is_inh) target_ok = tk_is_neuron(t_tk);
-                                else if (rl.arg_a == 1u) target_ok = tk_is_neuron(t_tk);
-                                else if (rl.arg_a == 2u) target_ok = tk_is_effector(t_tk);
-                                else target_ok = (tk_is_neuron(t_tk) || tk_is_effector(t_tk));
+                                bool target_ok = rl.arg_a == 1u ? tk_is_neuron(t_tk) :
+                                                 rl.arg_a == 2u ? tk_is_effector(t_tk) :
+                                                 (tk_is_neuron(t_tk) || tk_is_effector(t_tk));
 
-                                if (target_ok && (rl.tag_bits == 0u || (tis_tag(tgt) & rl.tag_bits) != 0u || stp >= 5u) &&
+                                if (target_ok && (rl.tag_bits == 0u || (tis_tag(tgt) & rl.tag_bits) != 0u) &&
                                     s_in_cnt[post] < SYN_PER_STRIPE) {
                                     u32 dst_slot = atomic_add_gen_u32(&s_in_cnt[post], 1u);
                                     if (dst_slot < SYN_PER_STRIPE) {
                                         u32 delay = u32(clamp_i32(i32((stp + 1u) >> 1), 0, 7));
-                                        u32 comp = 0u;
-                                        if (tk_is_effector(t_tk) || s_tk == TK_NEU_PV || tk_is_sensor(s_tk)) comp = 0u;
-                                        else if (s_tk == TK_NEU_SST) comp = 1u;
-                                        else if (t_tk == TK_NEU_EXC) comp = (u32(rl.arg_b) >> 5) & 1u;
+                                        u32 comp = (u32(rl.arg_b) >> 5) & 1u;
 
                                         i32 raw_m = i32(rl.param0 < 0 ? -rl.param0 : rl.param0) >> 2;
                                         i32 jitter = i32((mix(rng ^ (s_pos * 997u) ^ (post * 313u)) & 15u)) - 7;

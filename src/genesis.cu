@@ -34,7 +34,8 @@ KERNEL void genesis_world_init(WorldBuffers wb, u32 seed, u32 shift_chem) {
 
 // 2. Step World Physics + Hydrodynamics + Thermal + 4-Chem + 3-Band Acoustics + Day/Night + Storms
 KERNEL void genesis_world_sources(WorldBuffers wb, u32 tick, u32 shift_chem, u32 seed) {
-    world_sources(wb, tick, shift_chem, seed);
+    weather_surface(wb, tick);
+    if (cta_x() == 0u) world_sources(wb, tick, shift_chem, seed);
 }
 
 KERNEL_LB(256, 4) void genesis_world_step(WorldBuffers wb, u32 tick) {

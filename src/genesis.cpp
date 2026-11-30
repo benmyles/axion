@@ -480,12 +480,8 @@ struct GenesisGpu {
             s.d.check(s.d.zero(DevicePtr(wb.chem), 0, size_t(world_cells) * sizeof(u64)), "z chm");
             return;
         }
-        std::vector<u64> buf(world_cells);
-        s.d.check(s.d.download(buf.data(), DevicePtr(wb.chem), size_t(world_cells) * sizeof(u64)), "dl chm");
-        u64 keep = ~0ull;
-        for (u32 l = 0; l < 4u; ++l) if (lane_mask & (1u << l)) keep &= ~(0xffffull << (l << 4));
-        for (u32 i = 0; i < world_cells; ++i) buf[i] &= keep;
-        s.d.check(s.d.upload(DevicePtr(wb.chem), buf.data(), size_t(world_cells) * sizeof(u64)), "up chm");
+        for (u32 lane = 0; lane < 4u; ++lane)
+            if (lane_mask & (1u << lane)) write_lane(DevicePtr(wb.chem), 4u, lane, nullptr);
     }
     void upload_chem_lane(u32 lane, const float *src) {
         write_lane(DevicePtr(wb.chem), 4u, lane, src);
@@ -511,7 +507,8 @@ struct GenesisGpu {
         wb.challenge_tier = challenge_tier;
         wb.bloom_season = ((tick / (challenge_tier >= 2u ? 85u : 160u)) ^ shift_chem) & 1u;
         void *source_args[]{&wb, &tick, &shift_chem, &seed};
-        s.d.check(s.d.launch(fn_world_sources, 1, 1, 1, 128, 1, 1, 0, nullptr, source_args, nullptr), "ocean forcing");
+        u32 weather_blocks = (world_cells / 256u + 127u) / 128u;
+        s.d.check(s.d.launch(fn_world_sources, weather_blocks, 1, 1, 128, 1, 1, 0, nullptr, source_args, nullptr), "ocean forcing");
         void *args[]{&wb, &tick};
         s.d.check(s.d.launch(fn_world_step, world_w / OCEAN_TILE_W, world_h / OCEAN_TILE_H, 1, OCEAN_TILE_W, OCEAN_TILE_H, 1, 0, nullptr, args, nullptr),
                   "genesis world step");
@@ -1558,7 +1555,7 @@ AssayResult run_heldout_assay(Session &s, const std::vector<GenesisDNA> &seed_dn
 
 int run_evolve(Session &s, u32 pop_n, u32 max_layers, u32 ticks, u32 seed, u32 challenge_tier, bool controls,
                const std::string &load_path, const std::string &save_path,
-               const std::string &video_path = "", const std::string &video_title = "AXION GENESIS V70",
+               const std::string &video_path = "", const std::string &video_title = "AXION GENESIS V70.1",
                u32 world_size = WORLD_W, u32 max_syn_slabs = 0u, bool rescue = false) {
     std::vector<GenesisDNA> loaded_dnas;
     std::vector<CreatureState> ancestors;
@@ -1727,7 +1724,7 @@ int run_evolve(Session &s, u32 pop_n, u32 max_layers, u32 ticks, u32 seed, u32 c
     double vocal_mi = compute_vocal_mi(sel_ctr);
     double mean_neural = sel_ps.mean_organs[TK_NEU_EXC] + sel_ps.mean_organs[TK_NEU_PV] +
                          sel_ps.mean_organs[TK_NEU_SST] + sel_ps.mean_organs[TK_NEU_MOD];
-    std::cout << "genesis_summary=complete  release=v70  device=\"" << s.name << "\"  world=" << world_size
+    std::cout << "genesis_summary=complete  release=v70.1  device=\"" << s.name << "\"  world=" << world_size
               << "  pop=" << pop_n << "  ticks=" << ticks
               << "  challenge=" << challenge_tier << "  wall_ms=" << std::fixed << std::setprecision(1) << sel_ms
               << "  ticks/s=" << std::setprecision(1) << ticks_s
@@ -5381,7 +5378,7 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
 
 int command(int argc, char **argv) {
     if (argc < 3 || std::string_view(argv[2]) == "--help") {
-        std::cout << R"(Axion Genesis v70  |  Blackwell SM 12.0 Pure-Emergence Embodied Artificial Life
+        std::cout << R"(Axion Genesis v70.1  |  Blackwell SM 12.0 Pure-Emergence Embodied Artificial Life
 
   ./axion genesis bench    [--pop N] [--substeps S] [--repeats R] [--world 256|512|1024]
   ./axion genesis evolve   [--pop N] [--max-areas L] [--max-syn-slabs S] [--world 256|512|1024] [--ticks T] [--seed S] [--challenge 0|1|2] [--controls] [--rescue] [--load FILE] [--save FILE] [--video FILE] [--video-title TITLE]
@@ -5428,7 +5425,7 @@ objects on zero-spill 4 B/synapse Blackwell v4.u32 slabs) in a 256x256 / 512x512
     if (sub == "evolve") {
         u32 pop_n = 512, max_layers = 0, max_syn_slabs = 0, world_size = WORLD_W, ticks = 2000, seed = 42, challenge = 1;
         bool controls = false, rescue = false;
-        std::string load_path, save_path, video_path, video_title = "AXION GENESIS V70";
+        std::string load_path, save_path, video_path, video_title = "AXION GENESIS V70.1";
         for (int i = 3; i < argc; ++i) {
             std::string_view f = argv[i];
             if (f == "--controls") { controls = true; continue; }

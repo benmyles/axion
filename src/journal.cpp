@@ -226,12 +226,13 @@ int execute(int argc, char **argv, const std::function<int(int, char **)> &comma
     fs::path folder = root_dir();
     std::vector<char *> words{argv[0]};
     Report r;
+    bool only_metrics = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--journal-dir") {
             if (++i >= argc) throw std::invalid_argument("--journal-dir needs a directory");
             folder = fs::absolute(argv[i]);
         } else if (std::string_view(argv[i]) == "--metrics-only") {
-            metrics = true;
+            only_metrics = true;
         } else {
             words.push_back(argv[i]);
         }
@@ -245,8 +246,9 @@ int execute(int argc, char **argv, const std::function<int(int, char **)> &comma
         return renderer(folder, std::vector<std::string>(r.args.begin() + 1, r.args.end()), nullptr);
     if (std::find(r.args.begin(), r.args.end(), "--help") != r.args.end() || r.command == "--help" || r.command == "help")
         return command(n, words.data());
-    if (metrics) {
-        struct Reset { ~Reset() { metrics = false; } } reset;
+    if (only_metrics) {
+        struct Reset { bool previous; ~Reset() { metrics = previous; } } reset{metrics};
+        metrics = true;
         return command(n, words.data());
     }
     if (const char *archive = std::getenv("AXION_JOURNAL_ARCHIVE_KEY"); archive && *archive) r.archive = archive;

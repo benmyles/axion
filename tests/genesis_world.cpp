@@ -102,7 +102,7 @@ void check(Session &s) {
     for (u32 tick = 0; tick < 192u; ++tick) {
         w.challenge_tier = 2u; w.bloom_season = ((tick / 85u) ^ shift) & 1u;
         void *source_args[]{&w, &tick, &shift, &seed};
-        s.d.check(s.d.launch(sources, 1, 1, 1, 128, 1, 1, 0, nullptr, source_args, nullptr), "weather");
+        s.d.check(s.d.launch(sources, (n / 256u + 127u) / 128u, 1, 1, 128, 1, 1, 0, nullptr, source_args, nullptr), "weather");
         void *field_args[]{&w, &tick};
         s.d.check(s.d.launch(fields, side / OCEAN_TILE_W, side / OCEAN_TILE_H, 1, OCEAN_TILE_W, OCEAN_TILE_H, 1, 0, nullptr, field_args, nullptr), "ocean step");
         std::swap(w.chem, w.chem_next); std::swap(w.wt, w.wt_next); std::swap(w.flow, w.flow_next);
@@ -127,6 +127,64 @@ void check(Session &s) {
     s.d.check(s.d.launch(objects, 1, 1, 1, 128, 1, 1, 0, nullptr, object_args, nullptr), "food decay");
     s.d.check(s.d.download(&fuel, DevicePtr(w.objects), sizeof(fuel)), "read food");
     require(fuel.kind == OBJ_NONE && std::abs(mineral_mass() - end - 1.0) < 0.002, "food decay lost its stored nutrient");
+
+    const u32 tile = 10u * side + 10u;
+    auto read_wave = [&]() {
+        u64 wave{};
+        s.d.check(s.d.download(&wave, DevicePtr(w.acoust + tile), sizeof(wave)), "read spectrum");
+        return wave;
+    };
+    s.d.check(s.d.zero(DevicePtr(w.flow), 0, n * sizeof(u32)), "still water");
+    s.d.check(s.d.zero(DevicePtr(w.acoust), 0, n * sizeof(u64)), "still wavefield");
+    WorldObject resonator{};
+    resonator.kind = OBJ_BEACON; resonator.carrier_id = INVALID_OBJ;
+    resonator.x = resonator.y = 10.5f;
+    resonator.trigger_mode = 1u; resonator.signal_band = 2u; resonator.integrity = 1.0f;
+    tick = 200u;
+    s.d.check(s.d.upload(DevicePtr(w.objects), &resonator, sizeof(resonator)), "stationary resonator");
+    s.d.check(s.d.launch(objects, 1, 1, 1, 128, 1, 1, 0, nullptr, object_args, nullptr), "resting resonance");
+    require(read_wave() == 0u, "a stationary resonator emitted sound in still water");
+    resonator.vx = 0.5f;
+    s.d.check(s.d.upload(DevicePtr(w.objects), &resonator, sizeof(resonator)), "moving resonator");
+    s.d.check(s.d.launch(objects, 1, 1, 1, 128, 1, 1, 0, nullptr, object_args, nullptr), "driven resonance");
+    u64 response = read_wave();
+    require((response >> 48) != 0u && (response & 0x0000ffffffffffffull) == 0u, "incorrect resonator spectrum");
+
+    Function body{};
+    s.bind(body, "genesis_body_ecology");
+    Temporary genome(s.d, sizeof(GenesisDNA)), phenotype(s.d, sizeof(BodyPhenotype)), animal(s.d, sizeof(CreatureState));
+    s.d.check(s.d.zero(genome.ptr, 0, sizeof(GenesisDNA)), "test genome");
+    TissuePool pool{};
+    allocate(pool.release, 5);
+    s.d.check(s.d.zero(DevicePtr(pool.release), 0, 5 * sizeof(float)), "reset neural release");
+    BodyPhenotype glands{};
+    glands.gland_power = 1.0f;
+    s.d.check(s.d.upload(phenotype.ptr, &glands, sizeof(glands)), "enable acoustic effectors");
+    CreatureState singer{};
+    singer.alive = 1; singer.hp = 100.0f; singer.atp = 20.0f; singer.body_temp = 0.5f;
+    singer.carried_obj = INVALID_OBJ; singer.x = singer.y = 10.5f;
+    singer.mot_vocal0 = 0.25f; singer.mot_vocal1 = 0.50f; singer.mot_vocal2 = 0.75f;
+    singer.last_vocal_tick = tick - 1u;
+    population = 1; w.max_objects = 0;
+    AblationFlags abl{};
+    auto run_body = [&](const CreatureState &initial) {
+        s.d.check(s.d.zero(DevicePtr(w.acoust), 0, n * sizeof(u64)), "clear vocal spectrum");
+        s.d.check(s.d.upload(animal.ptr, &initial, sizeof(initial)), "seed acoustic effector drive");
+        void *args[]{&genome.ptr, &phenotype.ptr, &animal.ptr, &none, &w, &pool, &none, &population, &tick, &seed, &abl};
+        s.d.check(s.d.launch(body, 1, 1, 1, 32, 1, 1, 0, nullptr, args, nullptr), "body emission");
+        CreatureState after{};
+        s.d.check(s.d.download(&after, animal.ptr, sizeof(after)), "emission cost");
+        return after.atp;
+    };
+    float sounding = run_body(singer);
+    u64 spectrum = read_wave();
+    double low = half_value(u16(spectrum >> 16)), mid = half_value(u16(spectrum >> 32)), high = half_value(u16(spectrum >> 48));
+    require(low > 0.0 && std::abs(mid - 2.0 * low) < 0.002 && std::abs(high - 3.0 * low) < 0.002,
+            "simultaneous band drives failed after an emission on the preceding tick");
+    singer.mot_vocal0 = singer.mot_vocal1 = singer.mot_vocal2 = 0.0f;
+    float silent = run_body(singer);
+    require(read_wave() == 0u && std::abs(silent - sounding - 0.048f * 1.5f) < 0.001f, "incorrect vocal energy cost");
+
     u32 stride = 4, plane_cells = n;
     auto lane_address = DevicePtr(w.chem) + sizeof(u16);
     float value = 1.0f;
