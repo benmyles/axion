@@ -547,6 +547,16 @@ def _rescue_additions(summary, ticks):
     return balance(ticks[-1]) - balance(ticks[0])
 
 
+def _selected_material(lines):
+    stages = {r["genesis_material"]: r for r in _gen_rows(lines, "genesis_material") if r.get("arm") == "select"}
+    if "initial" in stages and "end" in stages:
+        start = _gen_f(stages["initial"], "total")
+        if start > 0.0:
+            delta = _gen_f(stages["end"], "delta")
+            return start, delta, 1e6 * delta / start
+    return None
+
+
 def genesis_summary(data):
     lines = data.get("lines", [])
     benches = _gen_rows(lines, "genesis_bench")
@@ -573,6 +583,8 @@ def genesis_summary(data):
             population += f" and {rescues:,} rescue additions"
             if "rescues" not in s:
                 population += " (inferred from births, deaths and living counts)"
+        budget = _selected_material(lines)
+        material_note = [f"Dry material started at {budget[0]:,.3f} units and changed by {budget[1]:+,.3f} units ({budget[2]:+.3f} ppm)."] if budget else []
         requested = _gen_i(s, "requested_ticks", t_n)
         duration = f"{t_n:,} of {requested:,} requested ticks" if t_n < requested else f"{t_n:,} ticks"
         subtitle = f"{alive:,}/{pop:,} slots occupied after {duration} on a {wd_s}×{wd_s} ocean"
@@ -592,6 +604,7 @@ def genesis_summary(data):
             rows,
             [
                 population + ".",
+                *material_note,
                 "No living organisms remained at the endpoint." if alive == 0 else f"At tick {t_n:,}, survivors averaged {m_neu:,.1f} neurons and {m_ar:.1f} tissue layers. The deepest surviving organism had {mx_ar} layers.",
             ],
             [f"Total spikes: {_gen_i(s,'spikes'):,} · Live weight updates: {_gen_i(s,'edits'):,}."],
@@ -1117,6 +1130,9 @@ def genesis_plate_drawing(data, b):
             ("VOCAL REPLIES", f"{_gen_i(sm,'vocal_replies'):,}", OBS_EMERALD),
             ("LIVE WEIGHT EDITS", human(_gen_i(sm, "edits")), "#9be564"),
         ]
+        budget = _selected_material(lines)
+        if budget:
+            beh_tiles[-1] = ("DRY MATERIAL DRIFT", f"{budget[2]:+.3f} ppm", OBS_CYAN)
         for bi, (bt, bv, bc) in enumerate(beh_tiles):
             bx = 1154 + (bi % 3) * 171
             by = 1282 + (bi // 3) * 70

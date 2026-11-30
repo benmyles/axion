@@ -10,6 +10,8 @@ Axion Genesis is an embodied, GPU-native Artificial Life and spiking-neuroscienc
 
 Every founder begins as a tiny primitive 2–3 layer multicellular seed (`~24` mutable `CARule` entries, completely randomized `plast_lut[0..3]` and `bio_params[0..11]`), starting every lifetime from **one single stem cell** (`TK_STEM`) at `(8, 8, z=0)`:
 
+Each division, including the seed cell, draws 1/256 dry-material unit from the organism’s carried mineral or its local water tile, plus 8/256 ATP. The same charge applies on every layer. Apoptosis returns mineral and death recycles tissue into the food cycle. The `--material-budget` flag measures these transfers alongside sediment, terrain, dissolved chemicals and objects. [Whole-ecosystem audit](genesis-audit.md#v703-material-conservation)
+
 - **Expandable CA-GRN Rulebook:** Up to `96` 16-byte rules (`OP_MITOSIS`, `OP_SIGNAL`, `OP_DIFF`, `OP_GROWTH_CONE`, `OP_APOPTOSIS`) conditioned on 4 diffusing local morphogen channels, cell state, tissue class, and embryonic/maturation stage. Rules mutate, cross over sexually, duplicate via Ohno gene duplication/divergence, and prune freely (`8..96` rules; `1..64` tissue layers).
 - **Tissue differentiation.** The highest-priority matching differentiation rule selects the cell type throughout the organism. Cells on the exterior can sample the ocean or apply force. Interior chemosensors can read body state, and the phenotype records total and exposed tissue counts separately.
 - **Per-Cell Evolvable Biophysical Traits:** Each cell's `OP_DIFF` rule (`arg_b` bits) sets its intrinsic membrane/eligibility timescale (`slow_tau`) and short-term synaptic plasticity mode (`fast_plast`: STD vs. STF), identically on every layer `0..63`.

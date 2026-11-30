@@ -1,5 +1,63 @@
 # Genesis correctness and performance audit
 
+## v70.3 material conservation
+
+The whole-ecosystem census includes terrain, sediment, all four dissolved chemicals, carried soil and chemicals, living tissue, edible objects and bound mineral. It sums the stocks in double precision before hatching, after hatching and at the end of each evolution arm. The simulation stores dissolved concentrations in half precision and sediment in single precision. Sunlight, geothermal forcing and founders’ initial ATP remain external energy inputs. The census measures dry material.
+
+The model assigns one dry-material unit to 256 cells. Each new cell uses 1/256 unit of inherited or local dissolved mineral A and 8/256 ATP for assembly. Every layer and tissue type pays the same cost. Apoptosis returns mineral, and death returns tissue as organic food. A culture regression independently exhausts mineral and ATP, observes unspent mineral and checks that apoptosis leaves the assembly energy spent. The journal distinguishes the isolated, supplied culture from the specimen’s measured surface.
+
+Food retains fractional bites. Parts, binding polymer and soil travel with a crafted object until use or decay. When a chemical transfer exceeds the precision of the dissolved field, the tile’s finite mineral bed receives the residual. The ocean settles the difference between its signed face fluxes and the measured change in packed chemicals once per tile. After 4,096 ticks in an isolated 256×256 ocean, relative mineral drift fell from −6.99×10⁻⁶ to −1.72×10⁻⁹. The ATP assay now counts gross substrate-derived energy to 1/1,048,576 ATP per feeding organism per tick. Earlier assays truncated each uptake to a hundredth of an ATP.
+
+Six 256×256 worlds compared the v70.2 GPU image and the final v70.3 code at 4,096 ticks. Each used 256 founders, Challenge 1 and one of seeds 701–703. The same inventory reader priced the older image’s tissue using the new unit. Hatching added 63.49–162.14 apparent material units in the old image. In v70.3 all six hatches balanced to eight decimal places and final drift ranged from +0.0083 to +0.0116 ppm. The older v70.2-endpoint cohort lost 3,763–4,962 units over the same interval. These are total inventory changes across stochastic worlds. [Compartment totals and seeds](../journal/runs/00000016-genesis/measurements.json)
+
+## v70.3 evolution and ablations
+
+Two 1024×1024 runs started from the same 512 archived founders in ocean 704, on Challenge 1 with 1,024 slots and rescue disabled. The recorded run used `7ca42dc`. The repeat used `dfaea00`, which publishes a newly dropped object once the next object phase places it on its tile. Concurrent GPU evolution can yield different lineages at the same seed. These runs do not isolate the biological effect of that fix. [Founder genomes](../examples/genesis-v70-founder.gen) · [Recorded endpoint](../examples/genesis-v70.3.gen)
+
+| At 100,000 ticks | Recorded run | Repeat |
+| --- | ---: | ---: |
+| Living organisms | 1,019 | 979 |
+| Natural births | 318,092 | 285,038 |
+| Deaths | 317,585 | 284,571 |
+| Maximum generation | 309 | 294 |
+| Morphologies | 119 | 81 |
+| Mean neurons at tick 1 → endpoint | 83.4 → 26.3 | 83.4 → 0.1 |
+| Dry-material change, out of 4.284 million units | +0.258 (+0.060 ppm) | +0.415 (+0.097 ppm) |
+| Random-reproduction arm confirmed extinct at tick | 2,816 | 7,680 |
+
+| Held-out condition | Recorded cohort ATP | Difference from intact | Repeat cohort ATP | Difference from intact |
+| --- | ---: | ---: | ---: | ---: |
+| Intact | 288,324.1 | reference | 337,489.0 | reference |
+| Frozen weights | 277,914.7 | −3.6% | 335,355.5 | −0.6% |
+| Apical input silenced | 280,939.2 | −2.6% | 341,664.6 | +1.2% |
+| Uniform axon delays | 292,428.1 | +1.4% | 329,379.6 | −2.4% |
+| Internal signals silenced | 273,564.0 | −5.1% | 344,614.0 | +2.1% |
+| Blind | 259,726.6 | −9.9% | 335,120.3 | −0.7% |
+| Deaf | 272,874.9 | −5.4% | 340,479.4 | +0.9% |
+| Random reproduction | no living subjects | — | no living subjects | — |
+
+The probe screened every surviving genome. One of 1,019 hatchlings from the recorded endpoint had hearing and vocal tissue. Its spoken-cue hit rate was 33.3%, with 50.0% after reversal. The repeat yielded zero eligible hatchlings among 979. Those sample sizes leave learned communication unestablished. Three 8,000-tick, 512×512 continuations from the recorded endpoint ended with 510, 461 and 511 survivors. Freezing plasticity reduced harvested ATP by 11.3%, 3.4% and 12.0% across those related populations. [Control and probe outputs](../journal/runs/00000016-genesis/measurements.json) · [Recorded run infographic](../journal/runs/00000016-genesis/infographic.webp) · [AV1 video](../journal/genesis-v70.3.mp4)
+
+## v70.3 performance and verification
+
+The complete benchmark uses 512 live founders per sample. The table shows the median of five processes per build and configuration, each taking seven 32-tick samples on the RTX PRO 2000 Blackwell Laptop GPU. The process order was interleaved. The archived genome input is fixed. Actual layer counts can change when development has to pay for tissue.
+
+| Ocean | Founder file | v70.2 ticks/s | v70.3 ticks/s | Change |
+| --- | --- | ---: | ---: | ---: |
+| 256×256 | v68 founders | 6,554 | 6,761 | +3.2% |
+| 256×256 | v70.2 endpoint | 5,970 | 6,028 | +1.0% |
+| 256×256 | v65 endpoint | 3,148 | 6,317 | +100.7% |
+| 512×512 | v68 founders | 4,881 | 5,058 | +3.6% |
+| 512×512 | v70.2 endpoint | 4,443 | 4,525 | +1.9% |
+| 512×512 | v65 endpoint | 2,662 | 4,874 | +83.0% |
+| 1024×1024 | v68 founders | 2,422 | 2,419 | −0.1% |
+| 1024×1024 | v70.2 endpoint | 2,286 | 2,290 | +0.2% |
+| 1024×1024 | v65 endpoint | 1,815 | 2,407 | +32.6% |
+
+At 1024×1024 the v65 cohort executed 3,073 active layers after the change, down from 5,926. Its brain stage dropped from 262 to 117 µs per tick. The v68 and v70.2 cohorts showed little net throughput change at that size. A separate timing experiment with the same finite-growth rules found that updating reef and storm footprints when they move, together with atomic object-tile publication, improved live throughput by 0.7–2.8% across six configurations. All 720 dense-field hashes matched across three sizes, three challenge tiers, two seeds, four sampling times and ten fields. A trial of sparse object-map clearing slowed both 256×256 cohorts, so the release retains the dense clear. A 100× gain over the measured v70.2 v68-founder baseline would allow 4.13 µs per complete tick. Its v70.3 ocean stage alone took 251 µs. The 100× live-throughput target remains open. [Individual timings and active layer counts](../journal/runs/00000016-genesis/measurements.json)
+
+The public CLI suite and GPU regressions passed. Native and driver-compiled PTX each reported 0 bytes of local memory for all 22 kernels, with 4-byte synapses and 8-byte neurons. Compute Sanitizer reported zero errors in memory, initialization and synchronization checks and zero shared-memory hazards in targeted developmental, wiring, ecology, object and weather launches. The host CLI suite also passed under AddressSanitizer and UndefinedBehaviorSanitizer. The 643-frame NVENC AV1 recording is 1280×768 in yuv420p and runs for 40.19 seconds. FFmpeg and GStreamer decoded it through the last frame. [Validation details](../journal/runs/00000016-genesis/measurements.json)
+
 ## v70.2 performance and validation
 
 On the RTX PRO 2000 Blackwell Laptop GPU, the v70.2 simulation in `c61f518` improved live 1024×1024 throughput by 10.7–18.9%. Each number below is the median of five independent processes. Each process took the median of seven 32-tick samples and restarted each sample with 512 organisms from the indicated checkpoint. The v70.1 and v70.2 processes ran in interleaved order. The smaller worlds gained 2.0–2.7% at 512×512 and measured 0.1–0.9% slower at 256×256. [Individual timings, layer counts and field fingerprints](../journal/runs/00000015-genesis/measurements.json)
@@ -124,7 +182,8 @@ make test
 ./build/genesis-world-test --fingerprint 1024 2 77
 ./axion genesis bench --metrics-only --world 1024 --pop 512 --repeats 7 --load examples/genesis-v68-founder.gen
 python3 tools/genesis_ab.py --load fresh --seeds 701,702,703 --ticks 8000 --challenge 1
-./axion genesis probe --metrics-only --load examples/genesis-v70.2.gen
+./axion genesis probe --metrics-only --load examples/genesis-v70.3.gen
+./axion genesis evolve --metrics-only --material-budget --world 256 --pop 256 --ticks 4096 --seed 701 --challenge 1 --load examples/genesis-v70-founder.gen
 ```
 
 The native GPU test enumerates every kernel in the loaded module and checks `CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES`. It also checks field conservation, occupancy visibility, stimulus lane isolation, food decay and the 64-layer source encoding. The CLI suite covers checkpoint round trips, truncated files, extinct populations, tissue fates, controls, probes, conversation and journal artifacts. Compute Sanitizer memory, initialization and synchronization checks exercised a loaded 64-organism evolution and its snapshot. These checks establish coverage of those paths, with numerical tolerance and stochastic outcomes remaining part of the model.
