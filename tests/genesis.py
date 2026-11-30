@@ -184,12 +184,19 @@ def main() -> None:
 
         # 2. Embodied Evolution + Paired Drift & Physical Lesion Controls + Checkpoint Save
         out_evo = run_axion(
-            ["genesis", "evolve", "--pop", "256", "--ticks", "600", "--seed", "77", "--controls", "--save", str(ckpt)],
+            ["genesis", "evolve", "--pop", "256", "--ticks", "600", "--seed", "77", "--controls", "--material-budget", "--save", str(ckpt)],
             jdir,
         )
         sum_lines = [parse_kv(l) for l in out_evo.splitlines() if l.startswith("genesis_summary=")]
         assert sum_lines, f"missing genesis_summary\n{out_evo}"
         s = sum_lines[-1]
+        stocks = {(row["arm"], row["genesis_material"]): row for row in
+                  map(parse_kv, (line for line in out_evo.splitlines() if line.startswith("genesis_material=")))}
+        for arm in ("select", "drift"):
+            start, hatch, end = (stocks[arm, when] for when in ("initial", "hatched", "end"))
+            assert float(start["tissue"]) == 0 and float(hatch["tissue"]) > 0, hatch
+            assert abs(float(hatch["delta"])) < 1e-5, hatch
+            assert abs(float(end["delta"])) < float(start["total"]) * 2e-7, end
         assert int(s["alive"]) >= 16, f"population collapsed: {s}"
         assert int(s["births"]) >= 20, f"expected real natural births: {s}"
         assert int(s["max_gen"]) >= 2, f"expected multi-generational evolution: {s}"

@@ -133,19 +133,21 @@ AX_FN void atomic_add_f16(u16 *addr, float val) {
 AX_FN void atomic_add_acoust(u64 *ac, u32 idx, u32 lane, float val) {
     atomic_add_f16(reinterpret_cast<u16 *>(ac + idx) + lane, val);
 }
-AX_FN void atomic_add_chem(u64 *ch, u32 idx, u32 lane, float val) {
-    atomic_add_f16(reinterpret_cast<u16 *>(ch + idx) + lane, val);
-}
+
 // Only credit the representable amount removed, even when several grazers
 // or objects take material from the same half-precision pool in one tick.
 AX_FN float take_chem(u64 *chem, u32 tile, u32 lane, float requested) {
+    if (requested <= 0.0f) return 0.0f;
     u16 *addr = reinterpret_cast<u16 *>(chem + tile) + lane;
     u16 before;
     asm volatile("ld.relaxed.gpu.global.u16 %0, [%1];" : "=h"(before) : "l"(addr) : "memory");
-    while (requested > 0.0f) {
+    for (;;) {
         float stock = f16_to_f32(before);
         if (stock <= 0.0f) break;
-        u16 after = f32_to_f16(clampf(stock - requested, 0.0f, stock));
+        u16 after;
+        float remainder = clampf(stock - requested, 0.0f, stock);
+        asm("cvt.rp.f16.f32 %0, %1;" : "=h"(after) : "f"(remainder));
+        if (stock - f16_to_f32(after) > requested) ++after;
         if (before == after) break;
         u16 observed;
         asm volatile("atom.global.cas.b16 %0, [%1], %2, %3;"
@@ -217,7 +219,7 @@ AX_FN u32 atomic_add_u32(u32 *addr, u32 val) {
 }
 AX_FN u32 atomic_add_gen_u32(u32 *addr, u32 val) {
     u32 old;
-    asm volatile("atom.add.u32 %0, [%1], %2;" : "=r"(old) : "l"(addr), "r"(val));
+    asm volatile("atom.add.u32 %0, [%1], %2;" : "=r"(old) : "l"(addr), "r"(val) : "memory");
     return old;
 }
 AX_FN u32 atomic_or_gen_u32(u32 *addr, u32 val) {
@@ -247,8 +249,68 @@ AX_FN float atomic_add_f32(float *addr, float val) {
 }
 AX_FN u32 atomic_cas_u32(u32 *addr, u32 cmp, u32 val) {
     u32 old;
-    asm volatile("atom.global.cas.b32 %0, [%1], %2, %3;" : "=r"(old) : "l"(addr), "r"(cmp), "r"(val));
+    asm volatile("atom.global.cas.b32 %0, [%1], %2, %3;" : "=r"(old) : "l"(addr), "r"(cmp), "r"(val) : "memory");
     return old;
+}
+
+// The packed field receives the representable part. The finite bed retains the rounding residual.
+AX_FN void deposit_chem(const WorldBuffers &wb, u32 tile, u32 lane, float amount) {
+    if (amount <= 0.0f) return;
+    u16 *address = reinterpret_cast<u16 *>(wb.chem + tile) + lane;
+    u16 before;
+    asm volatile("ld.relaxed.gpu.global.u16 %0, [%1];" : "=h"(before) : "l"(address) : "memory");
+    for (;;) {
+        float stock = f16_to_f32(before);
+        u16 after;
+        asm("cvt.rz.f16.f32 %0, %1;" : "=h"(after) : "f"(stock + amount));
+        // Even the intermediate fp32 sum can round up across a half boundary.
+        if (f16_to_f32(after) - stock > amount) --after;
+        if (after != before) {
+            u16 observed;
+            asm volatile("atom.global.cas.b16 %0, [%1], %2, %3;" : "=h"(observed)
+                         : "l"(address), "h"(before), "h"(after) : "memory");
+            if (observed != before) { before = observed; continue; }
+        }
+        float residual = amount - (f16_to_f32(after) - stock);
+        if (residual > 0.0f) atomic_add_f32(wb.sediment + tile, residual);
+        return;
+    }
+}
+
+inline constexpr u16 RESERVED_OBJECT_OWNER = 0xfffeu;
+
+// kind and carrier_id share a naturally aligned 32-bit word. A retired slot stays
+// reserved until the object phase, so a published tile cannot see a replacement in the same body step.
+AX_FN bool reserve_object(WorldObject &object, u16 kind) {
+    u32 expected = u32(kind) | (u32(INVALID_OBJ) << 16);
+    u32 reserved = u32(RESERVED_OBJECT_OWNER) << 16;
+    u32 observed;
+    asm volatile("atom.acquire.gpu.global.cas.b32 %0, [%1], %2, %3;" : "=r"(observed)
+                 : "l"(&object.kind), "r"(expected), "r"(reserved) : "memory");
+    return observed == expected;
+}
+
+AX_FN void publish_object(WorldObject &object, u16 kind, u16 owner = INVALID_OBJ) {
+    u32 header = u32(kind) | (u32(owner) << 16);
+    asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(&object.kind), "r"(header) : "memory");
+}
+
+AX_FN void release_object_solids(const WorldBuffers &wb, u32 tile, WorldObject &object) {
+    if (object.solid_material > 0.0f) atomic_add_f32(wb.sediment + tile, object.solid_material);
+    object.solid_material = 0.0f;
+}
+
+AX_FN bool coat_loam(u8 *surface, u32 tile, u8 material) {
+    u32 *address = reinterpret_cast<u32 *>(surface) + (tile >> 2);
+    u32 shift = (tile & 3u) * 8u, before;
+    asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(before) : "l"(address) : "memory");
+    while (u8(before >> shift) == MAT_LOAM) {
+        u32 after = (before & ~(255u << shift)) | (u32(material) << shift);
+        u32 observed = atomic_cas_u32(address, before, after);
+        if (observed == before) return true;
+        before = observed;
+    }
+    return false;
 }
 
 AX_FN float take_stock(float *addr, float requested, float reserve = 0.0f) {
@@ -257,7 +319,9 @@ AX_FN float take_stock(float *addr, float requested, float reserve = 0.0f) {
     while (requested > 0.0f) {
         float stock = __builtin_bit_cast(float, before);
         if (stock <= reserve) break;
-        float after = stock - clampf(requested, 0.0f, stock - reserve);
+        float after;
+        asm("sub.rp.f32 %0, %1, %2;" : "=f"(after) : "f"(stock), "f"(requested));
+        if (after < reserve) after = reserve;
         if (after == stock) break;
         u32 observed = atomic_cas_u32(reinterpret_cast<u32 *>(addr), before, __builtin_bit_cast(u32, after));
         if (before == observed) return stock - after;
@@ -594,7 +658,36 @@ AX_FN bool rule_matches_fast(const CARule &r, u16 tkm, u16 tk_bit, u8 st, i32 m0
 // Split into 3 composable stages with kernel-scoped shared memory structs so
 // LLVM never merges shared allocations across kernels (~6.1 KiB / ~23.8 KiB)!
 // ---------------------------------------------------------------------------
+// A warp requests only the number of actual divisions. A partial grant goes to
+// a rotating subset of the proposing lanes. Tissue and energy are reserved once per embryo.
+AX_FN bool fund_division(u32 &remaining, bool proposed, u32 phase) {
+    u32 mask = warp_ballot(proposed);
+    if (!mask) return false;
+    u32 granted = 0u;
+    if (lane_id() == 0u) {
+        u32 requested = popc_u32(mask);
+        u32 before = atomic_add_gen_u32(&remaining, 0u);
+        while (before) {
+            granted = min_u32(before, requested);
+            u32 observed;
+            asm volatile("atom.cas.b32 %0, [%1], %2, %3;" : "=r"(observed)
+                         : "l"(&remaining), "r"(before), "r"(before - granted) : "memory");
+            if (observed == before) break;
+            before = observed;
+            granted = 0u;
+        }
+    }
+    granted = warp_shfl_u32(granted, 0u);
+    if (granted == popc_u32(mask)) return proposed;
+    u32 offset = phase & 31u;
+    u32 order = __builtin_rotateright32(mask, offset);
+    u32 rank = (lane_id() - offset) & 31u;
+    return proposed && popc_u32(order & ((1u << rank) - 1u)) < granted;
+}
+
 struct GrowSmem {
+    u32 available_cells, initial_cells, lost_cells, tile;
+    float mineral_drawn;
     CARule rules[MAX_DNA_RULES];
     u64 tis[TISSUE_CELLS];
     u64 nxt[TISSUE_CELLS];
@@ -651,7 +744,7 @@ union TraceSmem {
 
 AX_FN void develop_grow_organism(const GenesisDNA &dna, BodyPhenotype &body, CreatureState &cr,
                                  TissuePool pool, bool is_maturation, DevSnapshots *snap_out, u32 dev_seed,
-                                 GrowSmem &sm, u32 &out_final_L, u64 &out_tgt_mask, bool &out_has_cones) {
+                                 const WorldBuffers &medium, GrowSmem &sm, u32 &out_final_L, u64 &out_tgt_mask, bool &out_has_cones) {
     u32 tid = tid_x();
     u32 ux = tid & 15u;
     u32 uy = tid >> 4;
@@ -687,8 +780,17 @@ AX_FN void develop_grow_organism(const GenesisDNA &dna, BodyPhenotype &body, Cre
     }
     bool bilateral = (dna.bio_params[7] >= 0);
     u32 max_layers = clamp_i32(i32(dna.max_layers_gene), 1, i32(MAX_LAYERS_PER_CREATURE));
+    if (!is_maturation && cr.layer_slabs[0] == INVALID_SLAB) return;
     sync_block();
     if (tid == 0u) {
+        u32 capacity = u32(clampf(cr.atp / CELL_ASSEMBLY_ATP, 0.0f, float(max_layers * TISSUE_CELLS)));
+        sm.tile = medium.chem ? ((u32(cr.y) & medium.mask_y) * medium.w + (u32(cr.x) & medium.mask_x)) : 0u;
+        sm.mineral_drawn = medium.chem ? take_chem(medium.chem, sm.tile, 0u, float(capacity) * CELL_MATERIAL - cr.carry_a) : 0.0f;
+        float stock;
+        asm("add.rm.f32 %0, %1, %2;" : "=f"(stock) : "f"(cr.carry_a), "f"(sm.mineral_drawn));
+        sm.initial_cells = min_u32(capacity, u32(stock / CELL_MATERIAL));
+        sm.available_cells = sm.initial_cells - u32(!is_maturation && sm.initial_cells != 0u);
+        sm.lost_cells = 0u;
         u32 n_s = 0u, n_a = 0u, n_d = 0u, n_m = 0u, n_b = 0u, n_c = 0u;
         for (u32 ri = 0; ri < n_rules; ++ri) {
             const CARule &rl = s_rules[ri];
@@ -720,7 +822,6 @@ AX_FN void develop_grow_organism(const GenesisDNA &dna, BodyPhenotype &body, Cre
     // 1. Initialize Single Zygote Seed (8, 8, layer 0) at Hatching, OR Inject Activity Morphogen on Maturation!
     if (!is_maturation) {
         u32 sl0 = cr.layer_slabs[0];
-        if (sl0 == INVALID_SLAB) return;
         if (tid == 0u) {
             for (u32 l = 1u; l < MAX_LAYERS_PER_CREATURE; ++l) cr.layer_slabs[l] = INVALID_SLAB;
             cr.num_layers = 1u;
@@ -732,7 +833,7 @@ AX_FN void develop_grow_organism(const GenesisDNA &dna, BodyPhenotype &body, Cre
             body.cones_landed = 0u;
             body.total_synapses = 0u;
         }
-        bool is_zygote = (ux == 8u && uy == 8u);
+        bool is_zygote = (ux == 8u && uy == 8u && sm.initial_cells != 0u);
         u64 zcell = is_zygote ? pack_tissue(TK_STEM, 0u, 14u, 0x0001u, 120, 0, 0, 32) : 0ull;
         pool.tissue[u64(sl0) * TISSUE_CELLS + tid] = zcell;
         pool.neurons[u64(sl0) * TISSUE_CELLS + tid] = 0ull;
@@ -974,6 +1075,14 @@ AX_FN void develop_grow_organism(const GenesisDNA &dna, BodyPhenotype &body, Cre
                 }
             }
 
+            bool birth = my_tk == TK_EMPTY && tis_kind(res) != TK_EMPTY;
+            u32 losses = warp_ballot(my_tk != TK_EMPTY && tis_kind(res) == TK_EMPTY);
+            if (losses && lane_id() == 0u) atomic_add_gen_u32(&sm.lost_cells, popc_u32(losses));
+            u32 phase = dev_seed + 13u * step + 7u * z + (tid >> 5);
+            bool funded = fund_division(sm.available_cells, birth, phase);
+            if (birth && !funded) res = 0ull;
+            wants_bud_z = wants_bud_z && tis_kind(res) != TK_EMPTY;
+
             // Left/Right spatial polarity tag (bit 8 = Left, bit 9 = Right)
             if (tis_kind(res) != TK_EMPTY) {
                 u16 lr_tag = (tis_tag(res) & ~u16(0x0300u)) | (ux < 8u ? u16(0x0100u) : (ux > 8u ? u16(0x0200u) : u16(0u)));
@@ -1020,7 +1129,7 @@ AX_FN void develop_grow_organism(const GenesisDNA &dna, BodyPhenotype &body, Cre
                         pool.layer_pos_to_c[u64(nsl) * TISSUE_CELLS + tid] = 255u;
                     }
                     u64 existing = pool.tissue[u64(nsl) * TISSUE_CELLS + tid];
-                    if (tis_kind(existing) == TK_EMPTY && wants_bud_z) {
+                    if (fund_division(sm.available_cells, tis_kind(existing) == TK_EMPTY && wants_bud_z, phase + 17u)) {
                         u64 child_z = pack_tissue(TK_STEM, bud_child_st, bud_child_bud, bud_child_tag,
                                                   i8(clamp_i32(m0, -124, 124)),
                                                   i8(clamp_i32(m1 + bud_m1_shift, -124, 124)),
@@ -1050,6 +1159,18 @@ AX_FN void develop_grow_organism(const GenesisDNA &dna, BodyPhenotype &body, Cre
             if (step > diff_start) break;
             if (step >= 5u && step + 1u < diff_start) step = diff_start - 1u; // Skip idle post-growth mitosis wait!
         }
+    }
+
+    sync_block();
+    if (tid == 0u) {
+        u32 divisions = sm.initial_cells - sm.available_cells;
+        float used = float(divisions) * CELL_MATERIAL;
+        float inherited = clampf(used, 0.0f, cr.carry_a);
+        cr.carry_a -= inherited;
+        cr.atp -= float(divisions) * CELL_ASSEMBLY_ATP;
+        float returned = (sm.mineral_drawn - (used - inherited)) + float(sm.lost_cells) * CELL_MATERIAL;
+        if (medium.chem) deposit_chem(medium, sm.tile, 0u, returned);
+        else cr.carry_a += returned;
     }
 
     // 3. Prune Empty Deep Slabs, Assign Deterministic Compact Active Indices (0..n_act-1) & Init Neurons!
@@ -1768,7 +1889,7 @@ AX_FN void develop_organism_block(const GenesisDNA &dna, BodyPhenotype &body, Cr
     u32 final_L = 0u;
     u64 tgt_mask = 0ull;
     bool has_cones = false;
-    develop_grow_organism(dna, body, cr, pool, is_maturation, snap_out, dev_seed, tsm.g, final_L, tgt_mask, has_cones);
+    develop_grow_organism(dna, body, cr, pool, is_maturation, snap_out, dev_seed, WorldBuffers{}, tsm.g, final_L, tgt_mask, has_cones);
     if (has_cones && tgt_mask != 0ull) {
         for (u32 tz = 0u; tz < final_L; ++tz) {
             if (tgt_mask & (1ull << tz))

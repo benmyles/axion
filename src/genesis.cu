@@ -118,8 +118,8 @@ KERNEL_LB(256, 1) void genesis_build_devlist(const CreatureState *creatures, u8 
 }
 
 // 4b. Stage 1: Dynamic Work-Stealing CA-GRN Body+Tissue Growth (0 B spill, ~6.6 KiB shmem, enqueues all target layers tz!)
-KERNEL_LB(256, 3) void genesis_dev_grow(const GenesisDNA *dnas, BodyPhenotype *bodies, CreatureState *creatures,
-                                        TissuePool pool, const u32 *dev_list, u32 *wire_list, u32 *dev_meta, u32 seed) {
+KERNEL_LB(256, 2) void genesis_dev_grow(const GenesisDNA *dnas, BodyPhenotype *bodies, CreatureState *creatures,
+                                        TissuePool pool, const u32 *dev_list, u32 *wire_list, u32 *dev_meta, u32 seed, WorldBuffers medium) {
     __attribute__((shared)) GrowSmem sm;
     __attribute__((shared)) u32 s_item;
     u32 total = ld_nc_u32(dev_meta);
@@ -138,7 +138,7 @@ KERNEL_LB(256, 3) void genesis_dev_grow(const GenesisDNA *dnas, BodyPhenotype *b
         u64 tgt_mask = 0ull;
         bool has_cones = false;
         develop_grow_organism(dnas[cid], bodies[cid], creatures[cid], pool, is_mat, nullptr, mix(seed ^ cid),
-                              sm, final_L, tgt_mask, has_cones);
+                              medium, sm, final_L, tgt_mask, has_cones);
         if (tid_x() == 0u && has_cones && tgt_mask != 0ull) {
             u32 n_t = popc_u32(u32(tgt_mask)) + popc_u32(u32(tgt_mask >> 32));
             u32 base = atomic_add_u32(dev_meta + 2, n_t);

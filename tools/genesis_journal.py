@@ -938,17 +938,17 @@ def genesis_plate_drawing(data, b):
         ch_sym = _gen_i(bs, "symmetry_pct", 0)
         _obs_card(
             d, 1134, 124, 1238, 408,
-            "2 · FROM ONE SINGLE SEED CELL TO A FULL MULTICELLULAR CREATURE",
-            "No Hardcoded Body Blueprint — Each Creature Grows Step-by-Step From DNA Rules",
+            "2 · TISSUE DEVELOPMENT",
+            "The same genome grown in culture and observed in the ocean",
             OBS_GOLD, f"{ch_rules} DNA rules (~1.5 KB) · {ch_sym}% symmetric",
-            "Every organism starts as 1 stem cell. Local chemical gradients trigger cell division, organs, and crawling brain wires.",
+            "The first three panels replay growth in a supplied culture. The fourth shows the living specimen at the recorded tick.",
         )
 
         stages = [
             ("step0", "1. SINGLE SEED CELL", "1 stem cell + DNA rules", OBS_EMERALD, True),
             ("step3", "2. CELL DIVISION", "Body axes & symmetry", OBS_CYAN, False),
             ("step6", "3. ORGANS BUDDING", "Tissue differentiation", OBS_VIOLET, False),
-            ("step9", "4. MATURE CREATURE", f"{ch_cells:,} cells grown" if ch_cells else "Full living body", OBS_GOLD, False),
+            ("step9", "4. LIVING SPECIMEN", f"{ch_cells:,} cells grown" if ch_cells else "Full living body", OBS_GOLD, False),
         ]
         sx_start = 1154
         sy_box = 206

@@ -96,7 +96,13 @@ void check(Session &s, u32 side, u32 tier, u32 seed, bool print_hashes) {
     for (auto kernel : kernels) {
         int local_bytes = -1;
         s.d.check(s.d.func_attr(&local_bytes, 3, kernel), "kernel local memory");
-        require(local_bytes == 0, "compiled GPU kernel uses local memory");
+        if (local_bytes != 0) {
+            Result (*function_name)(const char **, Function);
+            s.d.load(function_name, "cuFuncGetName");
+            const char *name = nullptr;
+            s.d.check(function_name(&name, kernel), "kernel name");
+            throw std::runtime_error(std::string(name) + " uses " + std::to_string(local_bytes) + " B of local memory");
+        }
     }
     for (u32 layer = 0; layer < MAX_LAYERS_PER_CREATURE; ++layer)
         for (u32 flags : {0u, 0x40u, 0x80u, 0xc0u})
@@ -117,8 +123,8 @@ void check(Session &s, u32 side, u32 tier, u32 seed, bool print_hashes) {
         field = reinterpret_cast<T *>(buffer->ptr);
         storage.push_back(std::move(buffer));
     };
-    allocate(w.source_masks, (n / 256u) * 5u); allocate(w.sources, 1); allocate(w.objects, 1); allocate(w.object_impulse, 1); allocate(w.object_impulse_next, 1);
-    s.d.check(s.d.zero(DevicePtr(w.object_impulse), 0, sizeof(float)), "clear impact");
+    allocate(w.source_masks, (n / 256u) * 5u); allocate(w.sources, 1); allocate(w.objects, 2); allocate(w.object_impulse, 2); allocate(w.object_impulse_next, 2);
+    s.d.check(s.d.zero(DevicePtr(w.object_impulse), 0, 2 * sizeof(float)), "clear impact");
     allocate(w.terrain); allocate(w.material); allocate(w.wt); allocate(w.wt_next);
     allocate(w.flow); allocate(w.flow_next); allocate(w.chem); allocate(w.chem_next);
     allocate(w.acoust_prev); allocate(w.acoust); allocate(w.light);
@@ -173,7 +179,7 @@ void check(Session &s, u32 side, u32 tier, u32 seed, bool print_hashes) {
     double water_drift = (water_mass() - initial_water) / initial_water;
     require(std::abs(water_drift) < 2e-6, "liquid plus atmospheric water changed");
     double end = mineral_mass();
-    require(std::abs(end - start) < 2e-6 * start, "ocean chemistry changed total mineral mass");
+    require(std::abs(end - start) < 2e-8 * start, "ocean chemistry changed total mineral mass");
     s.d.check(s.d.download(&occupants, DevicePtr(w.cell_occ + 17), sizeof(occupants)), "published occupancy");
     require(occupants == 3u, "ocean erased occupancy before wildlife could sense it");
     s.d.check(s.d.download(&occupants, DevicePtr(w.cell_occ_next + 17), sizeof(occupants)), "next occupancy");
@@ -181,14 +187,15 @@ void check(Session &s, u32 side, u32 tier, u32 seed, bool print_hashes) {
 
     WorldObject fuel{};
     fuel.kind = OBJ_FUEL; fuel.carrier_id = INVALID_OBJ; fuel.x = fuel.y = 10.5f;
-    fuel.age = 2001; fuel.energy = 7.6f;
+    fuel.age = 2001; fuel.energy = FOOD_ATP_PER_UNIT; fuel.solid_material = 0.375f;
     s.d.check(s.d.upload(DevicePtr(w.objects), &fuel, sizeof(fuel)), "seed food");
     DevicePtr none = 0;
     u32 population = 0, tick = 193;
     void *object_args[]{&w, &none, &none, &population, &tick, &seed, &shift};
     s.d.check(s.d.launch(objects, 1, 1, 1, 128, 1, 1, 0, nullptr, object_args, nullptr), "food decay");
     s.d.check(s.d.download(&fuel, DevicePtr(w.objects), sizeof(fuel)), "read food");
-    require(fuel.kind == OBJ_NONE && std::abs(mineral_mass() - end - 1.0) < 0.002, "food decay lost its stored nutrient");
+    require(fuel.kind == OBJ_NONE && fuel.solid_material == 0.0f && std::abs(mineral_mass() - end - 1.375) < 2e-6,
+            "decay lost organic or bound mineral stock");
 
     const u32 tile = 10u * side + 10u;
     auto read_wave = [&]() {
@@ -221,6 +228,7 @@ void check(Session &s, u32 side, u32 tier, u32 seed, bool print_hashes) {
     s.d.check(s.d.zero(DevicePtr(pool.release), 0, 10 * sizeof(float)), "reset neural release");
     BodyPhenotype glands{};
     glands.gland_power = 1.0f;
+    glands.total_cells = 1u;
     s.d.check(s.d.upload(phenotype.ptr, &glands, sizeof(glands)), "enable acoustic effectors");
     CreatureState singer{};
     singer.alive = 1; singer.hp = 100.0f; singer.atp = 20.0f; singer.body_temp = 0.5f;
@@ -229,10 +237,12 @@ void check(Session &s, u32 side, u32 tier, u32 seed, bool print_hashes) {
     singer.last_vocal_tick = tick - 1u;
     population = 1; w.max_objects = 0;
     AblationFlags abl{};
+    Temporary harvest_counter(s.d, sizeof(SimCounters));
+    s.d.check(s.d.zero(harvest_counter.ptr, 0, sizeof(SimCounters)), "reset gross ATP");
     auto run_body = [&](const CreatureState &initial) {
         s.d.check(s.d.zero(DevicePtr(w.acoust), 0, n * sizeof(u64)), "clear vocal spectrum");
         s.d.check(s.d.upload(animal.ptr, &initial, sizeof(initial)), "seed acoustic effector drive");
-        void *args[]{&genome.ptr, &phenotype.ptr, &animal.ptr, &none, &w, &pool, &none, &population, &tick, &seed, &abl};
+        void *args[]{&genome.ptr, &phenotype.ptr, &animal.ptr, &none, &w, &pool, &harvest_counter.ptr, &population, &tick, &seed, &abl};
         s.d.check(s.d.launch(body, 1, 1, 1, 32, 1, 1, 0, nullptr, args, nullptr), "body emission");
         CreatureState after{};
         s.d.check(s.d.download(&after, animal.ptr, sizeof(after)), "emission cost");
@@ -246,6 +256,47 @@ void check(Session &s, u32 side, u32 tier, u32 seed, bool print_hashes) {
     singer.mot_vocal0 = singer.mot_vocal1 = singer.mot_vocal2 = 0.0f;
     float silent = run_body(singer);
     require(read_wave() == 0u && std::abs(silent - sounding - 0.048f * 1.5f) < 0.001f, "incorrect vocal energy cost");
+
+    CreatureState grazer = singer;
+    grazer.carry_b = 0.006f;
+    run_body(grazer);
+    SimCounters counted{};
+    s.d.check(s.d.download(&counted, harvest_counter.ptr, sizeof(counted)), "fractional harvest");
+    double micro_gain = 0.08 * grazer.carry_b * FOOD_ATP_PER_UNIT;
+    require(std::abs(double(counted.harvested_quanta) / HARVEST_QUANTA_PER_ATP - micro_gain) <= 0.51 / HARVEST_QUANTA_PER_ATP,
+            "sub-cent ATP harvest was rounded away");
+
+    // A carried meal has slightly more than one bite. A later ground feeder gets its remainder.
+    w.max_objects = 1u;
+    fuel = {};
+    fuel.kind = OBJ_FUEL; fuel.carrier_id = 0u;
+    fuel.x = fuel.y = 10.5f; fuel.energy = 10.25f; fuel.solid_material = 0.125f;
+    s.d.check(s.d.upload(DevicePtr(w.objects), &fuel, sizeof(fuel)), "carried meal");
+    s.d.check(s.d.zero(DevicePtr(w.chem + tile), 0, sizeof(u64)), "isolate object food");
+    double before_meal = mineral_mass();
+    CreatureState feeder = singer;
+    feeder.carried_obj = 0u; feeder.mot_eat = 1.0f;
+    run_body(feeder);
+    s.d.check(s.d.download(&fuel, DevicePtr(w.objects), sizeof(fuel)), "uneaten fraction");
+    require(fuel.kind == OBJ_FUEL && fuel.carrier_id == INVALID_OBJ && fuel.energy == 0.25f && fuel.solid_material == 0.125f,
+            "a partial carried meal discarded food or binder");
+    u16 food_id = 1u;
+    s.d.check(s.d.upload(DevicePtr(w.tile_obj_id + tile), &food_id, sizeof(food_id)), "publish remainder");
+    feeder.carried_obj = INVALID_OBJ;
+    run_body(feeder);
+    s.d.check(s.d.download(&fuel, DevicePtr(w.objects), sizeof(fuel)), "exhausted meal");
+    require(fuel.kind == OBJ_NONE && fuel.solid_material == 0.0f && fuel.energy == 0.0f &&
+            std::abs(mineral_mass() - before_meal - 10.25 / FOOD_ATP_PER_UNIT - 0.125) < 2e-6,
+            "finishing a meal lost dry material");
+    w.max_objects = 0u;
+    double before_death = mineral_mass();
+    CreatureState dying = singer;
+    dying.hp = 0.0f; dying.carry_a = 0.125f; dying.carry_b = 0.25f; dying.carry_c = 0.0625f;
+    run_body(dying);
+    CreatureState dead{};
+    s.d.check(s.d.download(&dead, animal.ptr, sizeof(dead)), "dead organism");
+    require(dead.alive == 0u && std::abs(mineral_mass() - before_death - (0.4375 + CELL_MATERIAL)) < 2e-6,
+            "death failed to recycle funded tissue and carried stocks");
 
     u32 stride = 4, plane_cells = n;
     auto lane_address = DevicePtr(w.chem) + sizeof(u16);
@@ -307,6 +358,55 @@ void check(Session &s, u32 side, u32 tier, u32 seed, bool print_hashes) {
     require(std::abs(origin + 0.980) < 0.001 && band_one(across) == 0.0, "wave history advanced in the wrong order");
     step_fields(202u);
     require(std::abs(band_one(across) - 0.44 * origin) < 0.001, "wave history was overwritten before its neighbor read it");
+
+    // The production growth kernel in a one-layer chamber. Only supplied mineral
+    // and ATP are available. The last case destroys its one paid cell by apoptosis.
+    Function grow{};
+    s.bind(grow, "genesis_dev_grow");
+    TissuePool chamber{};
+    chamber.max_layers = 1u;
+    allocate(chamber.tissue, TISSUE_CELLS); allocate(chamber.neurons, TISSUE_CELLS);
+    allocate(chamber.spike_ring, TISSUE_CELLS); allocate(chamber.spike_ring_next, TISSUE_CELLS);
+    allocate(chamber.cell_stripe_meta, TISSUE_CELLS); allocate(chamber.layer_pos_to_c, TISSUE_CELLS);
+    allocate(chamber.layer_act_pos, TISSUE_CELLS); allocate(chamber.layer_syn_slabs, MAX_STRIPES_PER_LAYER);
+    allocate(chamber.layer_n_act, 1); allocate(chamber.layer_active, 1); allocate(chamber.layer_active_next, 1);
+    Temporary jobs(s.d, sizeof(u32)), wires(s.d, sizeof(u32)), cursor(s.d, 5 * sizeof(u32));
+    u32 job = 1u;
+    s.d.check(s.d.upload(jobs.ptr, &job, sizeof(job)), "embryo queued at slot 0");
+    void *grow_args[]{&genome.ptr, &phenotype.ptr, &animal.ptr, &chamber, &jobs.ptr, &wires.ptr, &cursor.ptr, &seed, &w};
+    GenesisDNA growth{};
+    growth.max_layers_gene = 1; growth.num_rules = 1; growth.birth_steps = 8; growth.bio_params[7] = -1;
+    auto &rule = growth.rules[0];
+    rule.match_state = 16; rule.chem_min[0] = rule.chem_min[1] = -127;
+    rule.chem_max[0] = rule.chem_max[1] = 127; rule.dir_mask = 15; rule.param0 = 7;
+    struct Supply { u32 inherited_cells; u16 dissolved_half; u32 energy_cells, expected_cells, divisions; bool apoptosis; };
+    for (Supply supply : {Supply{0, 0, 10, 0, 0, false}, {4, 0, 2, 2, 2, false}, {3, 0x2000, 8, 5, 5, false},
+                          {0, 0x2c00, 0, 0, 0, false}, {0, 0x2400, 10, 0, 1, true}}) {
+        rule.opcode = supply.apoptosis ? OP_APOPTOSIS : OP_MITOSIS;
+        CreatureState embryo{};
+        embryo.x = embryo.y = 10.5f; embryo.num_layers = 1; embryo.alive = 1;
+        embryo.carry_a = float(supply.inherited_cells) * CELL_MATERIAL;
+        embryo.atp = float(supply.energy_cells) * CELL_ASSEMBLY_ATP;
+        u64 mineral = supply.dissolved_half;
+        s.d.check(s.d.upload(DevicePtr(w.chem + tile), &mineral, sizeof(mineral)), "chamber substrate");
+        s.d.check(s.d.zero(DevicePtr(w.sediment + tile), 0, sizeof(float)), "chamber sediment");
+        s.d.check(s.d.upload(animal.ptr, &embryo, sizeof(embryo)), "chamber embryo");
+        s.d.check(s.d.upload(genome.ptr, &growth, sizeof(growth)), "chamber genome");
+        const u32 schedule[5]{1u};
+        s.d.check(s.d.upload(cursor.ptr, schedule, sizeof(schedule)), "reset development cursor");
+        s.d.check(s.d.launch(grow, 1, 1, 1, TISSUE_CELLS, 1, 1, 0, nullptr, grow_args, nullptr), "funded development");
+        BodyPhenotype tissue{};
+        float sediment{};
+        s.d.check(s.d.download(&tissue, phenotype.ptr, sizeof(tissue)), "chamber tissue");
+        s.d.check(s.d.download(&embryo, animal.ptr, sizeof(embryo)), "chamber reserves");
+        s.d.check(s.d.download(&mineral, DevicePtr(w.chem + tile), sizeof(mineral)), "remaining chamber substrate");
+        s.d.check(s.d.download(&sediment, DevicePtr(w.sediment + tile), sizeof(float)), "remaining chamber sediment");
+        u32 living = std::count_if(std::begin(tissue.surface), std::end(tissue.surface), [](u8 kind){ return kind != TK_EMPTY; });
+        require(living == supply.expected_cells && embryo.atp == (supply.energy_cells - supply.divisions) * CELL_ASSEMBLY_ATP,
+                "division exceeded material or ATP, or apoptosis refunded assembly energy");
+        require(double(living) * CELL_MATERIAL + embryo.carry_a + half_value(u16(mineral)) + sediment ==
+                supply.inherited_cells * CELL_MATERIAL + half_value(supply.dissolved_half), "chamber lost material");
+    }
 
     std::cout << "OK GPU physics: " << count << " kernels, 0 local bytes, relative mineral drift "
               << (end - start) / start << ", relative water drift " << water_drift << '\n';

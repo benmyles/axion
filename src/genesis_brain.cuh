@@ -2158,7 +2158,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
     if (cd_here > 0.36f) cr.hp -= (cd_here - 0.36f) * 10.0f * (1.0f - 0.55f * bp.armor_factor);
     if (therm_stress > 0.28f) cr.hp -= (therm_stress - 0.28f) * 8.0f * (1.0f - 0.68f * bp.armor_factor);
 
-    if (cr.hp < 100.0f && cr.atp > 16.0f && therm_stress < 0.14f && cd_here < 0.08f) {
+    if (cr.hp > 0.0f && cr.hp < 100.0f && cr.atp > 16.0f && therm_stress < 0.14f && cd_here < 0.08f) {
         cr.hp = clampf(cr.hp + 0.24f, 0.0f, 100.0f);
         cr.atp -= 0.02f;
     }
@@ -2181,14 +2181,13 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
     float max_atp = 26.0f + 1.15f * soft_mass;
     // First-order oxidation also replenishes depleted ATP reserves when food is available.
     float atp_room = max_atp > cr.atp ? max_atp - cr.atp : 0.0f;
-    float oxidized = clampf(0.08f * cr.carry_b, 0.0f, atp_room / 7.6f);
+    float oxidized = clampf(0.08f * cr.carry_b, 0.0f, atp_room / FOOD_ATP_PER_UNIT);
     cr.carry_b -= oxidized;
     float mineral_return = oxidized;
-    float metabolic_gain = oxidized * 7.6f;
+    float metabolic_gain = oxidized * FOOD_ATP_PER_UNIT;
     cr.atp += metabolic_gain;
     cr.energy_gained += metabolic_gain;
-    if (ctr && metabolic_gain >= 0.01f)
-        atomic_add_u64(&ctr->total_energy_x100, u64(metabolic_gain * 100.0f));
+    float harvested = metabolic_gain;
 
     // 3. Mass-Conserving Chemical Ingestion & Enzymatic Catalysis (ZERO Organ-Count or Vocal Cheats!)
     float eat_rate = (0.06f + 0.42f * bp.grasp_power) * motor_eff;
@@ -2198,9 +2197,9 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
         if (cb_here > 0.005f) {
             float take_b = take_chem(wb.chem, idx, 1u, eat_rate * 0.45f);
             float stored = clampf(take_b * 0.40f, 0.0f, 2.0f - cr.carry_b);
-            float gain = (take_b - stored) * 7.6f * 0.65f;
+            float gain = (take_b - stored) * FOOD_ATP_PER_UNIT * 0.65f;
             cr.atp += gain; cr.energy_gained += gain;
-            if (ctr) atomic_add_u64(&ctr->total_energy_x100, u64(gain * 100.0f));
+            harvested += gain;
             cr.carry_b += stored;
             mineral_return += take_b - stored;
             if (take_b > 0.0f) { ++cr.food_events; got_food = true; }
@@ -2210,7 +2209,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
             float stored = clampf(take_c * 0.35f, 0.0f, 2.0f - cr.carry_c);
             float gain = (take_c - stored) * 16.5f * 0.65f;
             cr.atp += gain; cr.energy_gained += gain;
-            if (ctr) atomic_add_u64(&ctr->total_energy_x100, u64(gain * 100.0f));
+            harvested += gain;
             cr.carry_c += stored;
             mineral_return += take_c - stored;
             if (take_c > 0.0f) { ++cr.food_events; got_food = true; }
@@ -2228,7 +2227,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
     if (bp.gland_power > 0.1f && cr.mot_catalyze > 0.22f && cr.carry_a > 0.05f && cr.carry_b > 0.05f) {
         // Real anabolic thermodynamics: synthesizing structural/catalytic polymer C from A + B yields
         // precious carry_c (for polymer walls, composite tool bonding & food caches), NOT free microbe ATP!
-        constexpr float polymer_cost = 1.35f * 16.5f - 7.6f;
+        constexpr float polymer_cost = 1.35f * 16.5f - FOOD_ATP_PER_UNIT;
         float react_amt = clampf(bp.gland_power * 0.16f * (0.6f + env_temp) * motor_eff, 0.0f,
                                  cr.carry_a < cr.carry_b ? cr.carry_a : cr.carry_b);
         react_amt = clampf(react_amt, 0.0f, (2.0f - cr.carry_c) / 1.35f);
@@ -2263,43 +2262,43 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                     bool has_sharp = (cr.carried_obj != INVALID_OBJ && cr.carried_obj < wb.max_objects &&
                                       wb.objects[cr.carried_obj].sharpness > 80u);
                     bool can_catch = (cur_spd >= 0.20f) || has_sharp || (prey_spd2 < 0.06f);
-                    u32 expect = u32(OBJ_PREY) | (u32(INVALID_OBJ) << 16);
-                    u32 want_n = u32(OBJ_NONE) | (u32(INVALID_OBJ) << 16);
-                    if (can_catch && atomic_cas_u32(reinterpret_cast<u32 *>(&ob.kind), expect, want_n) == expect) {
+                    if (can_catch && reserve_object(ob, OBJ_PREY)) {
                         // The same water column and season determine reef chemistry and prey toxicity.
                         u32 bloom_phase = bloom_phase_at(wb, u32(ob.x) & MX, u32(ob.y) & MY);
                         bool prey_is_warm = ((ob.flags & 8u) == 0u);
                         bool prey_edible = (wb.challenge_tier == 0u) || (prey_is_warm == (bloom_phase == 0u));
                         if (prey_edible) {
-                            mineral_return += ob.energy / 7.6f;
+                            mineral_return += ob.energy / FOOD_ATP_PER_UNIT;
                             float gain = ob.energy * 0.65f;
                             cr.atp += gain; cr.energy_gained += gain;
                             ++cr.food_events;
-                            if (ctr) {
-                                atomic_add_u64(&ctr->total_energy_x100, u64(gain * 100.0f));
-                                atomic_add_u32(&ctr->total_prey_caught, 1u);
-                            }
+                            harvested += gain;
+                            if (ctr) atomic_add_u32(&ctr->total_prey_caught, 1u);
                         } else {
                             // Contact with a toxic morph damages tissue and releases dissolved toxin.
                             float dmg = 34.0f * (1.0f - 0.25f * bp.armor_factor);
                             cr.hp -= dmg;
                             cr.atp -= 10.0f;
-                            atomic_add_chem(wb.chem, idx, 3u, ob.energy / 7.6f);
+                            deposit_chem(wb, idx, 3u, ob.energy / FOOD_ATP_PER_UNIT);
                         }
+                        ob.energy = 0.0f;
+                        release_object_solids(wb, idx, ob);
                     }
-                } else if (!from_spear && (ob.kind == OBJ_FUEL || ob.kind == OBJ_CACHE) && cr.mot_eat > 0.15f && ob.energy > 0.5f) {
-                    float bite_e = clampf(ob.energy, 0.0f, 10.0f);
-                    float consumed = take_stock(&ob.energy, bite_e);
-                    if (consumed > 0.0f) {
-                        mineral_return += consumed / 7.6f;
+                } else if (!from_spear && (ob.kind == OBJ_FUEL || ob.kind == OBJ_CACHE) && cr.mot_eat > 0.15f) {
+                    u16 kind = ob.kind;
+                    if ((kind == OBJ_FUEL || kind == OBJ_CACHE) && reserve_object(ob, kind)) {
+                        float consumed = clampf(ob.energy, 0.0f, 10.0f);
+                        ob.energy -= consumed;
+                        mineral_return += consumed / FOOD_ATP_PER_UNIT;
                         float gain = consumed * 0.65f;
                         cr.atp += gain; cr.energy_gained += gain;
-                        if (ctr) {
-                            atomic_add_u64(&ctr->total_energy_x100, u64(gain * 100.0f));
-                            if ((ob.flags & 4u) || ob.kind == OBJ_CACHE) atomic_add_u32(&ctr->total_cached_feasts, 1u);
+                        if (consumed > 0.0f) {
+                            ++cr.food_events;
+                            harvested += gain;
+                            if (ctr && ((ob.flags & 4u) || kind == OBJ_CACHE)) atomic_add_u32(&ctr->total_cached_feasts, 1u);
                         }
-                        ++cr.food_events;
-                        if (ob.energy == 0.0f) ob.kind = OBJ_NONE;
+                        if (ob.energy > 0.0f) publish_object(ob, kind);
+                        else release_object_solids(wb, idx, ob);
                     }
                 } else if ((ob.kind == OBJ_MEGAPOD || (ob.kind == OBJ_POD && cr.carried_obj != INVALID_OBJ)) &&
                            bp.grasp_power > 0.16f && (cr.mot_build > 0.26f || cr.mot_dig > 0.26f)) {
@@ -2353,7 +2352,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                         cr.atp -= 7.5f * wall_cov;
                         float food = clampf(0.15f * wall_cov, 0.0f, cr.carry_b);
                         cr.carry_b -= food;
-                        atomic_add_f32(&ob.energy, food * 7.6f);
+                        atomic_add_f32(&ob.energy, food * FOOD_ATP_PER_UNIT);
                         atomic_add_acoust(wb.acoust, idx, 0u, 1.45f); // Physical predator strike shockwave audible across SOFAR water!
                         if (cr.hp <= 0.0f && ctr) atomic_add_u32(&ctr->total_apex_deaths, 1u);
                     }
@@ -2378,13 +2377,16 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
             } else if (ob.kind == OBJ_FUEL && cr.mot_eat > 0.15f) {
                 float take = clampf(ob.energy, 0.0f, 10.0f);
                 ob.energy -= take;
-                mineral_return += take / 7.6f;
+                mineral_return += take / FOOD_ATP_PER_UNIT;
                 float gain = take * 0.65f;
                 cr.atp += gain; cr.energy_gained += gain;
-                if (ctr) atomic_add_u64(&ctr->total_energy_x100, u64(gain * 100.0f));
-                ++cr.food_events;
-                ob.carrier_id = INVALID_OBJ;
-                if (ob.energy <= 0.5f) { ob.kind = OBJ_NONE; ob.flags = 0u; }
+                harvested += gain;
+                if (take > 0.0f) ++cr.food_events;
+                if (ob.energy > 0.0f) publish_object(ob, OBJ_FUEL);
+                else {
+                    release_object_solids(wb, idx, ob);
+                    publish_object(ob, OBJ_NONE, RESERVED_OBJECT_OWNER);
+                }
                 cr.carried_obj = INVALID_OBJ;
             } else if (cr.mot_build > 0.35f) {
                 u8 fm = wb.material[fidx];
@@ -2417,9 +2419,9 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                     atomic_add_acoust(wb.acoust, fidx, 0u, 0.95f);
                 } else if (is_tool_obj && on_stone_anvil && ob.bond_count < 3u) {
                     WorldObject &part_b = wb.objects[f_oid - 1u];
-                    u32 expect_b = u32(f_kind) | (u32(INVALID_OBJ) << 16);
-                    u32 want_b = u32(OBJ_NONE) | (u32(INVALID_OBJ) << 16);
-                    if (atomic_cas_u32(reinterpret_cast<u32 *>(&part_b.kind), expect_b, want_b) == expect_b) {
+                    if (reserve_object(part_b, f_kind)) {
+                        ob.solid_material += part_b.solid_material;
+                        part_b.solid_material = 0.0f;
                         ob.kind = OBJ_COMPOSITE;
                         ob.hardness = u8(min_u32(255u, u32(ob.hardness) + (u32(part_b.hardness) >> 1) + 25u));
                         ob.sharpness = u8(min_u32(255u, u32(ob.sharpness) + (u32(part_b.sharpness) >> 1) + 45u));
@@ -2432,6 +2434,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                     }
                 } else if (is_tool_obj && ob.bond_count == 0u && cr.carry_c > 0.14f && cr.mot_catalyze > 0.25f) {
                     cr.carry_c -= 0.12f;
+                    ob.solid_material += 0.12f;
                     ob.kind = OBJ_COMPOSITE;
                     ob.hardness = u8(min_u32(255u, u32(ob.hardness) + 45u));
                     ob.sharpness = u8(min_u32(255u, u32(ob.sharpness) + 55u));
@@ -2445,6 +2448,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                     ob.trigger_mode = 1u;
                     ob.buoyancy = 210u;
                     cr.carry_c -= 0.12f;
+                    ob.solid_material += 0.12f;
                     ob.signal_band = u8(((u32(ob.hardness) + u32(ob.sharpness)) * 3u) >> 9);
                     ob.creator_lin = cr.lineage_id;
                     ob.age = 0u;
@@ -2456,6 +2460,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                     if (ctr) atomic_add_u32(&ctr->total_beacons, 1u);
                 } else if ((ob.kind == OBJ_SHARD || ob.kind == OBJ_COMPOSITE) && cr.carry_soil > 0.10f && cr.mot_dig > 0.25f) {
                     cr.carry_soil -= 0.10f;
+                    ob.solid_material += 0.10f;
                     ob.kind = OBJ_TRAP;
                     ob.trigger_mode = 2u;
                     ob.buoyancy = 20u;
@@ -2468,12 +2473,15 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                     ob.y = float(i32(cr.y + st * 1.2f + HF * 2.0f) & i32(MY)) + 0.5f;
                     cr.carried_obj = INVALID_OBJ;
                 } else if (ob.kind == OBJ_FUEL && (cr.carry_soil > 0.08f || near_wall)) {
-                    if (cr.carry_soil > 0.08f) cr.carry_soil -= 0.08f;
+                    if (cr.carry_soil > 0.08f) {
+                        cr.carry_soil -= 0.08f;
+                        ob.solid_material += 0.08f;
+                    }
                     ob.kind = OBJ_CACHE;
                     ob.trigger_mode = 3u;
                     ob.buoyancy = 20u;
-                    float deposit = clampf((120.0f - ob.energy) / 7.6f, 0.0f, cr.carry_b);
-                    ob.energy += deposit * 7.6f;
+                    float deposit = clampf((120.0f - ob.energy) / FOOD_ATP_PER_UNIT, 0.0f, cr.carry_b);
+                    ob.energy += deposit * FOOD_ATP_PER_UNIT;
                     cr.carry_b -= deposit;
                     ob.creator_lin = cr.lineage_id;
                     ob.age = 0u;
@@ -2508,7 +2516,12 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
         }
     }
 
-    if (mineral_return > 0.0f) atomic_add_chem(wb.chem, idx, 0u, mineral_return);
+    if (ctr && harvested > 0.0f) {
+        u64 quanta;
+        asm("cvt.rni.u64.f32 %0, %1;" : "=l"(quanta) : "f"(harvested * float(HARVEST_QUANTA_PER_ATP)));
+        atomic_add_u64(&ctr->harvested_quanta, quanta);
+    }
+    if (mineral_return > 0.0f) deposit_chem(wb, idx, 0u, mineral_return);
 
     // 6. Terrain Engineering: Quarrying Ore, Chipping Tools & Building Polymer Dams/Kilns/Shelters!
     if (bp.grasp_power > 0.1f && cr.mot_dig > 0.38f && cr.carry_soil < 1.5f) {
@@ -2532,13 +2545,13 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                     u32 oi = stone_base + (sr % (wb.max_objects - stone_base));
                     bool make_shard = ((sr & 4u) != 0u);
                     u16 new_k = make_shard ? u16(OBJ_SHARD) : u16(OBJ_STONE);
-                    u32 expect = u32(OBJ_NONE) | (u32(INVALID_OBJ) << 16);
-                    u32 want_s = u32(new_k) | (u32(INVALID_OBJ) << 16);
-                    if (atomic_cas_u32(reinterpret_cast<u32 *>(&wb.objects[oi].kind), expect, want_s) == expect) {
+                    if (dig_amt > 0.0f && reserve_object(wb.objects[oi], OBJ_NONE)) {
                         WorldObject &no = wb.objects[oi];
                         no.x = cr.x; no.y = cr.y;
                         no.vx = 0.0f; no.vy = 0.0f;
                         no.energy = 0.0f; no.integrity = 1.0f;
+                        no.solid_material = clampf(dig_amt, 0.0f, 0.0625f);
+                        dig_amt -= no.solid_material;
                         no.age = 0u; no.flags = 1u;
                         no.hardness = make_shard ? 95u : 115u;
                         no.thermal_cond = 185u;
@@ -2546,6 +2559,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                         no.sharpness = make_shard ? 145u : 60u;
                         no.bond_count = 0u; no.trigger_mode = 0u; no.signal_band = 0u;
                         no.creator_lin = cr.lineage_id;
+                        publish_object(no, new_k);
                         if (ctr) atomic_add_u32(&ctr->total_stones_made, 1u);
                     }
                 }
@@ -2561,12 +2575,12 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
         if (dep > cr.carry_soil) dep = cr.carry_soil;
         atomic_add_f32(&wb.terrain[fidx], dep);
         cr.carry_soil -= dep;
-        if (cr.carry_c > 0.15f && wb.terrain[fidx] > 2.3f && wb.material[fidx] == MAT_LOAM) {
-            wb.material[fidx] = MAT_POLYMER;
+        if (cr.carry_c > 0.15f && wb.terrain[fidx] > 2.3f && coat_loam(wb.material, fidx, MAT_POLYMER)) {
             cr.carry_c -= 0.12f;
-        } else if (cr.carry_a > 0.35f && wb.material[fidx] == MAT_LOAM && f16_to_f32(u16(wb.wt[fidx] & 0xffffu)) > 0.25f) {
-            wb.material[fidx] = MAT_CATALYST;
+            atomic_add_f32(wb.terrain + fidx, 0.12f);
+        } else if (cr.carry_a > 0.35f && ld_water(wb.wt, fidx) > 0.25f && coat_loam(wb.material, fidx, MAT_CATALYST)) {
             cr.carry_a -= 0.30f;
+            atomic_add_f32(wb.terrain + fidx, 0.30f);
         }
         cr.atp -= 0.015f;
         ++cr.tiles_built;
@@ -2617,7 +2631,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
         if ((dna.bio_params[8] & 1) == 0) {
             float secreted = clampf(0.14f * bp.gland_power, 0.0f, cr.carry_a);
             cr.carry_a -= secreted;
-            atomic_add_chem(wb.chem, bidx, 3u, secreted);
+            deposit_chem(wb, bidx, 3u, secreted);
         }
         else atomic_add_f16(&wb.light[bidx], 0.55f * bp.gland_power);
         cr.atp -= 0.005f;
@@ -2663,7 +2677,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
 
     // 10. Natural Death, 100% Biomass Recycling (Chemicals + Edible OBJ_FUEL Carcass!) & Slab Reclamation!
     constexpr u32 MAX_AGE = 4800u;
-    if (cr.atp <= 0.0f || cr.hp <= 0.0f || cr.age >= MAX_AGE) {
+    if (bp.total_cells == 0u || cr.atp <= 0.0f || cr.hp <= 0.0f || cr.age >= MAX_AGE) {
         atomic_exch_u32(&cr.alive, 2u);
         cr.carried_obj = INVALID_OBJ;
         u32 nl_free = min_u32(u32(cr.num_layers), MAX_LAYERS_PER_CREATURE);
@@ -2686,32 +2700,32 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
         cr.num_layers = 0u;
 
         // Stored food can become a carcass or return to the water. ATP is energy.
-        float carcass_food = cr.carry_b;
-        atomic_add_chem(wb.chem, idx, 0u, cr.carry_a);
-        atomic_add_chem(wb.chem, idx, 2u, cr.carry_c);
+        float carcass_food = cr.carry_b + float(bp.total_cells) * CELL_MATERIAL;
+        deposit_chem(wb, idx, 0u, cr.carry_a);
+        deposit_chem(wb, idx, 2u, cr.carry_c);
         atomic_add_f32(&wb.terrain[idx], cr.carry_soil);
         if (carcass_food > 0.0f && wb.objects && wb.max_objects > 0u && cr.age >= 120u && bp.mass >= 4.0f) {
             u32 s_pod = (wb.max_objects * 7u) >> 5;
             if (s_pod > 0u) {
                 u32 sr = mix(seed ^ tick ^ (cid * 4099u));
                 u32 oi = sr % s_pod;
-                u32 expect = u32(OBJ_NONE) | (u32(INVALID_OBJ) << 16);
-                u32 want_f = u32(OBJ_FUEL) | (u32(INVALID_OBJ) << 16);
-                if (atomic_cas_u32(reinterpret_cast<u32 *>(&wb.objects[oi].kind), expect, want_f) == expect) {
+                if (reserve_object(wb.objects[oi], OBJ_NONE)) {
                     WorldObject &carc = wb.objects[oi];
                     carc.x = cr.x; carc.y = cr.y;
                     carc.vx = 0.0f; carc.vy = 0.0f;
-                    carc.energy = carcass_food * 7.6f;
+                    carc.solid_material = 0.0f;
+                    carc.energy = carcass_food * FOOD_ATP_PER_UNIT;
                     carcass_food = 0.0f;
                     carc.integrity = 0.0f;
                     carc.age = 0u;
                     carc.flags = 1u;
                     carc.hardness = 30u; carc.thermal_cond = 90u; carc.buoyancy = 90u; carc.sharpness = 0u;
                     carc.bond_count = 0u; carc.trigger_mode = 0u; carc.signal_band = 0u; carc.creator_lin = cr.lineage_id;
+                    publish_object(carc, OBJ_FUEL);
                 }
             }
         }
-        atomic_add_chem(wb.chem, idx, 1u, carcass_food);
+        deposit_chem(wb, idx, 1u, carcass_food);
         if (ctr) atomic_add_u32(&ctr->deaths, 1u);
         membar_gl();
         atomic_exch_u32(&cr.alive, 0u);

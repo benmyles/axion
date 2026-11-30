@@ -38,6 +38,11 @@ inline constexpr u32 WORLD_CELLS = WORLD_W * WORLD_H;
 inline constexpr u32 TISSUE_W = 16;
 inline constexpr u32 TISSUE_H = 16;
 inline constexpr u32 TISSUE_CELLS = TISSUE_W * TISSUE_H; // 256 unified somatic+neural cells / layer
+// One full tissue sheet contains one dry-material unit; B stores 7.6 ATP per unit.
+inline constexpr float CELL_MATERIAL = 1.0f / float(TISSUE_CELLS);
+inline constexpr float CELL_ASSEMBLY_ATP = 8.0f * CELL_MATERIAL;
+inline constexpr float FOOD_ATP_PER_UNIT = 7.6f;
+inline constexpr u32 HARVEST_QUANTA_PER_ATP = 1u << 20;
 inline constexpr u32 MAX_LAYERS_PER_CREATURE = 64;       // Up to 16,384 unified cells / neurons per organism!
 inline constexpr u32 MAX_STRIPES_PER_LAYER = 12;         // Up to 12 x 16 = 192 variable fan-in synapses / neuron (3.15M syn/org)!
 inline constexpr u32 SYN_PER_STRIPE = 16;
@@ -87,7 +92,7 @@ struct alignas(16) WorldObject {
     u8 signal_band;   // Acoustic resonance band (0..2)
     u8 _pad_obj;
     u32 creator_lin;  // Lineage ID of crafter (enables cross-generational artifact telemetry!)
-    u32 _pad_obj2;
+    float solid_material; // Mineral and binder carried by this physical object
 };
 static_assert(sizeof(WorldObject) == 48);
 
@@ -427,7 +432,7 @@ struct SimCounters {
     u32 vocal_ctx[3][4];      // Passive 3-Band Shannon MI table: [band 0|1|2][0:food/pod/prey, 1:apex/combat, 2:storm/toxin, 3:open]
     u64 total_spikes;
     u64 total_edits;
-    u64 total_energy_x100;  // Strictly honest primary + catalytic + pod + prey + apex trophy ATP harvested!
+    u64 harvested_quanta;   // Gross substrate ATP, accumulated once per feeding organism per tick.
 };
 
 // Unified 16x16 Body+Brain Developmental Snapshots (Zygote -> Embryo -> Juvenile -> Adult!)

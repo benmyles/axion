@@ -72,6 +72,9 @@ AX_FN void world_init_cell(WorldBuffers wb, u32 x, u32 y, u32 seed, u32 shift_ch
     wb.cell_occ_next[idx] = 0u;
     wb.tile_occ_id_next[idx] = 0u;
     wb.tile_obj_id_next[idx] = 0u;
+    if (idx < 128u) wb.sources->reefs[idx] = ~0u;
+    if (idx < 24u) wb.sources->storms[idx] = ~0u;
+    if (idx < (wb.w * wb.h / 256u) * 5u) wb.source_masks[idx] = 0u;
     wb.sediment[idx] = h;
     wb.vapor[idx] = 0.0f;
 }
@@ -102,16 +105,29 @@ AX_FN void world_sources(WorldBuffers wb, u32 tick, u32 shift_chem, u32 seed) {
     u32 n_reefs = (challenge_tier == 0u && wb.num_reefs == 0u) ? 0u : min_u32(wb.num_reefs ? wb.num_reefs : 16u, 128u);
     u32 n_storms = (challenge_tier == 0u) ? 0u : min_u32(wb.num_storms ? wb.num_storms : 3u, 24u);
     const u32 tiles = wb.w >> 4;
-    for (u32 i = flat; i < tiles * tiles * 5u; i += ntid_x()) wb.source_masks[i] = 0u;
-    sync_block();
-    auto mark_tiles = [&](u32 x, u32 y, i32 radius, u32 word, u32 bit) {
-        for (i32 ty = (i32(y) - radius) >> 4; ty <= (i32(y) + radius) >> 4; ++ty) {
-            for (i32 tx = (i32(x) - radius) >> 4; tx <= (i32(x) + radius) >> 4; ++tx) {
-                u32 tile = (u32(ty) & (tiles - 1u)) * tiles + (u32(tx) & (tiles - 1u));
-                atomic_or_u32(wb.source_masks + tile * 5u + word, 1u << bit);
+    // Each source owns one bit per tile. Most retain their coordinates across
+    // ticks, even when their intensity or season changes.
+    auto update_source = [&](u32 &previous, u32 next, i32 radius, u32 word, u32 bit) {
+        u32 old = previous;
+        if (old == next) return;
+        previous = next;
+        if (old != ~0u && next != ~0u && ((old ^ next) & 0xfffffu) == 0u) return;
+        auto mark = [&](u32 packed, bool present) {
+            if (packed == ~0u) return;
+            i32 x = i32(packed & 1023u), y = i32((packed >> 10u) & 1023u);
+            for (i32 ty = (y - radius) >> 4; ty <= (y + radius) >> 4; ++ty) {
+                for (i32 tx = (x - radius) >> 4; tx <= (x + radius) >> 4; ++tx) {
+                    u32 tile = (u32(ty) & (tiles - 1u)) * tiles + (u32(tx) & (tiles - 1u));
+                    u32 *mask = wb.source_masks + tile * 5u + word;
+                    if (present) atomic_or_u32(mask, 1u << bit);
+                    else atomic_and_u32(mask, ~(1u << bit));
+                }
             }
-        }
+        };
+        mark(old, false);
+        mark(next, true);
     };
+    u32 reef = ~0u, storm = ~0u;
     if (flat < n_reefs) {
         u32 rf = flat;
         u32 reef_epoch = (tick + rf * 59u) / 300u; // Nomadic upwelling blooms migrate every 300t -> defeats reef camping!
@@ -121,11 +137,9 @@ AX_FN void world_sources(WorldBuffers wb, u32 tick, u32 shift_chem, u32 seed) {
         u32 r_cyc = (tick + rf * 59u) % 150u;
         u32 r_flags = (r_cyc < 36u ? 1u : 0u) | ((r_cyc >= 60u && r_cyc < 138u) ? 2u : 0u) |
                       (((rf & 1u) == 0u) ? 4u : 0u) | ((((rf & 1u) == 0u) == (r_phase == 0u)) ? 8u : 0u);
-        wb.sources->reefs[flat] = rx | (ry << 10) | (r_flags << 20);
-        mark_tiles(rx, ry, 15, rf >> 5, rf & 31u);
+        reef = rx | (ry << 10) | (r_flags << 20);
     }
     if (flat < n_storms) {
-        wb.sources->storms[flat] = 0u;
         u32 sc = flat;
         u32 storm_period = (challenge_tier >= 2u) ? 155u : 210u;
         u32 t_off = tick + sc * (storm_period / max_u32(1u, n_storms));
@@ -136,11 +150,12 @@ AX_FN void world_sources(WorldBuffers wb, u32 tick, u32 shift_chem, u32 seed) {
             if (mode) {
                 u32 sx_e = mix(seed + storm_id * 7919u + sc * 5113u + (shift_chem ? 13107u : 0u)) & MX;
                 u32 sy_e = mix(seed + storm_id * 104729u + sc * 9127u + 313u + (shift_chem ? 2999u : 0u)) & MY;
-                wb.sources->storms[sc] = sx_e | (sy_e << 10) | (mode << 20);
-                mark_tiles(sx_e, sy_e, 35, 4u, sc);
+                storm = sx_e | (sy_e << 10) | (mode << 20);
             }
         }
     }
+    if (flat < 128u) update_source(wb.sources->reefs[flat], reef, 15, flat >> 5, flat & 31u);
+    if (flat < 24u) update_source(wb.sources->storms[flat], storm, 35, 4u, flat);
     if (flat != 0u) return;
     bool polar_winter = false;
     bool chaot_heat = false;
@@ -340,21 +355,22 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick) {
     float face_r = 0.05f * (vx_old + f16_to_f32(u16(s_flow[sy][sx + 1u])));
     float face_u = 0.05f * (vy_old + f16_to_f32(u16(s_flow[sy - 1u][sx] >> 16)));
     float face_d = 0.05f * (vy_old + f16_to_f32(u16(s_flow[sy + 1u][sx] >> 16)));
-    auto advect_diff = [&](u32 lane, float diff_k, bool blocked) __attribute__((always_inline)) -> float {
+    auto net_flux = [&](u32 lane, float diff_k, bool blocked) __attribute__((always_inline)) -> float {
         float c0 = h4_lane(ch_c, lane);
-        if (blocked && mat == MAT_POLYMER) return c0;
+        if (blocked && mat == MAT_POLYMER) return 0.0f;
         auto flux = [&](u64 neighbor, float inward, bool wall) __attribute__((always_inline)) -> float {
             float cn = h4_lane(neighbor, lane);
             return blocked && wall ? 0.0f : diff_k * (cn - c0) + inward * (inward >= 0.0f ? cn : c0);
         };
-        return c0 + flux(ch_L, face_l, pL) + flux(ch_R, -face_r, pR)
-                  + flux(ch_U, face_u, pU) + flux(ch_D, -face_d, pD);
+        return (flux(ch_L, face_l, pL) + flux(ch_R, -face_r, pR))
+             + (flux(ch_U, face_u, pU) + flux(ch_D, -face_d, pD));
     };
 
-    float ca = advect_diff(0u, 0.08f, false);
-    float cb = advect_diff(1u, 0.07f, true); // Built polymer dams physically trap drifting nutrient B (fish-weir physics!)
-    float cc = advect_diff(2u, 0.05f, true); // Built polymer dams physically pool catalytic C upstream!
-    float cd = advect_diff(3u, 0.18f, true); // Built polymer shelters physically shield from acid plumes!
+    float fa = net_flux(0u, 0.08f, false), fb = net_flux(1u, 0.07f, true);
+    float fc = net_flux(2u, 0.05f, true), fd = net_flux(3u, 0.18f, true);
+    float transported = (fa + fb) + (fc + fd);
+    float ca = h4_lane(ch_c, 0u) + fa, cb = h4_lane(ch_c, 1u) + fb;
+    float cc = h4_lane(ch_c, 2u) + fc, cd = h4_lane(ch_c, 3u) + fd;
 
     // 256x256..1024x1024 Multi-Biome Archipelago Ecology (True Closed-Mass Mineral -> Nutrient Cycle!):
     float weathering = mat == MAT_ORE && ca < 1.35f ? 0.032f : (mat == MAT_VENT && ca < 1.10f ? 0.015f : 0.0f);
@@ -412,7 +428,6 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick) {
     float sediment = wb.sediment[idx];
     float dissolving = in_reef && ca < 1.35f ? 0.095f * win_reef : (is_shelf && ca < 0.72f ? 0.0125f * win_shelf : 0.0f);
     float released = clampf(dissolving + weathering, 0.0f, sediment);
-    sediment -= released;
     ca += released;
     float reef_base = (challenge_tier >= 2u) ? (reef_ripe ? 0.60f : 0.26f) : (reef_ripe ? 0.56f : 0.24f);
     float reef_pk = reef_base * win_reef;
@@ -468,22 +483,25 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick) {
     cb -= loss_b; cc -= loss_c; cd -= loss_d;
     ca += loss_b + loss_c + loss_d;
 
-    // Precipitate overflow and return fp16 quantization residuals to the bed.
-    // Positive concentrations round down so every tile's bed stays nonnegative.
-    auto dissolved = [&](float amount) __attribute__((always_inline)) -> u16 {
+    // Reactions redistribute material inside this tile. Only the signed face
+    // fluxes change its total. Settle the measured change in dissolved stocks
+    // once, avoiding four biased small additions to a much larger bed.
+    auto dissolved = [](float amount) __attribute__((always_inline)) -> u16 {
         u16 bits;
         float capped = clampf(amount, 0.0f, 2.0f);
         asm("cvt.rz.f16.f32 %0, %1;" : "=h"(bits) : "f"(capped));
-        sediment += amount - f16_to_f32(bits);
         return bits;
     };
     u16 ha = dissolved(ca), hb = dissolved(cb), hc = dissolved(cc), hd = dissolved(cd);
+    float ab = (h4_lane(ch_c, 0u) - f16_to_f32(ha)) + (h4_lane(ch_c, 1u) - f16_to_f32(hb));
+    float cd_change = (h4_lane(ch_c, 2u) - f16_to_f32(hc)) + (h4_lane(ch_c, 3u) - f16_to_f32(hd));
+    float bed = sediment + (transported + (ab + cd_change));
     u16 liquid;
     asm("cvt.rz.f16.f32 %0, %1;" : "=h"(liquid) : "f"(w_new));
     wb.vapor[idx] = vapor + (w_new - f16_to_f32(liquid));
     wb.wt_next[idx] = u32(liquid) | (u32(f32_to_f16(t_out)) << 16);
     wb.chem_next[idx] = u64(ha) | (u64(hb) << 16) | (u64(hc) << 32) | (u64(hd) << 48);
-    wb.sediment[idx] = sediment;
+    wb.sediment[idx] = bed > 0.0f ? bed : 0.0f;
 
     // 6. Pure Physical 2D Damped Acoustic Wave Equations (4 Packed fp16 Wavefields: p, v0, v1, v2 — ZERO Semantic Scripts!)
     u64 ac_next = 0ull;
@@ -521,7 +539,6 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick) {
         ac_next = pack_h4(ap_next, av0_next, av1_next, av2_next);
     }
     wb.acoust_prev[idx] = ac_next;
-
     wb.tile_obj_id_next[idx] = 0u;
 }
 
@@ -556,6 +573,7 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
     }
 
     if (ob.kind == OBJ_NONE) {
+        ob.solid_material = 0.0f;
         if (ob.carrier_id != INVALID_OBJ) ob.carrier_id = INVALID_OBJ; // Ensure freshly zeroed slots match CAS!
         if (oid < s_pod && ((tick + oid * 17u) & 63u) == 0u) {
             u32 r = mix(seed ^ (tick * 0x9e3779b9u) ^ (oid * 0x85ebca6bu));
@@ -570,7 +588,7 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
             if (ld_temp(wb.wt, pidx) < 0.56f && wb.material[pidx] != MAT_VENT && wb.material[pidx] != MAT_CATALYST) {
                 ob.x = float(px) + 0.5f; ob.y = float(py) + 0.5f;
                 ob.vx = 0.0f; ob.vy = 0.0f;
-                ob.energy = 7.6f * take_chem(wb.chem, pidx, 1u, 0.25f);
+                ob.energy = FOOD_ATP_PER_UNIT * take_chem(wb.chem, pidx, 1u, 0.25f);
                 if (ob.energy <= 0.0f) return;
                 ob.kind = OBJ_POD;
                 ob.integrity = 1.65f;
@@ -604,7 +622,7 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
             if (biome_ok && pt_m < 0.56f && wb.material[pidx] != MAT_VENT && wb.material[pidx] != MAT_CATALYST) {
                 ob.x = float(px) + 0.5f; ob.y = float(py) + 0.5f;
                 ob.vx = 0.0f; ob.vy = 0.0f;
-                ob.energy = 7.6f * take_chem(wb.chem, pidx, 1u, 0.25f);
+                ob.energy = FOOD_ATP_PER_UNIT * take_chem(wb.chem, pidx, 1u, 0.25f);
                 if (ob.energy <= 0.0f) return;
                 ob.kind = OBJ_MEGAPOD;
                 ob.integrity = 3.60f;
@@ -622,7 +640,7 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
             if (ld_water(wb.wt, pidx) > 0.30f && ld_chem_lane(wb.chem, pidx, 3u) < 0.15f && wb.terrain[pidx] < 2.6f) {
                 ob.x = float(px) + 0.5f; ob.y = float(py) + 0.5f;
                 ob.vx = 0.0f; ob.vy = 0.0f;
-                ob.energy = 7.6f * take_chem(wb.chem, pidx, 1u, 0.25f);
+                ob.energy = FOOD_ATP_PER_UNIT * take_chem(wb.chem, pidx, 1u, 0.25f);
                 if (ob.energy <= 0.0f) return;
                 ob.kind = OBJ_PREY;
                 ob.integrity = 1.0f;
@@ -640,7 +658,7 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
             if (ld_water(wb.wt, pidx) > 0.25f && wb.terrain[pidx] < 2.5f && wb.material[pidx] != MAT_POLYMER) {
                 ob.x = float(px) + 0.5f; ob.y = float(py) + 0.5f;
                 ob.vx = 0.0f; ob.vy = 0.0f;
-                ob.energy = 7.6f * take_chem(wb.chem, pidx, 1u, 0.25f);
+                ob.energy = FOOD_ATP_PER_UNIT * take_chem(wb.chem, pidx, 1u, 0.25f);
                 if (ob.energy <= 0.0f) return;
                 ob.kind = OBJ_APEX;
                 ob.integrity = 2.20f;
@@ -657,6 +675,9 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
             u32 py = (r >> 10) & MY;
             u32 pidx = (py << SY) | px;
             if (wb.material[pidx] == MAT_ORE || (wb.terrain[pidx] > 1.55f && wb.terrain[pidx] < 2.75f && ld_water(wb.wt, pidx) > 0.2f)) {
+                float fragment = take_stock(wb.sediment + pidx, 0.0625f);
+                if (fragment <= 0.0f) return;
+                ob.solid_material = fragment;
                 ob.x = float(px) + 0.5f; ob.y = float(py) + 0.5f;
                 ob.vx = 0.0f; ob.vy = 0.0f;
                 ob.kind = OBJ_STONE;
@@ -865,7 +886,12 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
                     }
                 }
             }
-            if (ob.integrity <= 0.0f) { ob.kind = OBJ_NONE; ob.flags = 0u; return; }
+            if (ob.integrity <= 0.0f) {
+                release_object_solids(wb, idx, ob);
+                deposit_chem(wb, idx, 1u, ob.energy / FOOD_ATP_PER_UNIT);
+                ob.energy = 0.0f; ob.kind = OBJ_NONE; ob.flags = 0u;
+                return;
+            }
         }
         ob.x += ob.vx; ob.y += ob.vy;
         if (ob.x < 0.0f) ob.x += WF;
@@ -883,16 +909,19 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
     if (((tick + oid) & 15u) == 0u && ob.carrier_id == INVALID_OBJ &&
         (ob.kind == OBJ_PREY || ob.kind == OBJ_POD || ob.kind == OBJ_MEGAPOD || ob.kind == OBJ_APEX)) {
         float capacity = ob.kind == OBJ_MEGAPOD ? 400.0f : (ob.kind == OBJ_POD ? 55.0f : (ob.kind == OBJ_PREY ? 72.0f : 88.0f));
-        float portion = clampf((capacity - ob.energy) / 7.6f, 0.0f, 0.12f);
-        ob.energy += 7.6f * take_chem(wb.chem, idx, 1u, portion);
+        float portion = clampf((capacity - ob.energy) / FOOD_ATP_PER_UNIT, 0.0f, 0.12f);
+        ob.energy += FOOD_ATP_PER_UNIT * take_chem(wb.chem, idx, 1u, portion);
     }
 
     if (ob.kind == OBJ_PREY || ob.kind == OBJ_APEX) {
         float work = 0.003f + 0.004f * (ob.vx * ob.vx + ob.vy * ob.vy);
         float burned = clampf(work, 0.0f, ob.energy);
         ob.energy -= burned;
-        atomic_add_chem(wb.chem, idx, 0u, burned / 7.6f);
-        if (ob.energy <= 0.0f) { ob.kind = OBJ_NONE; ob.flags = 0u; return; }
+        deposit_chem(wb, idx, 0u, burned / FOOD_ATP_PER_UNIT);
+        if (ob.energy <= 0.0f) {
+            release_object_solids(wb, idx, ob);
+            ob.kind = OBJ_NONE; ob.flags = 0u; return;
+        }
     }
 
     // Physical Cooking & Cracking: heat at geothermal vent softens/cracks OBJ_POD & OBJ_MEGAPOD -> OBJ_FUEL!
@@ -907,9 +936,9 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
             atomic_add_f16(&wb.light[idx], 0.90f);
             atomic_add_acoust(wb.acoust, idx, 0u, was_mega ? 1.60f : 0.65f);
             if (was_mega) {
-                float released = clampf(ob.energy / 7.6f, 0.0f, 0.95f);
-                ob.energy -= released * 7.6f;
-                atomic_add_chem(wb.chem, idx, 1u, released);
+                float released = clampf(ob.energy / FOOD_ATP_PER_UNIT, 0.0f, 0.95f);
+                ob.energy -= released * FOOD_ATP_PER_UNIT;
+                deposit_chem(wb, idx, 1u, released);
             }
             if (ctr && (ob.flags & 1u)) atomic_add_u32(&ctr->total_pods_cracked, 1u);
         }
@@ -969,7 +998,9 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
         ((ob.kind == OBJ_STONE || ob.kind == OBJ_SHARD || ob.kind == OBJ_COMPOSITE) && ob.age > 4200u) ||
         (ob.kind == OBJ_BEACON && ob.age > 4800u) ||
         (ob.kind == OBJ_TRAP && ob.age > 2400u)) {
-        if (ob.energy > 0.0f) atomic_add_chem(wb.chem, idx, 1u, ob.energy / 7.6f);
+        release_object_solids(wb, idx, ob);
+        deposit_chem(wb, idx, 1u, ob.energy / FOOD_ATP_PER_UNIT);
+        ob.energy = 0.0f;
         ob.kind = OBJ_NONE;
         ob.carrier_id = INVALID_OBJ;
         ob.flags = 0u;
@@ -977,7 +1008,9 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
     }
 
     if (ob.carrier_id == INVALID_OBJ) {
-        wb.tile_obj_id_next[idx] = u16(oid + 1u);
+        u16 owner;
+        asm volatile("atom.global.cas.b16 %0, [%1], 0, %2;" : "=h"(owner)
+                     : "l"(wb.tile_obj_id_next + idx), "h"(u16(oid + 1u)) : "memory");
         // Real Physical Object Echolocation: high-freq v1 sonar chirps reflect crisply off solid objects & nocturnal wildlife!
         // Translucent sunlit pelagic prey & daytime reef sharks have water-matched acoustic impedance (visual-only by day, sonar by night!)
         float l_obj = ld_nc_f16(wb.light + idx);

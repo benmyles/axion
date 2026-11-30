@@ -373,7 +373,7 @@ struct GenesisGpu {
                   "genesis build devlist");
         maybe_sync("sync build_devlist");
         u32 grow_blocks = std::min<u32>(pop_n, 104u);
-        void *gargs[]{&d_dnas.ptr, &d_bodies.ptr, &d_creatures.ptr, &pool, &d_dev_list.ptr, &d_wire_list.ptr, &d_dev_meta.ptr, &seed};
+        void *gargs[]{&d_dnas.ptr, &d_bodies.ptr, &d_creatures.ptr, &pool, &d_dev_list.ptr, &d_wire_list.ptr, &d_dev_meta.ptr, &seed, &wb};
         s.d.check(s.d.launch(fn_dev_grow, grow_blocks, 1, 1, TISSUE_CELLS, 1, 1, 0, nullptr, gargs, nullptr),
                   "genesis dev grow");
         maybe_sync("sync dev_grow");
@@ -571,6 +571,44 @@ struct GenesisGpu {
         s.d.check(s.d.launch(fn_check_extinct, 1, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr), "genesis rescue");
     }
 
+    // An explicit census reads completed device state outside the timed simulation loop.
+    // All sums are dry-material units. Food-object energy has a fixed B-equivalent mass.
+    struct Inventory {
+        double terrain{}, sediment{}, dissolved{}, carried{}, tissue{}, object_food{}, object_solids{};
+        double total() const { return terrain + sediment + dissolved + carried + tissue + object_food + object_solids; }
+    };
+    Inventory material_inventory() {
+        Inventory stock;
+        std::vector<float> plane(world_cells);
+        auto sum_plane = [&](const float *source) {
+            s.d.check(s.d.download(plane.data(), DevicePtr(source), plane.size() * sizeof(float)), "inventory surface");
+            return std::accumulate(plane.begin(), plane.end(), 0.0);
+        };
+        stock.terrain = sum_plane(wb.terrain);
+        stock.sediment = sum_plane(wb.sediment);
+        std::vector<u64> chemistry(world_cells);
+        s.d.check(s.d.download(chemistry.data(), DevicePtr(wb.chem), world_cells * sizeof(u64)), "inventory chemicals");
+        for (u64 packed : chemistry)
+            for (u32 lane = 0; lane < 4u; ++lane) stock.dissolved += host_f16_to_f32(u16(packed >> (lane * 16u)));
+        std::vector<WorldObject> objects(wb.max_objects);
+        if (!objects.empty()) s.d.check(s.d.download(objects.data(), DevicePtr(wb.objects), objects.size() * sizeof(WorldObject)), "inventory objects");
+        for (const auto &object : objects) if (object.kind != OBJ_NONE) {
+            stock.object_food += double(object.energy) / FOOD_ATP_PER_UNIT;
+            stock.object_solids += object.solid_material;
+        }
+        std::vector<CreatureState> creatures(pop_n);
+        std::vector<BodyPhenotype> bodies(pop_n);
+        s.d.check(s.d.download(creatures.data(), d_creatures.ptr, pop_n * sizeof(CreatureState)), "inventory organisms");
+        s.d.check(s.d.download(bodies.data(), d_bodies.ptr, pop_n * sizeof(BodyPhenotype)), "inventory tissue");
+        for (u32 i = 0; i < pop_n; ++i) {
+            const auto &c = creatures[i];
+            if (!c.alive) continue;
+            stock.carried += double(c.carry_a) + c.carry_b + c.carry_c + c.carry_soil;
+            if (c.alive == 1u) stock.tissue += double(bodies[i].total_cells) * CELL_MATERIAL;
+        }
+        return stock;
+    }
+
     SimCounters read_counters() {
         SimCounters c{};
         s.d.check(s.d.download(&c, d_counters.ptr, sizeof(c)), "download counters");
@@ -600,6 +638,9 @@ struct GenesisGpu {
         s.d.check(s.d.zero(tlss.ptr, 0xff, size_t(TL) * MAX_STRIPES_PER_LAYER * sizeof(u32)), "t lss");
 
         CreatureState cr{};
+        // The isolated microscope culture has finite substrate and ATP for its full chamber.
+        cr.carry_a = float(TL * TISSUE_CELLS) * CELL_MATERIAL;
+        cr.atp = float(TL * TISSUE_CELLS) * CELL_ASSEMBLY_ATP;
         for (u32 l = 0; l < MAX_LAYERS_PER_CREATURE; ++l) cr.layer_slabs[l] = INVALID_SLAB;
         cr.layer_slabs[0] = 0u;
         cr.num_layers = 1u;
@@ -875,7 +916,7 @@ void emit_visual_snapshot(GenesisGpu &gpu, const std::vector<GenesisDNA> &dnas,
     DevSnapshots snaps{};
     gpu.trace_embryogenesis(dnas[best_idx], trace_bp, snaps, mix(seed ^ best_idx));
     auto emit_grid = [&](const char *tag, const u8 *g) {
-        std::cout << "genesis_embryo=" << tag << "  grid=";
+        std::cout << "genesis_embryo=" << tag << "  source=" << (g == bps[best_idx].surface ? "living_surface" : "culture") << "  grid=";
         for (u32 i = 0; i < TISSUE_CELLS; ++i) std::cout << hex_tk(g[i]);
         std::cout << '\n';
     };
@@ -1290,6 +1331,7 @@ int run_bench(Session &s, u32 pop_n, u32 substeps, u32 repeats, u32 world_size =
 
     std::vector<double> dtimes;
     for (u32 r = 0; r < repeats; ++r) {
+        gpu.init_world(42u);
         spawn(42u);
         s.d.check(s.d.record(a, nullptr), "start development");
         gpu.step_develop(42u);
@@ -1520,7 +1562,7 @@ AssayResult run_heldout_assay(Session &s, const std::vector<GenesisDNA> &seed_dn
 
     AssayResult ar{};
     ar.alive = ps.alive; ar.births = ctr.births; ar.deaths = ctr.deaths;
-    ar.total_energy = double(ctr.total_energy_x100) * 0.01;
+    ar.total_energy = double(ctr.harvested_quanta) / HARVEST_QUANTA_PER_ATP;
     ar.mean_atp = ps.mean_atp; ar.mean_layers = ps.mean_layers;
     ar.dug = ctr.total_dug; ar.built = ctr.total_built; ar.synth = ctr.total_synth;
     ar.vocal = ctr.total_vocal; ar.bites = ctr.total_bites; ar.shared = ctr.total_shared;
@@ -1531,8 +1573,8 @@ AssayResult run_heldout_assay(Session &s, const std::vector<GenesisDNA> &seed_dn
 
 int run_evolve(Session &s, u32 pop_n, u32 max_layers, u32 ticks, u32 seed, u32 challenge_tier, bool controls,
                const std::string &load_path, const std::string &save_path,
-               const std::string &video_path = "", const std::string &video_title = "AXION GENESIS V70.2",
-               u32 world_size = WORLD_W, u32 max_syn_slabs = 0u, bool rescue = false, bool stop_on_extinction = false) {
+               const std::string &video_path = "", const std::string &video_title = "AXION GENESIS V70.3",
+               u32 world_size = WORLD_W, u32 max_syn_slabs = 0u, bool rescue = false, bool stop_on_extinction = false, bool material_budget = false) {
     std::vector<GenesisDNA> loaded_dnas;
     std::vector<CreatureState> ancestors;
     if (!load_path.empty()) {
@@ -1578,7 +1620,21 @@ int run_evolve(Session &s, u32 pop_n, u32 max_layers, u32 ticks, u32 seed, u32 c
             gpu.upload_dnas_and_spawn(loaded_dnas, initial_alive, seed, ancestors);
         else
             gpu.init_pop(initial_alive, seed);
+        double initial_material = 0.0;
+        auto report_material = [&](const char *stage, u32 actual_ticks) {
+            const auto stock = gpu.material_inventory();
+            if (initial_material == 0.0) initial_material = stock.total();
+            std::ostringstream row;
+            row << std::fixed << std::setprecision(8) << "genesis_material=" << stage << "  arm=" << arm_name
+                << "  ticks=" << actual_ticks << "  terrain=" << stock.terrain << "  sediment=" << stock.sediment
+                << "  dissolved=" << stock.dissolved << "  carried=" << stock.carried << "  tissue=" << stock.tissue
+                << "  object_food=" << stock.object_food << "  object_solids=" << stock.object_solids
+                << "  total=" << stock.total() << "  delta=" << stock.total() - initial_material << '\n';
+            std::cout << row.str();
+        };
+        if (material_budget) report_material("initial", 0u);
         gpu.step_develop(seed);
+        if (material_budget) report_material("hatched", 0u);
 
         AblationFlags abl{};
         abl.drift_mode = drift_mode ? 1u : 0u;
@@ -1693,6 +1749,7 @@ int run_evolve(Session &s, u32 pop_n, u32 max_layers, u32 ticks, u32 seed, u32 c
         s.d.check(s.d.download(out_crs.data(), gpu.d_creatures.ptr, pop_n * sizeof(CreatureState)), "dl crs");
         s.d.check(s.d.download(out_bps.data(), gpu.d_bodies.ptr, pop_n * sizeof(BodyPhenotype)), "dl bps");
         out_wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (material_budget) report_material("end", completed);
         out_ps = summarize_pop(out_dnas, out_crs, out_bps);
         out_ctr = gpu.read_counters();
 
@@ -1714,7 +1771,7 @@ int run_evolve(Session &s, u32 pop_n, u32 max_layers, u32 ticks, u32 seed, u32 c
     double vocal_mi = compute_vocal_mi(sel_ctr);
     double mean_neural = sel_ps.mean_organs[TK_NEU_EXC] + sel_ps.mean_organs[TK_NEU_PV] +
                          sel_ps.mean_organs[TK_NEU_SST] + sel_ps.mean_organs[TK_NEU_MOD];
-    std::cout << "genesis_summary=complete  release=v70.2  device=\"" << s.name << "\"  world=" << world_size
+    std::cout << "genesis_summary=complete  release=v70.3  device=\"" << s.name << "\"  world=" << world_size
               << "  pop=" << pop_n << "  ticks=" << selected_ticks << "  requested_ticks=" << ticks
               << "  challenge=" << challenge_tier << "  wall_ms=" << std::fixed << std::setprecision(1) << sel_ms
               << "  ticks/s=" << std::setprecision(1) << ticks_s
@@ -1895,6 +1952,7 @@ std::vector<BodyPhenotype> screen_founders(Session &s, std::span<const GenesisDN
     for (u32 first = 0; first < count; first += batch) {
         u32 size = std::min(batch, count - first);
         u32 batch_seed = first ? mix(seed ^ first) : seed;
+        gpu.init_world(batch_seed);
         gpu.upload_dnas_and_spawn(genomes.subspan(first, size), size, batch_seed);
         gpu.step_develop(batch_seed);
         s.d.check(s.d.download(bodies.data() + first, gpu.d_bodies.ptr, size * sizeof(BodyPhenotype)), "screen founder phenotypes");
@@ -5201,10 +5259,10 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
 
 int command(int argc, char **argv) {
     if (argc < 3 || std::string_view(argv[2]) == "--help") {
-        std::cout << R"(Axion Genesis v70.2  |  Blackwell SM 12.0 Pure-Emergence Embodied Artificial Life
+        std::cout << R"(Axion Genesis v70.3  |  Blackwell SM 12.0 Pure-Emergence Embodied Artificial Life
 
   ./axion genesis bench    [--pop N] [--substeps S] [--repeats R] [--world 256|512|1024]
-  ./axion genesis evolve   [--pop N] [--max-areas L] [--max-syn-slabs S] [--world 256|512|1024] [--ticks T] [--seed S] [--challenge 0|1|2] [--controls] [--rescue] [--stop-on-extinction] [--load FILE] [--save FILE] [--video FILE] [--video-title TITLE]
+  ./axion genesis evolve   [--pop N] [--max-areas L] [--max-syn-slabs S] [--world 256|512|1024] [--ticks T] [--seed S] [--challenge 0|1|2] [--controls] [--rescue] [--stop-on-extinction] [--material-budget] [--load FILE] [--save FILE] [--video FILE] [--video-title TITLE]
   ./axion genesis inspect  --load FILE
   ./axion genesis probe    --load FILE [--ticks N] [--seed S]
   ./axion genesis converse --load FILE [--group 1..4] [--script "teach_qa_01_v2,teach_qa_10_v0,ask_01,ask_10,ctx_food,distract,teach_ctx_v0,ctx_danger,distract,teach_ctx_v2,ctx_food,distract,ask_ctx,teach_rel_ab,teach_rel_bc,ask_rel_ac"]
@@ -5247,12 +5305,13 @@ objects on zero-spill 4 B/synapse Blackwell v4.u32 slabs) in a 256x256 / 512x512
 
     if (sub == "evolve") {
         u32 pop_n = 512, max_layers = 0, max_syn_slabs = 0, world_size = WORLD_W, ticks = 2000, seed = 42, challenge = 1;
-        bool controls = false, rescue = false, stop_on_extinction = false;
-        std::string load_path, save_path, video_path, video_title = "AXION GENESIS V70.2";
+        bool controls = false, rescue = false, stop_on_extinction = false, material_budget = false;
+        std::string load_path, save_path, video_path, video_title = "AXION GENESIS V70.3";
         for (int i = 3; i < argc; ++i) {
             std::string_view f = argv[i];
             if (f == "--controls") { controls = true; continue; }
             if (f == "--rescue") { rescue = true; continue; }
+            if (f == "--material-budget") { material_budget = true; continue; }
             if (f == "--stop-on-extinction") { stop_on_extinction = true; continue; }
             if (++i >= argc) throw std::invalid_argument("missing value for " + std::string(f));
             if (f == "--pop") pop_n = parse_u32(argv[i], 64, MAX_POP, f);
@@ -5279,7 +5338,7 @@ objects on zero-spill 4 B/synapse Blackwell v4.u32 slabs) in a 256x256 / 512x512
             }
         }
         if (max_layers == 0) max_layers = pop_n * 20u;
-        return run_evolve(s, pop_n, max_layers, ticks, seed, challenge, controls, load_path, save_path, video_path, video_title, world_size, max_syn_slabs, rescue, stop_on_extinction);
+        return run_evolve(s, pop_n, max_layers, ticks, seed, challenge, controls, load_path, save_path, video_path, video_title, world_size, max_syn_slabs, rescue, stop_on_extinction, material_budget);
     }
 
     if (sub == "inspect") {
