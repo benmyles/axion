@@ -65,7 +65,6 @@ AX_FN void world_init_cell(WorldBuffers wb, u32 x, u32 y, u32 seed, u32 shift_ch
     wb.chem_next[idx] = ch0;
     wb.acoust[idx] = 0ull;
     wb.acoust_prev[idx] = 0ull;
-    wb.acoust_next[idx] = 0ull;
     wb.light[idx] = f32_to_f16(0.8f);
     wb.cell_occ[idx] = 0u;
     wb.tile_occ_id[idx] = 0u;
@@ -201,30 +200,10 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick) {
     __attribute__((shared)) u64 s_ac[OCEAN_TILE_H + 2][OCEAN_TILE_W + 2];  // Packed 4x fp16 [p, v0, v1, v2]
     __attribute__((shared)) float s_ter[OCEAN_TILE_H + 2][OCEAN_TILE_W + 2];
     __attribute__((shared)) u8 s_mat[OCEAN_TILE_H + 2][OCEAN_TILE_W + 2];
-    __attribute__((shared)) u32 s_reef[128]; // Compact tile-overlapping nomadic reefs (CTA-culled from 128 -> ~0-1 per tile!)
-    __attribute__((shared)) u32 s_storm[24]; // Compact tile-overlapping barometric storms (CTA-culled from 24 -> ~0-1 per tile!)
-    __attribute__((shared)) u32 s_n_tile_reefs;
-    __attribute__((shared)) u32 s_n_tile_storms;
-
     u32 flat = ly * OCEAN_TILE_W + lx;
-    if (flat == 0u) {
-        s_n_tile_reefs = 0u;
-        s_n_tile_storms = 0u;
-    }
-    sync_block();
     u32 bloom_phase = bloom_phase_at(wb, gx, gy);
-    if (flat < 5u) {
-        u32 tile = ((cta_y() * OCEAN_TILE_H) >> 4) * (W >> 4) + ((cta_x() * OCEAN_TILE_W) >> 4);
-        u32 mask = 0u;
-        for (u32 i = 0; i < (OCEAN_TILE_W + 15u) / 16u; ++i)
-            mask |= wb.source_masks[(tile + i) * 5u + flat];
-        while (mask) {
-            u32 bit = u32(__builtin_ctz(mask));
-            mask &= mask - 1u;
-            if (flat < 4u) s_reef[atomic_add_gen_u32(&s_n_tile_reefs, 1u)] = wb.sources->reefs[flat * 32u + bit];
-            else s_storm[atomic_add_gen_u32(&s_n_tile_storms, 1u)] = wb.sources->storms[bit];
-        }
-    }
+    u32 source_tile = (gy >> 4) * (W >> 4) + (gx >> 4);
+    const u32 *source_mask = wb.source_masks + source_tile * 5u;
     auto load_cell = [&](u32 sx, u32 sy, u32 wx, u32 wy) __attribute__((always_inline)) {
         u32 widx = ((wy & MY) << SY) | (wx & MX);
         s_ter[sy][sx] = ld_nc_f32(wb.terrain + widx);
@@ -387,18 +366,20 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick) {
     bool reef_beacon = false;
     bool reef_ripe = false;
     i32 reef_d2 = (W >= 1024u) ? 210 : 145; // Scale-balanced oligotrophic reef oases (~4.0% @ 1024 vs 5.5% @ 512 -> ~50-75% pop occupancy!)
-    u32 n_tr = s_n_tile_reefs;
-    for (u32 rf = 0; rf < n_tr; ++rf) {
-        u32 pk = s_reef[rf];
-        i32 dx = i32(gx) - i32(pk & 1023u); if (dx > HW) dx -= i32(W); if (dx < -HW) dx += i32(W);
-        i32 dy = i32(gy) - i32((pk >> 10) & 1023u); if (dy > HH) dy -= i32(H); if (dy < -HH) dy += i32(H);
-        i32 d2 = dx * dx + dy * dy;
-        if (d2 <= reef_d2) {
-            u32 fl = pk >> 20;
-            if (fl & 1u) reef_beacon = true;
-            if (fl & 2u) reef_ripe = true;
-            if (fl & 4u) in_warm_reef = true; else in_cool_reef = true;
-            if (fl & 8u) in_reef = true; else in_decoy = true;
+    #pragma unroll
+    for (u32 word = 0; word < 4u; ++word) {
+        for (u32 mask = source_mask[word]; mask; mask &= mask - 1u) {
+            u32 pk = wb.sources->reefs[word * 32u + u32(__builtin_ctz(mask))];
+            i32 dx = i32(gx) - i32(pk & 1023u); if (dx > HW) dx -= i32(W); if (dx < -HW) dx += i32(W);
+            i32 dy = i32(gy) - i32((pk >> 10) & 1023u); if (dy > HH) dy -= i32(H); if (dy < -HH) dy += i32(H);
+            i32 d2 = dx * dx + dy * dy;
+            if (d2 <= reef_d2) {
+                u32 fl = pk >> 20;
+                if (fl & 1u) reef_beacon = true;
+                if (fl & 2u) reef_ripe = true;
+                if (fl & 4u) in_warm_reef = true; else in_cool_reef = true;
+                if (fl & 8u) in_reef = true; else in_decoy = true;
+            }
         }
     }
 
@@ -456,11 +437,10 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick) {
     float acid_demand = in_decoy && (reef_ripe || reef_beacon) ? (reef_ripe ? 0.420f : 0.175f) : 0.0f;
     if (bloom_phase == 0u && mat == MAT_VENT) acid_demand += 0.024f;
 
-    // 5. Multi-Cell Barometric Acoustic-Precursor Storms (CTA-culled s_storm[0..s_n_tile_storms-1]!)
+    // 5. Multi-cell storms overlapping this tile.
     float storm_acoust = 0.0f;
-    u32 n_ts = s_n_tile_storms;
-    for (u32 sc = 0; sc < n_ts; ++sc) {
-        u32 spk = s_storm[sc];
+    for (u32 mask = source_mask[4]; mask; mask &= mask - 1u) {
+        u32 spk = wb.sources->storms[u32(__builtin_ctz(mask))];
         if (spk == 0u) continue;
         u32 smode = spk >> 20;
         i32 dx = i32(gx) - i32(spk & 1023u); if (dx > HW) dx -= i32(W); if (dx < -HW) dx += i32(W);
@@ -540,10 +520,8 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick) {
         }
         ac_next = pack_h4(ap_next, av0_next, av1_next, av2_next);
     }
-    wb.acoust_next[idx] = ac_next;
+    wb.acoust_prev[idx] = ac_next;
 
-    wb.cell_occ_next[idx] = 0u;
-    wb.tile_occ_id_next[idx] = 0u;
     wb.tile_obj_id_next[idx] = 0u;
 }
 

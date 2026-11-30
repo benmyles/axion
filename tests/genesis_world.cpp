@@ -2,6 +2,10 @@
 #include "life_runtime.hpp"
 
 #include <algorithm>
+#include <array>
+#include <bit>
+#include <charconv>
+#include <string_view>
 #include <cmath>
 #include <iostream>
 #include <memory>
@@ -13,8 +17,6 @@ using namespace axion::life::runtime;
 
 namespace {
 
-constexpr u32 side = 256, n = side * side;
-
 void require(bool condition, const char *failure) {
     if (!condition) throw std::runtime_error(failure);
 }
@@ -25,7 +27,56 @@ double half_value(u16 h) {
     return std::ldexp(double((h & 1023u) + (exponent ? 1024 : 0)), exponent ? int(exponent) - 25 : -24);
 }
 
-void check(Session &s) {
+void check_allocation_fallback(Session &s) {
+    size_t bytes = s.d.compression_granularity ? s.d.compression_granularity : 4096u;
+    auto access = s.d.set_access;
+    s.d.set_access = [](DevicePtr, size_t, const MemoryAccess *, size_t) -> Result { return 801; };
+    Temporary buffer(s.d, bytes, true);
+    s.d.set_access = access;
+    require(buffer.mapped_bytes == 0u, "driver declined access but the buffer retained its virtual mapping");
+    u32 expected = 0x5a127ecbu, actual = 0u;
+    s.d.check(s.d.upload(buffer.ptr, &expected, sizeof(expected)), "write fallback allocation");
+    s.d.check(s.d.download(&actual, buffer.ptr, sizeof(actual)), "read fallback allocation");
+    require(expected == actual, "fallback buffer lost its contents");
+}
+
+template<class Step>
+void fingerprint(Session &s, WorldBuffers &w, u32 seed, Step step) {
+    size_t cells = size_t(w.w) * w.h;
+    std::vector<u64> wave(cells);
+    std::vector<u8> material(cells);
+    s.d.check(s.d.download(material.data(), DevicePtr(w.material), cells), "initial materials");
+    u32 rng = seed + 1;
+    for (size_t i = 0; i < cells; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        if ((rng >> 28) == 0u) wave[i] = 0xb3802c003180b000ull ^ (u64(rng & 0x1ffu) << 32);
+        if ((rng >> 27) == 1u) material[i] = MAT_POLYMER;
+    }
+    s.d.check(s.d.upload(DevicePtr(w.material), material.data(), cells), "weathering fixture");
+    s.d.check(s.d.upload(DevicePtr(w.acoust), wave.data(), cells * sizeof(u64)), "initial spectrum");
+    std::rotate(wave.begin(), wave.begin() + w.w + 1u, wave.end());
+    s.d.check(s.d.upload(DevicePtr(w.acoust_prev), wave.data(), cells * sizeof(u64)), "preceding spectrum");
+    auto hash = [&](const auto *field) {
+        std::vector<u8> bytes(cells * sizeof(*field));
+        s.d.check(s.d.download(bytes.data(), DevicePtr(field), bytes.size()), "read fingerprint");
+        u64 value = 14695981039346656037ull;
+        for (u8 byte : bytes) value = (value ^ byte) * 1099511628211ull;
+        return value;
+    };
+    u32 tick = 0;
+    for (u32 end : {1u, 17u, 72u, 192u}) {
+        while (tick < end) step(tick++);
+        std::cout << "state " << end << std::hex;
+        for (u64 value : {hash(w.wt), hash(w.flow), hash(w.chem), hash(w.acoust), hash(w.acoust_prev),
+                          hash(w.light), hash(w.terrain), hash(w.material), hash(w.sediment), hash(w.vapor)})
+            std::cout << ' ' << value;
+        std::cout << std::dec << '\n';
+    }
+}
+
+void check(Session &s, u32 side, u32 tier, u32 seed, bool print_hashes) {
+    u32 n = side * side;
+    if (!print_hashes) check_allocation_fallback(s);
     Function init{}, sources{}, fields{}, objects{}, stimulus{};
     s.bind(init, "genesis_world_init");
     s.bind(sources, "genesis_world_sources");
@@ -54,9 +105,14 @@ void check(Session &s) {
     WorldBuffers w{};
     w.w = w.h = side;
     w.mask_x = w.mask_y = side - 1u;
-    w.shift_y = 8; w.num_reefs = 16; w.num_vents = 10; w.num_storms = 3; w.max_objects = 1;
+    w.shift_y = std::countr_zero(side);
+    w.num_reefs = side == 1024u ? 128u : side == 512u ? 64u : 16u;
+    w.num_vents = side == 1024u ? 56u : side == 512u ? 28u : 10u;
+    w.num_storms = side == 1024u ? 20u : side == 512u ? 8u : 3u;
+    w.max_objects = 1;
     std::vector<std::unique_ptr<Temporary>> storage;
-    auto allocate = [&]<typename T>(T *&field, size_t elements = n) {
+    auto allocate = [&]<typename T>(T *&field, size_t elements = 0) {
+        if (!elements) elements = n;
         auto buffer = std::make_unique<Temporary>(s.d, elements * sizeof(T));
         field = reinterpret_cast<T *>(buffer->ptr);
         storage.push_back(std::move(buffer));
@@ -65,12 +121,26 @@ void check(Session &s) {
     s.d.check(s.d.zero(DevicePtr(w.object_impulse), 0, sizeof(float)), "clear impact");
     allocate(w.terrain); allocate(w.material); allocate(w.wt); allocate(w.wt_next);
     allocate(w.flow); allocate(w.flow_next); allocate(w.chem); allocate(w.chem_next);
-    allocate(w.acoust_prev); allocate(w.acoust); allocate(w.acoust_next); allocate(w.light);
+    allocate(w.acoust_prev); allocate(w.acoust); allocate(w.light);
+    allocate(w.occupied_tiles, 2); allocate(w.occupied_tiles_next, 2);
+    s.d.check(s.d.zero(DevicePtr(w.occupied_tiles), 0, 2 * sizeof(u32)), "clear occupied tile list");
+    s.d.check(s.d.zero(DevicePtr(w.occupied_tiles_next), 0, 2 * sizeof(u32)), "clear next occupied tile list");
     allocate(w.cell_occ); allocate(w.tile_occ_id); allocate(w.tile_obj_id);
     allocate(w.cell_occ_next); allocate(w.tile_occ_id_next); allocate(w.tile_obj_id_next); allocate(w.sediment); allocate(w.vapor);
-    u32 seed = 77, shift = 1;
+    u32 shift = seed & 1u;
     void *init_args[]{&w, &seed, &shift};
-    s.d.check(s.d.launch(init, 16, 16, 1, 16, 16, 1, 0, nullptr, init_args, nullptr), "world init");
+    s.d.check(s.d.launch(init, side / 16, side / 16, 1, 16, 16, 1, 0, nullptr, init_args, nullptr), "world init");
+    w.challenge_tier = tier;
+    auto step_fields = [&](u32 tick) {
+        w.bloom_season = ((tick / (tier >= 2u ? 85u : 160u)) ^ shift) & 1u;
+        void *source_args[]{&w, &tick, &shift, &seed};
+        s.d.check(s.d.launch(sources, (n / 256u + 127u) / 128u, 1, 1, 128, 1, 1, 0, nullptr, source_args, nullptr), "weather");
+        void *field_args[]{&w, &tick};
+        s.d.check(s.d.launch(fields, side / OCEAN_TILE_W, side / OCEAN_TILE_H, 1, OCEAN_TILE_W, OCEAN_TILE_H, 1, 0, nullptr, field_args, nullptr), "ocean step");
+        std::swap(w.chem, w.chem_next); std::swap(w.wt, w.wt_next); std::swap(w.flow, w.flow_next);
+        std::swap(w.acoust_prev, w.acoust);
+    };
+    if (print_hashes) { fingerprint(s, w, seed, step_fields); return; }
     std::vector<u64> chem(n);
     std::vector<float> bed(n);
     auto mineral_mass = [&]() {
@@ -99,15 +169,7 @@ void check(Session &s) {
     double start = mineral_mass();
     u32 occupants = 3u;
     s.d.check(s.d.upload(DevicePtr(w.cell_occ + 17), &occupants, sizeof(occupants)), "seed occupied tile");
-    for (u32 tick = 0; tick < 192u; ++tick) {
-        w.challenge_tier = 2u; w.bloom_season = ((tick / 85u) ^ shift) & 1u;
-        void *source_args[]{&w, &tick, &shift, &seed};
-        s.d.check(s.d.launch(sources, (n / 256u + 127u) / 128u, 1, 1, 128, 1, 1, 0, nullptr, source_args, nullptr), "weather");
-        void *field_args[]{&w, &tick};
-        s.d.check(s.d.launch(fields, side / OCEAN_TILE_W, side / OCEAN_TILE_H, 1, OCEAN_TILE_W, OCEAN_TILE_H, 1, 0, nullptr, field_args, nullptr), "ocean step");
-        std::swap(w.chem, w.chem_next); std::swap(w.wt, w.wt_next); std::swap(w.flow, w.flow_next);
-        std::swap(w.acoust_prev, w.acoust); std::swap(w.acoust, w.acoust_next);
-    }
+    for (u32 tick = 0; tick < 192u; ++tick) step_fields(tick);
     double water_drift = (water_mass() - initial_water) / initial_water;
     require(std::abs(water_drift) < 2e-6, "liquid plus atmospheric water changed");
     double end = mineral_mass();
@@ -152,11 +214,11 @@ void check(Session &s) {
 
     Function body{};
     s.bind(body, "genesis_body_ecology");
-    Temporary genome(s.d, sizeof(GenesisDNA)), phenotype(s.d, sizeof(BodyPhenotype)), animal(s.d, sizeof(CreatureState));
-    s.d.check(s.d.zero(genome.ptr, 0, sizeof(GenesisDNA)), "test genome");
+    Temporary genome(s.d, 2 * sizeof(GenesisDNA)), phenotype(s.d, 2 * sizeof(BodyPhenotype)), animal(s.d, 2 * sizeof(CreatureState));
+    s.d.check(s.d.zero(genome.ptr, 0, 2 * sizeof(GenesisDNA)), "test genome");
     TissuePool pool{};
-    allocate(pool.release, 5);
-    s.d.check(s.d.zero(DevicePtr(pool.release), 0, 5 * sizeof(float)), "reset neural release");
+    allocate(pool.release, 10);
+    s.d.check(s.d.zero(DevicePtr(pool.release), 0, 10 * sizeof(float)), "reset neural release");
     BodyPhenotype glands{};
     glands.gland_power = 1.0f;
     s.d.check(s.d.upload(phenotype.ptr, &glands, sizeof(glands)), "enable acoustic effectors");
@@ -194,12 +256,77 @@ void check(Session &s) {
     s.d.check(s.d.download(chem.data(), DevicePtr(w.chem), n * sizeof(u64)), "read stimulus");
     for (size_t i = 0; i < n; ++i)
         require(chem[i] == ((before[i] & ~0xffff0000ull) | 0x3c000000ull), "stimulus damaged another lane");
+    // Two bodies share one tile. Only its publisher records cleanup work.
+    Function contacts{};
+    s.bind(contacts, "genesis_contacts");
+    population = 2;
+    void *contact_args[]{&phenotype.ptr, &animal.ptr, &w, &none, &population};
+    void *body_args[]{&genome.ptr, &phenotype.ptr, &animal.ptr, &none, &w, &pool, &none, &population, &tick, &seed, &abl};
+    auto contact_phase = [&] {
+        s.d.check(s.d.launch(contacts, 1, 1, 1, 32, 1, 1, 0, nullptr, contact_args, nullptr), "clear and settle occupied tiles");
+    };
+    s.d.check(s.d.zero(animal.ptr, 0, 2 * sizeof(CreatureState)), "clear actors");
+    contact_phase();
+    std::array<BodyPhenotype,2> pair_bodies{glands, glands};
+    singer.x = singer.y = 0.5f;
+    std::array<CreatureState,2> pair{singer, singer};
+    s.d.check(s.d.upload(phenotype.ptr, pair_bodies.data(), sizeof(pair_bodies)), "pair phenotypes");
+    s.d.check(s.d.upload(animal.ptr, pair.data(), sizeof(pair)), "pair on tile zero");
+    s.d.check(s.d.launch(body, 1, 1, 1, 32, 1, 1, 0, nullptr, body_args, nullptr), "publish co-located bodies");
+    std::array<u32,2> touched{};
+    u16 owner{};
+    s.d.check(s.d.download(touched.data(), DevicePtr(w.occupied_tiles_next), sizeof(touched)), "tile owners");
+    s.d.check(s.d.download(&occupants, DevicePtr(w.cell_occ_next), sizeof(occupants)), "crowd");
+    s.d.check(s.d.download(&owner, DevicePtr(w.tile_occ_id_next), sizeof(owner)), "representative");
+    require(occupants == 2u && owner >= 1u && owner <= 2u && touched[owner - 1] == 1u && touched[2 - owner] == 0u,
+            "co-located bodies claimed multiple cleanup entries");
+    s.d.check(s.d.zero(animal.ptr, 0, sizeof(pair)), "remove both creatures");
+    contact_phase();
+    s.d.check(s.d.download(&occupants, DevicePtr(w.cell_occ_next), sizeof(occupants)), "vacated count");
+    s.d.check(s.d.download(&owner, DevicePtr(w.tile_occ_id_next), sizeof(owner)), "vacated representative");
+    require(occupants == 0u && owner == 0u, "dead creatures left a stale occupancy entry");
+
+    // A nonzero previous sample drives the next wave and crosses the periodic x boundary.
+    u32 edge = 10u * side, across = edge + side - 1u;
+    u64 impulse = u64(0x3c00) << 16;
+    u32 water_and_heat = 0x38003c00u;
+    s.d.check(s.d.zero(DevicePtr(w.acoust), 0, n * sizeof(u64)), "clear wave");
+    s.d.check(s.d.zero(DevicePtr(w.acoust_prev), 0, n * sizeof(u64)), "clear preceding wave");
+    s.d.check(s.d.zero(DevicePtr(w.terrain), 0, n * sizeof(float)), "flat wave basin");
+    s.d.check(s.d.zero(DevicePtr(w.material), MAT_LOAM, n), "open wave basin");
+    s.d.check(s.d.upload(DevicePtr(w.wt + edge), &water_and_heat, sizeof(water_and_heat)), "deep water emitter");
+    s.d.check(s.d.upload(DevicePtr(w.acoust_prev + edge), &impulse, sizeof(impulse)), "previous spectral impulse");
+    auto band_one = [&](u32 position) {
+        u64 wave{};
+        s.d.check(s.d.download(&wave, DevicePtr(w.acoust + position), sizeof(wave)), "read wavefront");
+        u16 h = u16(wave >> 16);
+        return ((h & 0x8000u) ? -1.0 : 1.0) * half_value(h & 0x7fffu);
+    };
+    step_fields(201u);
+    double origin = band_one(edge);
+    require(std::abs(origin + 0.980) < 0.001 && band_one(across) == 0.0, "wave history advanced in the wrong order");
+    step_fields(202u);
+    require(std::abs(band_one(across) - 0.44 * origin) < 0.001, "wave history was overwritten before its neighbor read it");
+
     std::cout << "OK GPU physics: " << count << " kernels, 0 local bytes, relative mineral drift "
               << (end - start) / start << ", relative water drift " << water_drift << '\n';
 }
 } // namespace
 
-int main() {
-    try { Session s; s.open(); check(s); }
-    catch (const std::exception &e) { std::cerr << e.what() << '\n'; return 1; }
+int main(int argc, char **argv) {
+    try {
+        bool hashes = argc == 5 && std::string_view(argv[1]) == "--fingerprint";
+        require(argc == 1 || hashes, "usage: genesis-world-test [--fingerprint WORLD TIER SEED]");
+        auto number = [](std::string_view arg) {
+            u32 value{};
+            auto [end, error] = std::from_chars(arg.data(), arg.data() + arg.size(), value);
+            require(error == std::errc{} && end == arg.data() + arg.size(), "invalid fingerprint argument");
+            return value;
+        };
+        u32 side = hashes ? number(argv[2]) : 256u;
+        u32 tier = hashes ? number(argv[3]) : 2u;
+        u32 seed = hashes ? number(argv[4]) : 77u;
+        require((side == 256u || side == 512u || side == 1024u) && tier <= 2u, "unsupported ocean or challenge tier");
+        Session s; s.open(); check(s, side, tier, seed, hashes);
+    } catch (const std::exception &e) { std::cerr << e.what() << '\n'; return 1; }
 }

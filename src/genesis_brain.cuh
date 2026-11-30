@@ -1969,7 +1969,15 @@ AX_FN ContactReach contact_reach(const CreatureState &cr, const WorldBuffers &wb
 AX_FN void contact_step(const BodyPhenotype *bodies, CreatureState *creatures, WorldBuffers wb,
                         SimCounters *ctr, u32 pop_n) {
     u32 cid = cta_x() * ntid_x() + tid_x();
-    if (cid >= pop_n || creatures[cid].alive != 1u) return;
+    if (cid >= pop_n) return;
+    // Clear the old write bank, even when its owner has died or moved.
+    u32 old_tile = wb.occupied_tiles_next[cid];
+    if (old_tile != 0u) {
+        wb.cell_occ_next[old_tile - 1u] = 0u;
+        wb.tile_occ_id_next[old_tile - 1u] = 0u;
+        wb.occupied_tiles_next[cid] = 0u;
+    }
+    if (creatures[cid].alive != 1u) return;
     CreatureState &cr = creatures[cid];
     const BodyPhenotype &bp = bodies[cid];
     auto reach = contact_reach(cr, wb, fast_cos(cr.theta), fast_sin(cr.theta));
@@ -2125,8 +2133,10 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
         }
     }
 
-    atomic_add_u32(&wb.cell_occ_next[idx], 1u);
-    wb.tile_occ_id_next[idx] = u16(cid + 1u);
+    if (atomic_add_u32(&wb.cell_occ_next[idx], 1u) == 0u) {
+        wb.tile_occ_id_next[idx] = u16(cid + 1u);
+        wb.occupied_tiles_next[cid] = idx + 1u;
+    }
     if (cr.mot_thrust > 0.30f) {
         // Turbulent swimming wake scales with speed: reckless sprinting scares 360° prey & alerts predators; stalking is quiet!
         atomic_add_acoust(wb.acoust, idx, 0u, 0.12f * cr.mot_thrust * cur_spd * clampf(bp.mass * 0.06f, 0.4f, 1.8f));

@@ -12,12 +12,14 @@
 #include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <initializer_list>
 #include <limits>
 #include <iostream>
 #include <numeric>
 #include <optional>
 #include <random>
 #include <set>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -88,7 +90,6 @@ struct GenesisGpu {
     Session &s;
     u32 pop_n;
     bool worklist_dirty = true;
-    bool occupancy_cleared = false;
     u32 world_w;
     u32 world_h;
     u32 world_cells;
@@ -100,12 +101,10 @@ struct GenesisGpu {
     Function fn_build_wl{}, fn_brain_step_warp{}, fn_brain_step_64{}, fn_brain_step_128{}, fn_brain_step{}, fn_contacts{}, fn_body_eco{}, fn_check_extinct{};
     Function fn_snn_bench_infer{}, fn_snn_bench_plastic{};
 
-    // Runtime-Scalable (256/512/1024) World GPU buffers (Full Packed fp16 Chem[4] + Water/Temp[2] + Acoustics[4] + Flow[2] + Light!)
-    Temporary d_terrain, d_material;
-    Temporary d_wt, d_wt_next, d_flow, d_flow_next;
-    Temporary d_chem, d_chem_next;
-    Temporary d_acoust, d_acoust_prev, d_acoust_next;
-    Temporary d_light, d_occ, d_occ_next, d_occ_id, d_occ_id_next, d_obj_id, d_obj_id_next, d_objects, d_sediment, d_sources, d_vapor, d_source_masks, d_impulse, d_impulse_next;
+    WorldBuffers wb{};
+    size_t field_bytes;
+    Temporary d_fields, d_occupied_tiles, d_occupied_tiles_next;
+    Temporary d_objects, d_sources, d_source_masks, d_impulse, d_impulse_next;
     std::optional<Temporary> d_stimulus;
 
     // Population & Unified 3D Tissue + Variable Fan-In Synapse Slab Pool
@@ -116,7 +115,6 @@ struct GenesisGpu {
     Temporary d_layer_n_act, d_layer_act_pos, d_layer_pos_to_c, d_layer_active, d_layer_active_next;
     Temporary d_work_list, d_work_count, d_work_list_128, d_work_count_128, d_work_list_64, d_work_count_64, d_work_list_warp, d_work_count_warp, d_dev_list, d_wire_list, d_dev_meta;
 
-    WorldBuffers wb{};
     TissuePool pool{};
     bool gpu_sync = false;
     Event sync_ev{};
@@ -143,6 +141,22 @@ struct GenesisGpu {
     static u32 snap_world(u32 w) { return (w >= 1024u) ? 1024u : ((w >= 512u) ? 512u : 256u); }
     static u32 objects_for_world(u32 w) { return (w >= 1024u) ? 16384u : ((w >= 512u) ? 4096u : 1024u); }
 
+    // Every plane begins on a multiple of the world cell count (at least 64 KiB).
+    static size_t lay_out_fields(WorldBuffers &world, size_t cells, DevicePtr base = 0) {
+        size_t offset = 0;
+        auto plane = [&]<class T>(T *&field) {
+            if (base) field = reinterpret_cast<T *>(base + offset);
+            offset += cells * sizeof(T);
+        };
+        plane(world.terrain); plane(world.material); plane(world.light);
+        plane(world.wt); plane(world.wt_next); plane(world.flow); plane(world.flow_next);
+        plane(world.chem); plane(world.chem_next); plane(world.acoust); plane(world.acoust_prev);
+        plane(world.sediment); plane(world.vapor);
+        plane(world.cell_occ); plane(world.cell_occ_next); plane(world.tile_occ_id); plane(world.tile_occ_id_next);
+        plane(world.tile_obj_id); plane(world.tile_obj_id_next);
+        return offset;
+    }
+
     GenesisGpu(Session &sess, u32 pop, u32 layers_cap, u32 w_size = WORLD_W, u32 syn_slabs_cap = 0u)
         : s(sess), pop_n(pop),
           world_w(snap_world(w_size)), world_h(snap_world(w_size)),
@@ -150,28 +164,12 @@ struct GenesisGpu {
           max_objects(objects_for_world(world_w)),
           max_layers(std::min<u32>(std::max(layers_cap, pop * 2u), 131072u)),
           max_syn_slabs(std::min<u32>(syn_slabs_cap ? syn_slabs_cap : std::max(layers_cap * 6u, pop * 16u), 262144u)),
-          d_terrain(s.d, size_t(world_cells) * sizeof(float)),
-          d_material(s.d, size_t(world_cells) * sizeof(u8)),
-          d_wt(s.d, size_t(world_cells) * sizeof(u32)),
-          d_wt_next(s.d, size_t(world_cells) * sizeof(u32)),
-          d_flow(s.d, size_t(world_cells) * sizeof(u32)),
-          d_flow_next(s.d, size_t(world_cells) * sizeof(u32)),
-          d_chem(s.d, size_t(world_cells) * sizeof(u64)),
-          d_chem_next(s.d, size_t(world_cells) * sizeof(u64)),
-          d_acoust(s.d, size_t(world_cells) * sizeof(u64)),
-          d_acoust_prev(s.d, size_t(world_cells) * sizeof(u64)),
-          d_acoust_next(s.d, size_t(world_cells) * sizeof(u64)),
-          d_light(s.d, size_t(world_cells) * sizeof(u16)),
-          d_occ(s.d, size_t(world_cells) * sizeof(u32)),
-          d_occ_next(s.d, size_t(world_cells) * sizeof(u32)),
-          d_occ_id(s.d, size_t(world_cells) * sizeof(u16)),
-          d_occ_id_next(s.d, size_t(world_cells) * sizeof(u16)),
-          d_obj_id(s.d, size_t(world_cells) * sizeof(u16)),
-          d_obj_id_next(s.d, size_t(world_cells) * sizeof(u16)),
+          field_bytes(lay_out_fields(wb, world_cells)),
+          d_fields(s.d, field_bytes, world_w >= 1024u),
+          d_occupied_tiles(s.d, size_t(pop) * sizeof(u32)),
+          d_occupied_tiles_next(s.d, size_t(pop) * sizeof(u32)),
           d_objects(s.d, size_t(max_objects) * sizeof(WorldObject)),
-          d_sediment(s.d, size_t(world_cells) * sizeof(float)),
           d_sources(s.d, sizeof(WorldSources)),
-          d_vapor(s.d, size_t(world_cells) * sizeof(float)),
           d_source_masks(s.d, size_t(world_cells / 256u) * 5u * sizeof(u32)),
           d_impulse(s.d, size_t(max_objects) * sizeof(float)),
           d_impulse_next(s.d, size_t(max_objects) * sizeof(float)),
@@ -229,24 +227,9 @@ struct GenesisGpu {
         s.bind(fn_snn_bench_infer, "genesis_snn_bench_infer", Image::genesis);
         s.bind(fn_snn_bench_plastic, "genesis_snn_bench_plastic", Image::genesis);
 
-        wb.terrain = reinterpret_cast<float *>(d_terrain.ptr);
-        wb.material = reinterpret_cast<u8 *>(d_material.ptr);
-        wb.wt = reinterpret_cast<u32 *>(d_wt.ptr);
-        wb.wt_next = reinterpret_cast<u32 *>(d_wt_next.ptr);
-        wb.flow = reinterpret_cast<u32 *>(d_flow.ptr);
-        wb.flow_next = reinterpret_cast<u32 *>(d_flow_next.ptr);
-        wb.chem = reinterpret_cast<u64 *>(d_chem.ptr);
-        wb.chem_next = reinterpret_cast<u64 *>(d_chem_next.ptr);
-        wb.acoust = reinterpret_cast<u64 *>(d_acoust.ptr);
-        wb.acoust_prev = reinterpret_cast<u64 *>(d_acoust_prev.ptr);
-        wb.acoust_next = reinterpret_cast<u64 *>(d_acoust_next.ptr);
-        wb.light = reinterpret_cast<u16 *>(d_light.ptr);
-        wb.cell_occ = reinterpret_cast<u32 *>(d_occ.ptr);
-        wb.cell_occ_next = reinterpret_cast<u32 *>(d_occ_next.ptr);
-        wb.tile_occ_id = reinterpret_cast<u16 *>(d_occ_id.ptr);
-        wb.tile_occ_id_next = reinterpret_cast<u16 *>(d_occ_id_next.ptr);
-        wb.tile_obj_id = reinterpret_cast<u16 *>(d_obj_id.ptr);
-        wb.tile_obj_id_next = reinterpret_cast<u16 *>(d_obj_id_next.ptr);
+        lay_out_fields(wb, world_cells, d_fields.ptr);
+        wb.occupied_tiles = reinterpret_cast<u32 *>(d_occupied_tiles.ptr);
+        wb.occupied_tiles_next = reinterpret_cast<u32 *>(d_occupied_tiles_next.ptr);
         wb.objects = reinterpret_cast<WorldObject *>(d_objects.ptr);
         wb.max_objects = max_objects;
         wb.w = world_w;
@@ -257,12 +240,10 @@ struct GenesisGpu {
         wb.num_reefs = (world_w >= 1024u) ? 128u : ((world_w >= 512u) ? 64u : 16u);
         wb.num_vents = (world_w >= 1024u) ? 56u : ((world_w >= 512u) ? 28u : 10u);
         wb.num_storms = (world_w >= 1024u) ? 20u : ((world_w >= 512u) ? 8u : 3u);
-        wb.vapor = reinterpret_cast<float *>(d_vapor.ptr);
         wb.object_impulse = reinterpret_cast<float *>(d_impulse.ptr);
         wb.object_impulse_next = reinterpret_cast<float *>(d_impulse_next.ptr);
         wb.source_masks = reinterpret_cast<u32 *>(d_source_masks.ptr);
         wb.sources = reinterpret_cast<WorldSources *>(d_sources.ptr);
-        wb.sediment = reinterpret_cast<float *>(d_sediment.ptr);
 
         pool.release = reinterpret_cast<float *>(d_release.ptr);
         pool.max_layers = max_layers;
@@ -321,7 +302,8 @@ struct GenesisGpu {
     }
 
     void init_world(u32 seed, u32 shift_chem = 0) {
-        occupancy_cleared = true;
+        s.d.check(s.d.zero(d_occupied_tiles.ptr, 0, size_t(pop_n) * sizeof(u32)), "clear touched creature tiles");
+        s.d.check(s.d.zero(d_occupied_tiles_next.ptr, 0, size_t(pop_n) * sizeof(u32)), "clear next touched creature tiles");
         s.d.check(s.d.zero(d_impulse.ptr, 0, size_t(max_objects) * sizeof(float)), "clear trap impulses");
         s.d.check(s.d.zero(d_impulse_next.ptr, 0, size_t(max_objects) * sizeof(float)), "clear next trap impulses");
         wb.bloom_season = shift_chem & 1u;
@@ -339,7 +321,7 @@ struct GenesisGpu {
         s.d.check(s.d.launch(fn_pop_init, blocks, 1, 1, 128, 1, 1, 0, nullptr, args, nullptr), "genesis pop init");
     }
 
-    void upload_dnas_and_spawn(const std::vector<GenesisDNA> &dnas_in, u32 spawn_n, u32 world_seed,
+    void upload_dnas_and_spawn(std::span<const GenesisDNA> dnas_in, u32 spawn_n, u32 world_seed,
                                const std::vector<CreatureState> &ancestors = {}) {
         if (spawn_n && dnas_in.empty()) throw std::invalid_argument("no founder genomes");
         reset_pool();
@@ -424,7 +406,6 @@ struct GenesisGpu {
     void zero_acoust_all() {
         s.d.check(s.d.zero(DevicePtr(wb.acoust), 0, size_t(world_cells) * sizeof(u64)), "z ac");
         s.d.check(s.d.zero(DevicePtr(wb.acoust_prev), 0, size_t(world_cells) * sizeof(u64)), "z acp");
-        s.d.check(s.d.zero(DevicePtr(wb.acoust_next), 0, size_t(world_cells) * sizeof(u64)), "z acn");
     }
     void write_lane(DevicePtr target, u32 stride, u32 lane, const float *src, float value = 0.0f) {
         DevicePtr input = 0;
@@ -516,7 +497,7 @@ struct GenesisGpu {
         std::swap(wb.wt, wb.wt_next);
         std::swap(wb.flow, wb.flow_next);
         std::swap(wb.chem, wb.chem_next);
-        u64 *old_prev = wb.acoust_prev; wb.acoust_prev = wb.acoust; wb.acoust = wb.acoust_next; wb.acoust_next = old_prev;
+        std::swap(wb.acoust, wb.acoust_prev);
         if (fields_done) s.d.check(s.d.record(fields_done, nullptr), "world fields ready");
 
         u32 ob_blocks = (max_objects + 127u) / 128u;
@@ -526,7 +507,6 @@ struct GenesisGpu {
         maybe_sync("sync objects_step");
         std::swap(wb.tile_obj_id, wb.tile_obj_id_next);
         std::swap(wb.object_impulse, wb.object_impulse_next);
-        occupancy_cleared = true;
     }
 
     void prepare_worklist() {
@@ -573,11 +553,6 @@ struct GenesisGpu {
     }
 
     void step_bodies(u32 tick, u32 seed, AblationFlags abl) {
-        if (!occupancy_cleared) {
-            // Clamped probe worlds may advance bodies without stepping the ocean.
-            s.d.check(s.d.zero(DevicePtr(wb.cell_occ_next), 0, world_cells * sizeof(u32)), "clear next occupancy");
-            s.d.check(s.d.zero(DevicePtr(wb.tile_occ_id_next), 0, world_cells * sizeof(u16)), "clear next occupants");
-        }
         // 32 threads/CTA saturates all Blackwell SMs even at pop=256/512/1024!
         u32 blocks = (pop_n + 31u) / 32u;
         void *contacts[]{&d_bodies.ptr, &d_creatures.ptr, &wb, &d_counters.ptr, &pop_n};
@@ -588,7 +563,7 @@ struct GenesisGpu {
         maybe_sync("sync body_ecology");
         std::swap(wb.cell_occ, wb.cell_occ_next);
         std::swap(wb.tile_occ_id, wb.tile_occ_id_next);
-        occupancy_cleared = false;
+        std::swap(wb.occupied_tiles, wb.occupied_tiles_next);
     }
 
     void rescue_extinct(u32 min_alive, u32 seed, u32 tick) {
@@ -1450,9 +1425,9 @@ int run_bench(Session &s, u32 pop_n, u32 substeps, u32 repeats, u32 world_size =
 
     u32 bytes_per_layer = TISSUE_CELLS * (2u * sizeof(u64) + 2u * sizeof(u8)) + LAYER_SYN_QUADS * sizeof(SynQuad) + 256u;
     u32 bytes_per_creature = sizeof(GenesisDNA) + sizeof(BodyPhenotype) + sizeof(CreatureState) + bytes_per_layer;
-    u32 world_kib = (gpu.world_cells * (3u * sizeof(float) + sizeof(u8) + 6u * sizeof(u32) + 5u * sizeof(u64) +
-                                        5u * sizeof(u16)) +
-                     gpu.max_objects * (sizeof(WorldObject) + 2u * sizeof(float)) + sizeof(WorldSources) +
+    u32 world_kib = (gpu.field_bytes +
+                     gpu.max_objects * (sizeof(WorldObject) + 2u * sizeof(float)) +
+                     gpu.pop_n * 2u * sizeof(u32) + sizeof(WorldSources) +
                      (gpu.world_cells / 256u) * 5u * sizeof(u32)) / 1024u;
 
     std::cout << "genesis_bench=snn_inference  device=\"" << s.name << "\"  creatures=" << pop_n
@@ -1472,7 +1447,8 @@ int run_bench(Session &s, u32 pop_n, u32 substeps, u32 repeats, u32 world_size =
               << "  spikes=" << spk_pla << "  edits=" << ed_pla << '\n';
 
     std::cout << "genesis_bench=world_physics  grid=" << gpu.world_w << "x" << gpu.world_h
-              << "  world_KiB=" << world_kib << "  step_us=" << std::setprecision(2) << world_us
+              << "  world_KiB=" << world_kib << "  field_KiB=" << gpu.field_bytes / 1024u
+              << "  field_compression=" << (gpu.d_fields.mapped_bytes != 0u) << "  step_us=" << std::setprecision(2) << world_us
               << "  Mcells/s=" << std::setprecision(2) << (double(gpu.world_cells) / world_us)
               << "  regs=" << regs_wld << "  local_B=" << lmem_wld << "  shared_B=" << smem_wld << '\n';
 
@@ -1555,8 +1531,8 @@ AssayResult run_heldout_assay(Session &s, const std::vector<GenesisDNA> &seed_dn
 
 int run_evolve(Session &s, u32 pop_n, u32 max_layers, u32 ticks, u32 seed, u32 challenge_tier, bool controls,
                const std::string &load_path, const std::string &save_path,
-               const std::string &video_path = "", const std::string &video_title = "AXION GENESIS V70.1",
-               u32 world_size = WORLD_W, u32 max_syn_slabs = 0u, bool rescue = false) {
+               const std::string &video_path = "", const std::string &video_title = "AXION GENESIS V70.2",
+               u32 world_size = WORLD_W, u32 max_syn_slabs = 0u, bool rescue = false, bool stop_on_extinction = false) {
     std::vector<GenesisDNA> loaded_dnas;
     std::vector<CreatureState> ancestors;
     if (!load_path.empty()) {
@@ -1626,19 +1602,31 @@ int run_evolve(Session &s, u32 pop_n, u32 max_layers, u32 ticks, u32 seed, u32 c
                 v_objs.resize(gpu.max_objects);
             }
         }
+        u32 completed = 0;
+        const bool monitor_extinction = !rescue && (drift_mode || stop_on_extinction);
         for (u32 t = 0; t < ticks; ++t) {
             gpu.step_world(t + 80u, 0u, challenge_tier, seed);
             gpu.step_brains(t, abl);
             gpu.step_bodies(t, seed, abl);
             if (rescue && (t & 63u) == 63u) gpu.rescue_extinct(min_alive, seed, t);
 
-            bool do_log = emit_ticks && (t == 0u || (t + 1u) % log_every == 0u || t + 1u == ticks);
-            bool do_vid = vid.is_open() && (t == 0u || (t + 1u) % vid_every == 0u || t + 1u == ticks);
-            if ((t & 15u) == 15u || t + 1u == ticks) gpu.step_develop(seed + t + 1u);
+            completed = t + 1u;
+            if ((t & 15u) == 15u || completed == ticks) gpu.step_develop(seed + completed);
+            bool census = monitor_extinction && (completed % 256u == 0u);
+            bool extinct = false;
+            if (census) {
+                out_crs.resize(pop_n);
+                s.d.check(s.d.download(out_crs.data(), gpu.d_creatures.ptr, pop_n * sizeof(CreatureState)), "check population");
+                extinct = std::none_of(out_crs.begin(), out_crs.end(), [](const CreatureState &c) { return c.alive != 0u; });
+            }
+            bool last = extinct || completed == ticks;
+            bool do_log = emit_ticks && (t == 0u || completed % log_every == 0u || last);
+            bool do_vid = vid.is_open() && (t == 0u || completed % vid_every == 0u || last);
             if (do_log || do_vid) {
                 out_dnas.resize(pop_n); out_crs.resize(pop_n); out_bps.resize(pop_n);
                 s.d.check(s.d.download(out_dnas.data(), gpu.d_dnas.ptr, pop_n * sizeof(GenesisDNA)), "dl dna");
-                s.d.check(s.d.download(out_crs.data(), gpu.d_creatures.ptr, pop_n * sizeof(CreatureState)), "dl crs");
+                if (!census)
+                    s.d.check(s.d.download(out_crs.data(), gpu.d_creatures.ptr, pop_n * sizeof(CreatureState)), "dl crs");
                 s.d.check(s.d.download(out_bps.data(), gpu.d_bodies.ptr, pop_n * sizeof(BodyPhenotype)), "dl bps");
                 auto ps = summarize_pop(out_dnas, out_crs, out_bps);
                 auto ctr = gpu.read_counters();
@@ -1691,6 +1679,7 @@ int run_evolve(Session &s, u32 pop_n, u32 max_layers, u32 ticks, u32 seed, u32 c
                               << "  spikes=" << ctr.total_spikes << "  edits=" << ctr.total_edits << '\n';
                 }
             }
+            if (extinct) break;
         }
         if (vid.is_open()) {
             u32 nf = vid.frames_written();
@@ -1709,6 +1698,7 @@ int run_evolve(Session &s, u32 pop_n, u32 max_layers, u32 ticks, u32 seed, u32 c
 
         if (emit_visuals)
             emit_visual_snapshot(gpu, out_dnas, out_crs, out_bps, out_ps.best_idx, seed);
+        return completed;
     };
 
     std::vector<GenesisDNA> sel_dnas;
@@ -1718,14 +1708,14 @@ int run_evolve(Session &s, u32 pop_n, u32 max_layers, u32 ticks, u32 seed, u32 c
     SimCounters sel_ctr{};
     double sel_ms = 0.0;
 
-    run_eco("select", false, true, sel_dnas, sel_crs, sel_bps, sel_ps, sel_ctr, sel_ms, true);
+    u32 selected_ticks = run_eco("select", false, true, sel_dnas, sel_crs, sel_bps, sel_ps, sel_ctr, sel_ms, true);
 
-    double ticks_s = double(ticks) / (sel_ms * 1e-3);
+    double ticks_s = double(selected_ticks) / (sel_ms * 1e-3);
     double vocal_mi = compute_vocal_mi(sel_ctr);
     double mean_neural = sel_ps.mean_organs[TK_NEU_EXC] + sel_ps.mean_organs[TK_NEU_PV] +
                          sel_ps.mean_organs[TK_NEU_SST] + sel_ps.mean_organs[TK_NEU_MOD];
-    std::cout << "genesis_summary=complete  release=v70.1  device=\"" << s.name << "\"  world=" << world_size
-              << "  pop=" << pop_n << "  ticks=" << ticks
+    std::cout << "genesis_summary=complete  release=v70.2  device=\"" << s.name << "\"  world=" << world_size
+              << "  pop=" << pop_n << "  ticks=" << selected_ticks << "  requested_ticks=" << ticks
               << "  challenge=" << challenge_tier << "  wall_ms=" << std::fixed << std::setprecision(1) << sel_ms
               << "  ticks/s=" << std::setprecision(1) << ticks_s
               << "  alive=" << sel_ps.alive << "  species=" << sel_ps.species
@@ -1773,14 +1763,14 @@ int run_evolve(Session &s, u32 pop_n, u32 max_layers, u32 ticks, u32 seed, u32 c
     if (auto *j = journal::current()) {
         j->device = s.name;
         j->metrics["genesis_pop"] = pop_n;
-        j->metrics["genesis_ticks"] = ticks;
+        j->metrics["genesis_ticks"] = selected_ticks;
         j->metrics["genesis_alive"] = sel_ps.alive;
         j->metrics["genesis_births"] = sel_ctr.births;
         j->metrics["genesis_spikes"] = sel_ctr.total_spikes;
     }
 
     if (!save_path.empty()) {
-        save_checkpoint(save_path, ticks, seed, sel_dnas, sel_crs);
+        save_checkpoint(save_path, selected_ticks, seed, sel_dnas, sel_crs);
         std::cout << "Saved Genesis ecosystem checkpoint to " << save_path << ".\n";
     }
 
@@ -1795,7 +1785,9 @@ int run_evolve(Session &s, u32 pop_n, u32 max_layers, u32 ticks, u32 seed, u32 c
         PopSummary drf_ps{};
         SimCounters drf_ctr{};
         double drf_ms = 0.0;
-        run_eco("drift", true, false, drf_dnas, drf_crs, drf_bps, drf_ps, drf_ctr, drf_ms, false);
+        u32 drift_ticks = run_eco("drift", true, false, drf_dnas, drf_crs, drf_bps, drf_ps, drf_ctr, drf_ms, false);
+        std::cout << "genesis_drift=complete  ticks=" << drift_ticks << "  requested_ticks=" << ticks
+                  << "  alive=" << drf_ps.alive << "  wall_ms=" << std::fixed << std::setprecision(1) << drf_ms << '\n';
 
         std::vector<GenesisDNA> alive_drf_dnas;
         for (u32 i = 0; i < pop_n; ++i)
@@ -1894,6 +1886,54 @@ int run_inspect(Session &s, const std::string &load_path) {
 //   3. Multi-Step Tool & Apex-Predator Defense Agency
 //   4. Acoustic-Referential Communication & Listener Response Coupling
 // ---------------------------------------------------------------------------
+// Screen each living founder once. The assay arena subsequently redevelops its selected genomes.
+std::vector<BodyPhenotype> screen_founders(Session &s, std::span<const GenesisDNA> genomes, u32 seed) {
+    u32 count = u32(genomes.size()), batch = std::min(512u, count);
+    std::vector<BodyPhenotype> bodies(count);
+    if (!batch) return bodies;
+    GenesisGpu gpu(s, batch, batch * 24u);
+    for (u32 first = 0; first < count; first += batch) {
+        u32 size = std::min(batch, count - first);
+        u32 batch_seed = first ? mix(seed ^ first) : seed;
+        gpu.upload_dnas_and_spawn(genomes.subspan(first, size), size, batch_seed);
+        gpu.step_develop(batch_seed);
+        s.d.check(s.d.download(bodies.data() + first, gpu.d_bodies.ptr, size * sizeof(BodyPhenotype)), "screen founder phenotypes");
+    }
+    return bodies;
+}
+
+struct SurfaceRequirement {
+    u16 ears{}, glands{}, eyes{}, muscles{};
+    bool matches(const BodyPhenotype &body) const {
+        const auto &cells = body.surface_counts;
+        return cells[TK_EAR] >= ears && cells[TK_GLAND] >= glands && cells[TK_EYE] >= eyes && cells[TK_MUSCLE] >= muscles;
+    }
+};
+
+std::vector<u32> choose_subjects(const std::vector<BodyPhenotype> &bodies, u32 limit,
+                                 std::initializer_list<SurfaceRequirement> preferences) {
+    std::vector<u32> selected;
+    std::vector<bool> used(bodies.size());
+    auto append = [&](SurfaceRequirement needs) {
+        for (u32 i = 0; i < bodies.size() && selected.size() < limit; ++i) {
+            if (!used[i] && needs.matches(bodies[i])) {
+                selected.push_back(i);
+                used[i] = true;
+            }
+        }
+    };
+    for (auto needs : preferences) append(needs);
+    append({}); // Preserve fitness order for remaining seats.
+    return selected;
+}
+
+constexpr float assay_atp_after_delta(float available, float delta, float reserve) {
+    return available + std::max(delta, -std::max(0.0f, available - reserve));
+}
+static_assert(assay_atp_after_delta(5.0f, -2.0f, 10.0f) == 5.0f);
+static_assert(assay_atp_after_delta(11.0f, -2.0f, 10.0f) == 10.0f);
+static_assert(assay_atp_after_delta(5.0f, 2.0f, 10.0f) == 7.0f);
+
 int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
     u32 ck_tick = 0, ck_seed = 0;
     std::vector<GenesisDNA> dnas;
@@ -1905,7 +1945,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
         if (!has_s || i >= crs.size() || crs[i].alive == 1u) alive_idx.push_back(u32(i));
     if (alive_idx.empty()) throw std::runtime_error("checkpoint contains no living probe subjects");
     if (has_s && !crs.empty()) {
-        std::sort(alive_idx.begin(), alive_idx.end(), [&](u32 a, u32 b) {
+        std::stable_sort(alive_idx.begin(), alive_idx.end(), [&](u32 a, u32 b) {
             double fa = (a < crs.size()) ? (double(crs[a].energy_gained) + 14.0 * double(crs[a].offspring) + 0.5 * double(crs[a].num_layers)) : 0.0;
             double fb = (b < crs.size()) ? (double(crs[b].energy_gained) + 14.0 * double(crs[b].offspring) + 0.5 * double(crs[b].num_layers)) : 0.0;
             return fa > fb;
@@ -2167,7 +2207,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
         auto [pre_s1, pre_m1] = measure_cue(false);
         double pre_div = std::fabs(pre_s0 - pre_s1) / std::max(1.0, 0.5 * (pre_s0 + pre_s1));
 
-        // 4 live associative teaching trials: v0 paired with clean food trophallaxis (+DA), v1 paired with bitter cue (-DA)!
+        // 4 live associative teaching trials: v0 paired with food delivery, v1 paired with an ATP cost!
         for (u32 tr = 0; tr < 4u; ++tr) {
             s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "ac tr0");
             for (u32 i = 0; i < 64u; ++i) {
@@ -2199,7 +2239,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             for (u32 k = 0; k < 8u; ++k, ++sim_t) {
                 if (k == 2u) {
                     s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "ac r1d");
-                    for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u) cs[i].atp = std::max(8.0f, cs[i].atp - 1.4f);
+                    for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u) cs[i].atp = assay_atp_after_delta(cs[i].atp, -1.4f, 8.0f);
                     s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "ac r1u");
                 }
                 gpu.step_brains(sim_t, abl); gpu.step_bodies(sim_t, seed, abl);
@@ -2281,7 +2321,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                     s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "sq rf d");
                     for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u) {
                         if (food_v > 0.0f) cs[i].atp += 1.6f;
-                        if (tox_v > 0.0f) cs[i].atp = std::max(8.0f, cs[i].atp - 1.4f);
+                        if (tox_v > 0.0f) cs[i].atp = assay_atp_after_delta(cs[i].atp, -1.4f, 8.0f);
                     }
                     s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "sq rf u");
                 }
@@ -2402,7 +2442,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                     s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "s3 rf d");
                     for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u) {
                         if (food_v > 0.0f) cs[i].atp += 1.8f;
-                        if (tox_v > 0.0f) cs[i].atp = std::max(8.0f, cs[i].atp - 1.6f);
+                        if (tox_v > 0.0f) cs[i].atp = assay_atp_after_delta(cs[i].atp, -1.6f, 8.0f);
                     }
                     s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "s3 rf u");
                 }
@@ -2451,7 +2491,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
     }
 
     // Assay 8: Cortical Predictive-Coding Mismatch Negativity (MMN / Omission Surprise — ZERO External Reward!)
-    // Entrains 64 organisms on 6 unsupervised cycles of v0->v1->v2 (pure NMDA+ACh/BAC predictive plasticity),
+    // Entrains 64 organisms on 6 unsupervised cycles of v0->v1->v2 (local plasticity active),
     // then tests Expected (v0->v1->v2) vs Oddball (v0->v1->v0) vs Omission (v0->v1->silence) — Intact vs No-BAC!
     {
         auto eval_mmn = [&](bool silence_bac) -> std::tuple<double, double, double, double, double> {
@@ -2551,7 +2591,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
     }
 
     // Assay 9: Zero-Shot Compositional Concept Transfer (ZERO LLMs!)
-    // Teaches ONLY atomic grounded cues (v0->food +DA, v1->toxin -DA, v2->neutral social cue),
+    // Teaches ONLY atomic grounded cues (v0 with food, v1 with toxin, v2->neutral social cue),
     // then tests UNSEEN compound phrases NEVER shown in teaching: seq_02 (v0->v2) vs seq_12 (v1->v2)!
     {
         GenesisGpu gpu(s, 64u, 64u * 24u);
@@ -2631,7 +2671,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
 
         // Teach ONLY atomic single-band concepts (NEVER show seq_02 or seq_12 during teaching!):
         for (u32 tr = 0; tr < 4u; ++tr) {
-            // Atomic v0 -> Food (+DA)
+            // Atomic v0 -> food delivery
             s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "zs t0");
             for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u) { cs[i].hp = 100.0f; if (cs[i].atp < 22.0f) { cs[i].atp = 22.0f; cs[i].prev_atp = 22.0f; } }
             s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "zs t0u");
@@ -2648,7 +2688,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                 }
                 gpu.step_brains(sim_t, abl); gpu.step_bodies(sim_t, seed, abl);
             }
-            // Atomic v1 -> Toxin (-DA)
+            // Atomic v1 -> toxin exposure
             s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "zs t1");
             auto p1 = make_pulse(1.6f), pt = make_pulse(0.32f);
             gpu.upload_acoust_band(1u, nullptr, false);
@@ -2657,7 +2697,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             for (u32 k = 0; k < 8u; ++k, ++sim_t) {
                 if (k == 2u) {
                     s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "zs r1d");
-                    for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u) cs[i].atp = std::max(10.0f, cs[i].atp - 1.6f);
+                    for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u) cs[i].atp = assay_atp_after_delta(cs[i].atp, -1.6f, 10.0f);
                     s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "zs r1u");
                 }
                 gpu.step_brains(sim_t, abl); gpu.step_bodies(sim_t, seed, abl);
@@ -2686,42 +2726,41 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                   << "  stdp_edits=" << zs_ed << '\n';
     }
 
+    const auto screened = screen_founders(s, cohort, mix(seed ^ 0xaa00u));
+    auto count_surface = [&](SurfaceRequirement needs) {
+        return std::count_if(screened.begin(), screened.end(), [&](const BodyPhenotype &body) { return needs.matches(body); });
+    };
+    std::cout << "genesis_cohort_screen=hatched  founders=" << screened.size() << "  ears=" << count_surface({.ears = 1})
+              << "  glands=" << count_surface({.glands = 1}) << "  ears_and_glands=" << count_surface({.ears = 1, .glands = 1}) << '\n';
+    auto assay_cohort = [&](std::initializer_list<SurfaceRequirement> preferences) {
+        std::vector<GenesisDNA> candidates;
+        for (u32 i : choose_subjects(screened, 64, preferences)) candidates.push_back(cohort[i]);
+        return candidates;
+    };
+
     // Assay 10: Grounded Spoken Question->Answer Operant Vocal Grounding & Live Rule-Reversal (ZERO LLMs!)
     // Evaluates evolved vocal+auditory organisms in a clean calm chamber:
-    //   Phase 1: Present Q1=(v0->v1) vs Q2=(v1->v0), tutor ONLY via live DA on organisms' OWN syrinx (Q1->v2, Q2->v0)
+    //   Phase 1: Present Q1=(v0->v1) vs Q2=(v1->v0), apply external ATP feedback to the measured band response (Q1->v2, Q2->v0)
     //   Phase 2: Reverse the conversational rule live (Q1->v0, Q2->v2) and test unrewarded reversal flexibility!
     {
         // Select speaking (GLAND>0 & EAR>0) organisms honestly from GPU morphogenesis of the evolved cohort!
-        std::vector<GenesisDNA> qa_cohort;
-        {
-            u32 scan_n = std::min<u32>(512u, u32(cohort.size()));
-            GenesisGpu g_sc(s, 512u, 512u * 16u);
-            g_sc.init_world(mix(seed ^ 0xaa00u), 0u);
-            g_sc.upload_dnas_and_spawn(cohort, scan_n, mix(seed ^ 0xaa00u));
-            g_sc.step_develop(mix(seed ^ 0xaa00u));
-            std::vector<BodyPhenotype> sbps(512u);
-            s.d.check(s.d.download(sbps.data(), g_sc.d_bodies.ptr, 512u * sizeof(BodyPhenotype)), "qa sc bp");
-            for (u32 i = 0; i < scan_n && qa_cohort.size() < 64u; ++i)
-                if (sbps[i].surface_counts[TK_GLAND] >= 2u && sbps[i].surface_counts[TK_EAR] >= 2u) qa_cohort.push_back(cohort[i]);
-            for (u32 i = 0; i < scan_n && qa_cohort.size() < 64u; ++i)
-                if (sbps[i].surface_counts[TK_GLAND] > 0u && sbps[i].surface_counts[TK_EAR] > 0u && !(sbps[i].surface_counts[TK_GLAND] >= 2u && sbps[i].surface_counts[TK_EAR] >= 2u))
-                    qa_cohort.push_back(cohort[i]);
-            for (u32 i = 0; i < scan_n && qa_cohort.size() < 64u; ++i)
-                if (sbps[i].surface_counts[TK_GLAND] > 0u && sbps[i].surface_counts[TK_EAR] == 0u) qa_cohort.push_back(cohort[i]);
-            for (u32 i = 0; i < scan_n && qa_cohort.size() < 64u; ++i)
-                if (sbps[i].surface_counts[TK_GLAND] == 0u) qa_cohort.push_back(cohort[i]);
-            if (qa_cohort.empty()) qa_cohort = cohort;
-        }
+        auto qa_cohort = assay_cohort({{.ears = 2, .glands = 2}, {.ears = 1, .glands = 1}, {.glands = 1}});
         GenesisGpu gpu(s, 64u, 64u * 24u);
         gpu.init_world(mix(seed ^ 0xaaa1u), 0u);
         gpu.upload_dnas_and_spawn(qa_cohort, 64u, mix(seed ^ 0xaaa1u));
         gpu.step_develop(mix(seed ^ 0xaaa1u));
         std::vector<BodyPhenotype> qa_bps(64u);
         s.d.check(s.d.download(qa_bps.data(), gpu.d_bodies.ptr, 64u * sizeof(BodyPhenotype)), "qa bp");
-        std::vector<u8> has_gl(64u, 0u);
-        u32 n_voc_qa = 0u;
+        std::vector<u8> qa_eligible(64u, 0u);
+        u32 n_voc_qa = 0u, n_hearing_emitters = 0u;
         for (u32 i = 0; i < 64u; ++i) {
-            if (qa_bps[i].surface_counts[TK_GLAND] > 0u) { has_gl[i] = 1u; ++n_voc_qa; }
+            if (qa_bps[i].surface_counts[TK_GLAND] > 0u) {
+                ++n_voc_qa;
+                if (qa_bps[i].surface_counts[TK_EAR] > 0u) {
+                    qa_eligible[i] = 1u;
+                    ++n_hearing_emitters;
+                }
+            }
         }
         AblationFlags abl{}; abl.challenge_tier = 0u;
 
@@ -2770,7 +2809,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                 if (k >= 2u) {
                     s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "qa m");
                     bool dirty = false;
-                    for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u && has_gl[i]) {
+                    for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u && qa_eligible[i]) {
                         v0_sum += double(cs[i].mot_vocal0);
                         v2_sum += double(cs[i].mot_vocal2);
                         ++sn;
@@ -2783,8 +2822,8 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                         if (correct) ++hits;
                         if (operant_tutor && k <= 6u) {
                             if (correct && (rewarded[i] & 1u) == 0u) { cs[i].atp += 2.4f; rewarded[i] |= 1u; dirty = true; }
-                            else if (wrong && rewarded[i] == 0u) { cs[i].atp = std::max(10.0f, cs[i].atp - 1.6f); rewarded[i] |= 2u; dirty = true; }
-                            else if (k == 5u && rewarded[i] == 0u) { cs[i].atp = std::max(10.0f, cs[i].atp - 0.9f); rewarded[i] |= 2u; dirty = true; }
+                            else if (wrong && rewarded[i] == 0u) { cs[i].atp = assay_atp_after_delta(cs[i].atp, -1.6f, 10.0f); rewarded[i] |= 2u; dirty = true; }
+                            else if (k == 5u && rewarded[i] == 0u) { cs[i].atp = assay_atp_after_delta(cs[i].atp, -0.9f, 10.0f); rewarded[i] |= 2u; dirty = true; }
                         }
                     }
                     if (dirty) s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "qa rf");
@@ -2814,7 +2853,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
         auto [rev_q2_v0, rev_q2_v2, rev_q2_hit] = run_qa(false, false, true);
         double rev_sep = std::fabs((rev_q1_v0 - rev_q1_v2) - (rev_q2_v0 - rev_q2_v2));
         u64 qa_ed = gpu.read_counters().total_edits;
-        std::cout << "genesis_probe=vocal_qa_grounding  trials=16  vocalists=" << n_voc_qa
+        std::cout << "genesis_probe=vocal_qa_grounding  trials=16  vocalists=" << n_voc_qa << "  eligible=" << n_hearing_emitters
                   << "  pre_sep=" << std::fixed << std::setprecision(3) << pre_sep
                   << "  post_sep=" << post_sep
                   << "  rev_sep=" << rev_sep
@@ -2825,29 +2864,12 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                   << "  stdp_edits=" << qa_ed << '\n';
     }
 
-    // Assay 11: Horizontal Cultural Peer-Teaching (ZERO DA to Student — Pure Acoustic Wavefield Transfer!)
+    // Assay 11: Horizontal Cultural Peer-Teaching (no ATP intervention for the student — Pure Acoustic Wavefield Transfer!)
     // Places 32 isolated (Tutor, Student) pairs in calm chambers 32 tiles apart (Tutor & Student 2.5 tiles apart).
-    // Tutor learns Q1->v2, Q2->v0 via pure operant DA RPE while Student sits beside Tutor receiving ZERO DA!
+    // Tutor learns Q1->v2, Q2->v0 via externally applied ATP feedback while Student sits beside Tutor receiving no ATP intervention.
     // Measures whether naive Student's unrewarded spoken vocal output shifts toward its Tutor's dialect!
     {
-        std::vector<GenesisDNA> pt_cohort;
-        {
-            u32 scan_n = std::min<u32>(512u, u32(cohort.size()));
-            GenesisGpu g_sc(s, 512u, 512u * 16u);
-            g_sc.init_world(mix(seed ^ 0xbb00u), 0u);
-            g_sc.upload_dnas_and_spawn(cohort, scan_n, mix(seed ^ 0xbb00u));
-            g_sc.step_develop(mix(seed ^ 0xbb00u));
-            std::vector<BodyPhenotype> sbps(512u);
-            s.d.check(s.d.download(sbps.data(), g_sc.d_bodies.ptr, 512u * sizeof(BodyPhenotype)), "pt sc bp");
-            for (u32 i = 0; i < scan_n && pt_cohort.size() < 64u; ++i)
-                if (sbps[i].surface_counts[TK_GLAND] >= 2u && sbps[i].surface_counts[TK_EAR] >= 2u) pt_cohort.push_back(cohort[i]);
-            for (u32 i = 0; i < scan_n && pt_cohort.size() < 64u; ++i)
-                if (sbps[i].surface_counts[TK_GLAND] > 0u && sbps[i].surface_counts[TK_EAR] > 0u && !(sbps[i].surface_counts[TK_GLAND] >= 2u && sbps[i].surface_counts[TK_EAR] >= 2u))
-                    pt_cohort.push_back(cohort[i]);
-            for (u32 i = 0; i < scan_n && pt_cohort.size() < 64u; ++i)
-                if (sbps[i].surface_counts[TK_GLAND] > 0u && sbps[i].surface_counts[TK_EAR] == 0u) pt_cohort.push_back(cohort[i]);
-            while (pt_cohort.size() < 64u && !cohort.empty()) pt_cohort.push_back(cohort[pt_cohort.size() % cohort.size()]);
-        }
+        auto pt_cohort = assay_cohort({{.ears = 2, .glands = 2}, {.ears = 1, .glands = 1}, {.glands = 1}});
         GenesisGpu gpu(s, 64u, 64u * 24u);
         gpu.init_world(mix(seed ^ 0xbbb1u), 0u);
         gpu.wb.num_reefs = 0u; // Calm anechoic chamber: pure 2D GPU acoustic wavefield with zero toxic decoy reefs or apex predators!
@@ -2955,11 +2977,11 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                             ++tn; if (ok) ++th;
                             if (tutor_da && k <= 6u) {
                                 if (ok && (rew[i] & 1u) == 0u) { cs[i].atp += 2.4f; rew[i] |= 1u; dirty = true; }
-                                else if (bad && rew[i] == 0u) { cs[i].atp = std::max(10.0f, cs[i].atp - 1.6f); rew[i] |= 2u; dirty = true; }
-                                else if (k == 5u && rew[i] == 0u) { cs[i].atp = std::max(10.0f, cs[i].atp - 0.9f); rew[i] |= 2u; dirty = true; }
+                                else if (bad && rew[i] == 0u) { cs[i].atp = assay_atp_after_delta(cs[i].atp, -1.6f, 10.0f); rew[i] |= 2u; dirty = true; }
+                                else if (k == 5u && rew[i] == 0u) { cs[i].atp = assay_atp_after_delta(cs[i].atp, -0.9f, 10.0f); rew[i] |= 2u; dirty = true; }
                             }
                         } else {
-                            // STRICTLY ZERO DA to Student! Pure unsupervised acoustic wavefield social imprinting!
+                            // STRICTLY no ATP intervention for the student! Pure unsupervised acoustic wavefield social imprinting!
                             sv0 += double(cs[i].mot_vocal0); sv2 += double(cs[i].mot_vocal2);
                             ++sn; if (ok) ++sh;
                         }
@@ -2974,18 +2996,18 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
 
         // Authentic 2-Phase Songbird / Infant Cultural Apprenticeship (Feher 2009 / Brainard & Doupe 2013):
         // Phase A (12 solo tutor trials): Adult Tutors learn Q1->v2, Q2->v0 while Naive Students wait out of earshot (ZERO training!).
-        // Phase B (14 paired apprenticeship trials): Naive Students (age<120, STRICTLY ZERO DA!) listen 2.5 tiles from skilled Tutors
+        // Phase B (14 paired apprenticeship trials): Naive Students (age<120, no ATP intervention!) listen 2.5 tiles from skilled Tutors
         //   over the live 2D GPU acoustic wavefield.
-        // Phase C (Solo Test): Students are tested SOLO (out of Tutor earshot, ZERO DA!) to measure pure learned cultural knowledge!
+        // Phase C (Solo Test): Students are tested SOLO (out of Tutor earshot, no ATP intervention.) to measure pure learned cultural knowledge!
         auto [pr1_v0, pr1_v2, pr1_h, pr1_th] = run_pt(true, false, false);
         auto [pr2_v0, pr2_v2, pr2_h, pr2_th] = run_pt(false, false, false);
         double pre_stu_sep = std::fabs((pr1_v2 - pr1_v0) - (pr2_v2 - pr2_v0));
         double pre_stu_hit = 0.5 * (pr1_h + pr2_h);
-        // Phase A: Adult Tutors master Q1->v2, Q2->v0 solo (16 trials, Students out of earshot, ZERO DA!)
+        // Phase A: Adult Tutors master Q1->v2, Q2->v0 solo (16 trials, Students out of earshot, no ATP intervention.)
         for (u32 tr = 0; tr < 16u; ++tr) { run_pt(true, true, false); run_pt(false, true, false); }
-        // Phase B: Naive Juvenile Students move within 2.5 tiles for pure unsupervised acoustic-wavefield apprenticeship (ZERO DA to Student!)
+        // Phase B: Naive Juvenile Students move within 2.5 tiles for pure unsupervised acoustic-wavefield apprenticeship (no ATP intervention for the student!)
         for (u32 tr = 0; tr < 16u; ++tr) { run_pt(true, true, true); run_pt(false, true, true); }
-        // Phase C: Independent Solo Test (Students separated out of Tutor earshot, ZERO DA!)
+        // Phase C: Independent Solo Test (Students separated out of Tutor earshot, no ATP intervention.)
         auto [po1_v0, po1_v2, po1_h, po1_th] = run_pt(true, false, false);
         auto [po2_v0, po2_v2, po2_h, po2_th] = run_pt(false, false, false);
         double post_stu_sep = std::fabs((po1_v2 - po1_v0) - (po2_v2 - po2_v0));
@@ -3002,28 +3024,11 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
     }
 
     // Assay 12: Episodic Pitch-Black Stimulus-Specific Working-Memory Attractor & Delayed Spoken Recall!
-    // Trains Q1=(v0->v1)->v2 vs Q2=(v1->v0)->v0 via pure live DA RPE, then tests TWO pitch-black 24-tick silent delays:
+    // Trains Q1=(v0->v1)->v2 vs Q2=(v1->v0)->v0 via externally applied ATP feedback, then tests TWO pitch-black 24-tick silent delays:
     // Measures genuine stimulus-specific hidden cortical population vector separation `cos_dist = 1 - cos(vec_A, vec_B)`
     // across deep layers L1..Lmax during total sensory darkness AND delayed spoken recall accuracy (ZERO LLMs!).
     {
-        std::vector<GenesisDNA> dm_cohort;
-        {
-            u32 scan_n = std::min<u32>(512u, u32(cohort.size()));
-            GenesisGpu g_sc(s, 512u, 512u * 16u);
-            g_sc.init_world(mix(seed ^ 0xcc00u), 0u);
-            g_sc.upload_dnas_and_spawn(cohort, scan_n, mix(seed ^ 0xcc00u));
-            g_sc.step_develop(mix(seed ^ 0xcc00u));
-            std::vector<BodyPhenotype> sbps(512u);
-            s.d.check(s.d.download(sbps.data(), g_sc.d_bodies.ptr, 512u * sizeof(BodyPhenotype)), "dm sc bp");
-            for (u32 i = 0; i < scan_n && dm_cohort.size() < 64u; ++i)
-                if (sbps[i].surface_counts[TK_GLAND] >= 2u && sbps[i].surface_counts[TK_EAR] >= 2u) dm_cohort.push_back(cohort[i]);
-            for (u32 i = 0; i < scan_n && dm_cohort.size() < 64u; ++i)
-                if (sbps[i].surface_counts[TK_GLAND] > 0u && sbps[i].surface_counts[TK_EAR] > 0u && !(sbps[i].surface_counts[TK_GLAND] >= 2u && sbps[i].surface_counts[TK_EAR] >= 2u))
-                    dm_cohort.push_back(cohort[i]);
-            for (u32 i = 0; i < scan_n && dm_cohort.size() < 64u; ++i)
-                if (sbps[i].surface_counts[TK_EAR] > 0u && sbps[i].surface_counts[TK_GLAND] == 0u) dm_cohort.push_back(cohort[i]);
-            while (dm_cohort.size() < 64u && !cohort.empty()) dm_cohort.push_back(cohort[dm_cohort.size() % cohort.size()]);
-        }
+        auto dm_cohort = assay_cohort({{.ears = 2, .glands = 2}, {.ears = 1, .glands = 1}, {.ears = 1}});
         GenesisGpu gpu(s, 64u, 64u * 24u);
         gpu.init_world(mix(seed ^ 0xccc1u), 0u);
         gpu.upload_dnas_and_spawn(dm_cohort, 64u, mix(seed ^ 0xccc1u));
@@ -3079,7 +3084,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                         bool ok = is_q1 ? av2 : av0;
                         bool bad = (is_q1 ? av0 : av2) || cm;
                         if (ok && (rew[i] & 1u) == 0u) { cs[i].atp += 2.4f; rew[i] |= 1u; dirty = true; }
-                        else if (bad && rew[i] == 0u) { cs[i].atp = std::max(10.0f, cs[i].atp - 1.6f); rew[i] |= 2u; dirty = true; }
+                        else if (bad && rew[i] == 0u) { cs[i].atp = assay_atp_after_delta(cs[i].atp, -1.6f, 10.0f); rew[i] |= 2u; dirty = true; }
                     }
                     if (dirty) s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "dm tf");
                 }
@@ -3231,26 +3236,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
     // acoustic question `v2` in BOTH contexts! Stateless reflexes score 0.00 separation; solving requires
     // deep prefrontal working memory + apical BAC context gating + BTSP vocal learning (Ctx A + v2 -> v0, Ctx B + v2 -> v1)!
     {
-        std::vector<GenesisDNA> cx_cohort;
-        {
-            u32 scan_n = std::min<u32>(512u, u32(cohort.size()));
-            GenesisGpu g_sc(s, 512u, 512u * 16u);
-            g_sc.init_world(mix(seed ^ 0xdd00u), 0u);
-            g_sc.upload_dnas_and_spawn(cohort, scan_n, mix(seed ^ 0xdd00u));
-            g_sc.step_develop(mix(seed ^ 0xdd00u));
-            std::vector<BodyPhenotype> sbps(512u);
-            s.d.check(s.d.download(sbps.data(), g_sc.d_bodies.ptr, 512u * sizeof(BodyPhenotype)), "cx sc bp");
-            for (u32 i = 0; i < scan_n && cx_cohort.size() < 64u; ++i)
-                if (sbps[i].surface_counts[TK_GLAND] >= 2u && sbps[i].surface_counts[TK_EAR] >= 2u && sbps[i].surface_counts[TK_EYE] > 0u)
-                    cx_cohort.push_back(cohort[i]);
-            for (u32 i = 0; i < scan_n && cx_cohort.size() < 64u; ++i)
-                if (sbps[i].surface_counts[TK_GLAND] >= 2u && sbps[i].surface_counts[TK_EAR] >= 2u && sbps[i].surface_counts[TK_EYE] == 0u)
-                    cx_cohort.push_back(cohort[i]);
-            for (u32 i = 0; i < scan_n && cx_cohort.size() < 64u; ++i)
-                if (sbps[i].surface_counts[TK_GLAND] > 0u && sbps[i].surface_counts[TK_EAR] > 0u && !(sbps[i].surface_counts[TK_GLAND] >= 2u && sbps[i].surface_counts[TK_EAR] >= 2u))
-                    cx_cohort.push_back(cohort[i]);
-            while (cx_cohort.size() < 64u && !cohort.empty()) cx_cohort.push_back(cohort[cx_cohort.size() % cohort.size()]);
-        }
+        auto cx_cohort = assay_cohort({{.ears = 2, .glands = 2, .eyes = 1}, {.ears = 2, .glands = 2}, {.ears = 1, .glands = 1}});
         GenesisGpu gpu(s, 64u, 64u * 24u);
         gpu.init_world(mix(seed ^ 0xddd1u), 0u);
         gpu.upload_dnas_and_spawn(cx_cohort, 64u, mix(seed ^ 0xddd1u));
@@ -3326,8 +3312,8 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                         if (ok) ++hits;
                         if (tutor_da && k <= 6u) {
                             if (ok && (rew[i] & 1u) == 0u) { cs[i].atp += 2.4f; rew[i] |= 1u; dirty = true; }
-                            else if (bad && rew[i] == 0u) { cs[i].atp = std::max(10.0f, cs[i].atp - 1.6f); rew[i] |= 2u; dirty = true; }
-                            else if (k == 5u && rew[i] == 0u) { cs[i].atp = std::max(10.0f, cs[i].atp - 0.9f); rew[i] |= 2u; dirty = true; }
+                            else if (bad && rew[i] == 0u) { cs[i].atp = assay_atp_after_delta(cs[i].atp, -1.6f, 10.0f); rew[i] |= 2u; dirty = true; }
+                            else if (k == 5u && rew[i] == 0u) { cs[i].atp = assay_atp_after_delta(cs[i].atp, -0.9f, 10.0f); rew[i] |= 2u; dirty = true; }
                         }
                     }
                     if (dirty) s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "cx rf");
@@ -3363,32 +3349,14 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
     }
 
     // Assay 14: Grounded 3-Concept Referential Naming & Zero-Audio Cross-Modal Recall (ZERO LLMs!)
-    // Teaches 3 distinct grounded multimodal concepts via live operant DA RPE on organisms' own 3-fold syrinx:
+    // Teaches 3 distinct grounded multimodal concepts via external ATP feedback on organisms' own 3-fold syrinx:
     //   Concept 0 (Sunlit Food Reef): bright light + chem_c + v0 -> speak v0
     //   Concept 1 (Predator Danger):  dark + acoust_p rumble + v1 -> speak v1
     //   Concept 2 (Mineral Tool):     moderate light + chem_a + v2 -> speak v2
     // Then tests BOTH (1) 3-way multimodal spoken naming accuracy AND (2) ZERO-AUDIO pure sensory-to-speech recall
     // (can the spiking mind name Food / Danger / Mineral purely from vision/chemistry/rumble with ZERO vocal prompt?)
     {
-        std::vector<GenesisDNA> nm_cohort;
-        {
-            u32 scan_n = std::min<u32>(512u, u32(cohort.size()));
-            GenesisGpu g_sc(s, 512u, 512u * 16u);
-            g_sc.init_world(mix(seed ^ 0xee00u), 0u);
-            g_sc.upload_dnas_and_spawn(cohort, scan_n, mix(seed ^ 0xee00u));
-            g_sc.step_develop(mix(seed ^ 0xee00u));
-            std::vector<BodyPhenotype> sbps(512u);
-            s.d.check(s.d.download(sbps.data(), g_sc.d_bodies.ptr, 512u * sizeof(BodyPhenotype)), "nm sc bp");
-            for (u32 i = 0; i < scan_n && nm_cohort.size() < 64u; ++i)
-                if (sbps[i].surface_counts[TK_GLAND] >= 3u && sbps[i].surface_counts[TK_EAR] >= 2u) nm_cohort.push_back(cohort[i]);
-            for (u32 i = 0; i < scan_n && nm_cohort.size() < 64u; ++i)
-                if (sbps[i].surface_counts[TK_GLAND] >= 2u && sbps[i].surface_counts[TK_EAR] >= 2u && sbps[i].surface_counts[TK_GLAND] < 3u)
-                    nm_cohort.push_back(cohort[i]);
-            for (u32 i = 0; i < scan_n && nm_cohort.size() < 64u; ++i)
-                if (sbps[i].surface_counts[TK_GLAND] > 0u && !(sbps[i].surface_counts[TK_GLAND] >= 2u && sbps[i].surface_counts[TK_EAR] >= 2u))
-                    nm_cohort.push_back(cohort[i]);
-            while (nm_cohort.size() < 64u && !cohort.empty()) nm_cohort.push_back(cohort[nm_cohort.size() % cohort.size()]);
-        }
+        auto nm_cohort = assay_cohort({{.ears = 2, .glands = 3}, {.ears = 2, .glands = 2}, {.glands = 1}});
         GenesisGpu gpu(s, 64u, 64u * 24u);
         gpu.init_world(mix(seed ^ 0xeee1u), 0u);
         gpu.upload_dnas_and_spawn(nm_cohort, 64u, mix(seed ^ 0xeee1u));
@@ -3459,8 +3427,8 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                         if (ok) ++hits;
                         if (tutor_da && k <= 6u) {
                             if (ok && (rew[i] & 1u) == 0u) { cs[i].atp += 2.4f; rew[i] |= 1u; dirty = true; }
-                            else if (bad && rew[i] == 0u) { cs[i].atp = std::max(10.0f, cs[i].atp - 1.6f); rew[i] |= 2u; dirty = true; }
-                            else if (k == 5u && rew[i] == 0u) { cs[i].atp = std::max(10.0f, cs[i].atp - 0.9f); rew[i] |= 2u; dirty = true; }
+                            else if (bad && rew[i] == 0u) { cs[i].atp = assay_atp_after_delta(cs[i].atp, -1.6f, 10.0f); rew[i] |= 2u; dirty = true; }
+                            else if (k == 5u && rew[i] == 0u) { cs[i].atp = assay_atp_after_delta(cs[i].atp, -0.9f, 10.0f); rew[i] |= 2u; dirty = true; }
                         }
                     }
                     if (dirty) s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "nm rf");
@@ -3500,22 +3468,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
     // Window 2 presents the IDENTICAL acoustic cue `v1` in both phrases -> impossible for single-phoneme
     // reflexes or unordered bags; requires grounded working-memory state transition & sequential motor planning!
     {
-        std::vector<GenesisDNA> p2_cohort;
-        {
-            u32 scan_n = std::min<u32>(512u, u32(cohort.size()));
-            GenesisGpu g_sc(s, 512u, 512u * 16u);
-            g_sc.init_world(mix(seed ^ 0xff00u), 0u);
-            g_sc.upload_dnas_and_spawn(cohort, scan_n, mix(seed ^ 0xff00u));
-            g_sc.step_develop(mix(seed ^ 0xff00u));
-            std::vector<BodyPhenotype> sbps(512u);
-            s.d.check(s.d.download(sbps.data(), g_sc.d_bodies.ptr, 512u * sizeof(BodyPhenotype)), "p2 sc bp");
-            for (u32 i = 0; i < scan_n && p2_cohort.size() < 64u; ++i)
-                if (sbps[i].surface_counts[TK_GLAND] >= 2u && sbps[i].surface_counts[TK_EAR] >= 2u) p2_cohort.push_back(cohort[i]);
-            for (u32 i = 0; i < scan_n && p2_cohort.size() < 64u; ++i)
-                if (sbps[i].surface_counts[TK_GLAND] > 0u && !(sbps[i].surface_counts[TK_GLAND] >= 2u && sbps[i].surface_counts[TK_EAR] >= 2u))
-                    p2_cohort.push_back(cohort[i]);
-            while (p2_cohort.size() < 64u && !cohort.empty()) p2_cohort.push_back(cohort[p2_cohort.size() % cohort.size()]);
-        }
+        auto p2_cohort = assay_cohort({{.ears = 2, .glands = 2}, {.glands = 1}});
         GenesisGpu gpu(s, 64u, 64u * 24u);
         gpu.init_world(mix(seed ^ 0xfff1u), 0u);
         gpu.upload_dnas_and_spawn(p2_cohort, 64u, mix(seed ^ 0xfff1u));
@@ -3587,8 +3540,8 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                         if (crisp && w1_v[i] < 0) w1_v[i] = int(b);
                         if (tutor_da && k <= 4u) {
                             if (crisp && b == want1 && (rew1[i] & 1u) == 0u) { cs[i].atp += 2.4f; rew1[i] |= 1u; dirty = true; }
-                            else if (vs[b] > 0.12f && rew1[i] == 0u) { cs[i].atp = std::max(10.0f, cs[i].atp - 1.6f); rew1[i] |= 2u; dirty = true; }
-                            else if (k == 3u && rew1[i] == 0u) { cs[i].atp = std::max(10.0f, cs[i].atp - 0.9f); rew1[i] |= 2u; dirty = true; }
+                            else if (vs[b] > 0.12f && rew1[i] == 0u) { cs[i].atp = assay_atp_after_delta(cs[i].atp, -1.6f, 10.0f); rew1[i] |= 2u; dirty = true; }
+                            else if (k == 3u && rew1[i] == 0u) { cs[i].atp = assay_atp_after_delta(cs[i].atp, -0.9f, 10.0f); rew1[i] |= 2u; dirty = true; }
                         }
                     }
                     if (dirty) s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "p2 r1");
@@ -3618,8 +3571,8 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                         if (crisp && w2_v[i] < 0) w2_v[i] = int(b);
                         if (tutor_da && k <= 4u) {
                             if (crisp && b == want2 && (rew2[i] & 1u) == 0u) { cs[i].atp += 2.4f; rew2[i] |= 1u; dirty = true; }
-                            else if (vs[b] > 0.12f && rew2[i] == 0u) { cs[i].atp = std::max(10.0f, cs[i].atp - 1.6f); rew2[i] |= 2u; dirty = true; }
-                            else if (k == 3u && rew2[i] == 0u) { cs[i].atp = std::max(10.0f, cs[i].atp - 0.9f); rew2[i] |= 2u; dirty = true; }
+                            else if (vs[b] > 0.12f && rew2[i] == 0u) { cs[i].atp = assay_atp_after_delta(cs[i].atp, -1.6f, 10.0f); rew2[i] |= 2u; dirty = true; }
+                            else if (k == 3u && rew2[i] == 0u) { cs[i].atp = assay_atp_after_delta(cs[i].atp, -0.9f, 10.0f); rew2[i] |= 2u; dirty = true; }
                         }
                     }
                     if (dirty) s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "p2 r2");
@@ -3668,23 +3621,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
     //   Directive B (v2 -> v0 = "HALT/HOLD"): brake & hold still (mot_thrust <= 0.18)
     // Impossible for single-phoneme reflexes; completes the full bidirectional grounded language loop (ZERO LLMs!)
     {
-        std::vector<GenesisDNA> ic_cohort;
-        {
-            u32 scan_n = std::min<u32>(512u, u32(cohort.size()));
-            GenesisGpu g_sc(s, 512u, 512u * 16u);
-            g_sc.init_world(mix(seed ^ 0x1600u), 0u);
-            g_sc.upload_dnas_and_spawn(cohort, scan_n, mix(seed ^ 0x1600u));
-            g_sc.step_develop(mix(seed ^ 0x1600u));
-            std::vector<BodyPhenotype> sbps(512u);
-            s.d.check(s.d.download(sbps.data(), g_sc.d_bodies.ptr, 512u * sizeof(BodyPhenotype)), "ic sc bp");
-            for (u32 i = 0; i < scan_n && ic_cohort.size() < 64u; ++i)
-                if (sbps[i].surface_counts[TK_EAR] >= 2u && sbps[i].surface_counts[TK_MUSCLE] >= 2u) ic_cohort.push_back(cohort[i]);
-            for (u32 i = 0; i < scan_n && ic_cohort.size() < 64u; ++i)
-                if (sbps[i].surface_counts[TK_EAR] > 0u && sbps[i].surface_counts[TK_MUSCLE] > 0u &&
-                    !(sbps[i].surface_counts[TK_EAR] >= 2u && sbps[i].surface_counts[TK_MUSCLE] >= 2u))
-                    ic_cohort.push_back(cohort[i]);
-            while (ic_cohort.size() < 64u && !cohort.empty()) ic_cohort.push_back(cohort[ic_cohort.size() % cohort.size()]);
-        }
+        auto ic_cohort = assay_cohort({{.ears = 2, .muscles = 2}, {.ears = 1, .muscles = 1}});
         GenesisGpu gpu(s, 64u, 64u * 24u);
         gpu.init_world(mix(seed ^ 0x1601u), 0u);
         gpu.upload_dnas_and_spawn(ic_cohort, 64u, mix(seed ^ 0x1601u));
@@ -3759,9 +3696,9 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                         double lo_thr = std::max(0.06, base_act[i] - 0.010);
                         if (is_go) {
                             if (act >= hi_thr && (rew[i] & 1u) == 0u) { cs[i].atp += 2.6f; rew[i] |= 1u; dirty = true; }
-                            else if (k >= 2u && act <= lo_thr && (rew[i] & 2u) == 0u) { cs[i].atp = std::max(10.0f, cs[i].atp - 1.8f); rew[i] |= 2u; dirty = true; }
+                            else if (k >= 2u && act <= lo_thr && (rew[i] & 2u) == 0u) { cs[i].atp = assay_atp_after_delta(cs[i].atp, -1.8f, 10.0f); rew[i] |= 2u; dirty = true; }
                         } else {
-                            if (act >= hi_thr && (rew[i] & 2u) == 0u) { cs[i].atp = std::max(10.0f, cs[i].atp - 1.8f); rew[i] |= 2u; dirty = true; }
+                            if (act >= hi_thr && (rew[i] & 2u) == 0u) { cs[i].atp = assay_atp_after_delta(cs[i].atp, -1.8f, 10.0f); rew[i] |= 2u; dirty = true; }
                             else if (k == 4u && (rew[i] & 2u) == 0u && (rew[i] & 1u) == 0u) { cs[i].atp += 2.6f; rew[i] |= 1u; dirty = true; }
                         }
                     }
@@ -3815,25 +3752,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
     // are 100% IDENTICAL across Phrase X and Phrase Y -> Window 3 requires cortical working memory surviving THROUGH
     // an intervening shared speech act (`v1`) to select `v2` vs `v0` (ZERO LLMs, ZERO hardcoded grammar!)
     {
-        std::vector<GenesisDNA> p3_cohort;
-        {
-            u32 scan_n = std::min<u32>(512u, u32(cohort.size()));
-            GenesisGpu g_sc(s, 512u, 512u * 16u);
-            g_sc.init_world(mix(seed ^ 0x1700u), 0u);
-            g_sc.upload_dnas_and_spawn(cohort, scan_n, mix(seed ^ 0x1700u));
-            g_sc.step_develop(mix(seed ^ 0x1700u));
-            std::vector<BodyPhenotype> sbps(512u);
-            s.d.check(s.d.download(sbps.data(), g_sc.d_bodies.ptr, 512u * sizeof(BodyPhenotype)), "p3 sc bp");
-            for (u32 i = 0; i < scan_n && p3_cohort.size() < 64u; ++i)
-                if (sbps[i].surface_counts[TK_EAR] >= 2u && sbps[i].surface_counts[TK_GLAND] >= 3u) p3_cohort.push_back(cohort[i]);
-            for (u32 i = 0; i < scan_n && p3_cohort.size() < 64u; ++i)
-                if (sbps[i].surface_counts[TK_EAR] >= 2u && sbps[i].surface_counts[TK_GLAND] == 2u) p3_cohort.push_back(cohort[i]);
-            for (u32 i = 0; i < scan_n && p3_cohort.size() < 64u; ++i)
-                if (sbps[i].surface_counts[TK_EAR] > 0u && sbps[i].surface_counts[TK_GLAND] > 0u &&
-                    !(sbps[i].surface_counts[TK_EAR] >= 2u && sbps[i].surface_counts[TK_GLAND] >= 2u))
-                    p3_cohort.push_back(cohort[i]);
-            while (p3_cohort.size() < 64u && !cohort.empty()) p3_cohort.push_back(cohort[p3_cohort.size() % cohort.size()]);
-        }
+        auto p3_cohort = assay_cohort({{.ears = 2, .glands = 3}, {.ears = 2, .glands = 2}, {.ears = 1, .glands = 1}});
         GenesisGpu gpu(s, 64u, 64u * 24u);
         gpu.init_world(mix(seed ^ 0x1701u), 0u);
         gpu.upload_dnas_and_spawn(p3_cohort, 64u, mix(seed ^ 0x1701u));
@@ -3913,8 +3832,8 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                             if (crisp && wv[wi][i] < 0) wv[wi][i] = int(b);
                             if (tutor_da && k <= 4u) {
                                 if (crisp && b == want[wi] && (rew[wi][i] & 1u) == 0u) { cs[i].atp += 2.4f; rew[wi][i] |= 1u; dirty = true; }
-                                else if (vs[b] > 0.12f && rew[wi][i] == 0u) { cs[i].atp = std::max(10.0f, cs[i].atp - 1.6f); rew[wi][i] |= 2u; dirty = true; }
-                                else if (k == 3u && rew[wi][i] == 0u) { cs[i].atp = std::max(10.0f, cs[i].atp - 0.9f); rew[wi][i] |= 2u; dirty = true; }
+                                else if (vs[b] > 0.12f && rew[wi][i] == 0u) { cs[i].atp = assay_atp_after_delta(cs[i].atp, -1.6f, 10.0f); rew[wi][i] |= 2u; dirty = true; }
+                                else if (k == 3u && rew[wi][i] == 0u) { cs[i].atp = assay_atp_after_delta(cs[i].atp, -0.9f, 10.0f); rew[wi][i] |= 2u; dirty = true; }
                             }
                         }
                         if (dirty) s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "p3 wr");
@@ -3964,30 +3883,10 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
     // Assay 18: Novel Zero-Shot Cross-Modal Delayed Concept-Action Generalization (ZERO LLMs!)
     // Trains grounded multimodal concepts WITHOUT dark delay (Food+v0 -> v1 => speak v0 & GO; Danger+v2 -> v1 => speak v2 & HALT).
     // Then tests on an UNSEEN HELD-OUT COMBINATION: PURE ZERO-AUDIO sensory concept (vision/chem OR rumble ONLY, NO v0/v2!)
-    // -> 8 ticks PITCH-BLACK SILENT WORKING-MEMORY DELAY -> IDENTICAL neutral `v1` query -> ZERO DA!
+    // -> 8 ticks PITCH-BLACK SILENT WORKING-MEMORY DELAY -> IDENTICAL neutral `v1` query -> no ATP intervention.
     // Evaluates joint zero-shot spoken concept naming + grounded embodied motor execution across an unseen dark delay!
     {
-        std::vector<GenesisDNA> g18_cohort;
-        {
-            u32 scan_n = std::min<u32>(512u, u32(cohort.size()));
-            GenesisGpu g_sc(s, 512u, 512u * 16u);
-            g_sc.init_world(mix(seed ^ 0x1800u), 0u);
-            g_sc.upload_dnas_and_spawn(cohort, scan_n, mix(seed ^ 0x1800u));
-            g_sc.step_develop(mix(seed ^ 0x1800u));
-            std::vector<BodyPhenotype> sbps(512u);
-            s.d.check(s.d.download(sbps.data(), g_sc.d_bodies.ptr, 512u * sizeof(BodyPhenotype)), "g18 sc bp");
-            for (u32 i = 0; i < scan_n && g18_cohort.size() < 64u; ++i)
-                if (sbps[i].surface_counts[TK_EYE] > 0u && sbps[i].surface_counts[TK_EAR] >= 2u && sbps[i].surface_counts[TK_GLAND] >= 2u && sbps[i].surface_counts[TK_MUSCLE] >= 2u)
-                    g18_cohort.push_back(cohort[i]);
-            for (u32 i = 0; i < scan_n && g18_cohort.size() < 64u; ++i)
-                if (sbps[i].surface_counts[TK_EAR] >= 2u && sbps[i].surface_counts[TK_GLAND] >= 2u && sbps[i].surface_counts[TK_MUSCLE] >= 2u && sbps[i].surface_counts[TK_EYE] == 0u)
-                    g18_cohort.push_back(cohort[i]);
-            for (u32 i = 0; i < scan_n && g18_cohort.size() < 64u; ++i)
-                if (sbps[i].surface_counts[TK_GLAND] > 0u && sbps[i].surface_counts[TK_EAR] > 0u &&
-                    !(sbps[i].surface_counts[TK_EAR] >= 2u && sbps[i].surface_counts[TK_GLAND] >= 2u && sbps[i].surface_counts[TK_MUSCLE] >= 2u))
-                    g18_cohort.push_back(cohort[i]);
-            while (g18_cohort.size() < 64u && !cohort.empty()) g18_cohort.push_back(cohort[g18_cohort.size() % cohort.size()]);
-        }
+        auto g18_cohort = assay_cohort({{.ears = 2, .glands = 2, .eyes = 1, .muscles = 2}, {.ears = 2, .glands = 2, .muscles = 2}, {.ears = 1, .glands = 1}});
         GenesisGpu gpu(s, 64u, 64u * 24u);
         gpu.init_world(mix(seed ^ 0x1801u), 0u);
         gpu.upload_dnas_and_spawn(g18_cohort, 64u, mix(seed ^ 0x1801u));
@@ -4078,8 +3977,8 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                             bool voc_bad = (vs[b] > 0.12f && !voc_ok);
                             bool mot_ok = is_food ? (act >= base_act[i] + 0.02) : (act <= base_act[i] + 0.01);
                             if (voc_ok && (rew[i] & 1u) == 0u) { cs[i].atp += (mot_ok ? 2.6f : 1.8f); rew[i] |= 1u; dirty = true; }
-                            else if (voc_bad && rew[i] == 0u) { cs[i].atp = std::max(10.0f, cs[i].atp - 1.6f); rew[i] |= 2u; dirty = true; }
-                            else if (k == 4u && rew[i] == 0u) { cs[i].atp = std::max(10.0f, cs[i].atp - 0.9f); rew[i] |= 2u; dirty = true; }
+                            else if (voc_bad && rew[i] == 0u) { cs[i].atp = assay_atp_after_delta(cs[i].atp, -1.6f, 10.0f); rew[i] |= 2u; dirty = true; }
+                            else if (k == 4u && rew[i] == 0u) { cs[i].atp = assay_atp_after_delta(cs[i].atp, -0.9f, 10.0f); rew[i] |= 2u; dirty = true; }
                         }
                     }
                     if (dirty) s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "g18 qr");
@@ -4138,23 +4037,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
     // identical dark `v1` query. Measures deep prefrontal representation survival (`epi_cos_dist`) THROUGH active
     // distractors AND unrewarded spoken episodic recall (`pre_hit -> post_hit`)!
     {
-        std::vector<GenesisDNA> e19_cohort;
-        {
-            u32 scan_n = std::min<u32>(512u, u32(cohort.size()));
-            GenesisGpu g_sc(s, 512u, 512u * 16u);
-            g_sc.init_world(mix(seed ^ 0x1900u), 0u);
-            g_sc.upload_dnas_and_spawn(cohort, scan_n, mix(seed ^ 0x1900u));
-            g_sc.step_develop(mix(seed ^ 0x1900u));
-            std::vector<BodyPhenotype> sbps(512u);
-            s.d.check(s.d.download(sbps.data(), g_sc.d_bodies.ptr, 512u * sizeof(BodyPhenotype)), "e19 sc bp");
-            for (u32 i = 0; i < scan_n && e19_cohort.size() < 64u; ++i)
-                if (sbps[i].surface_counts[TK_EAR] >= 2u && sbps[i].surface_counts[TK_GLAND] >= 2u) e19_cohort.push_back(cohort[i]);
-            for (u32 i = 0; i < scan_n && e19_cohort.size() < 64u; ++i)
-                if (sbps[i].surface_counts[TK_EAR] > 0u && sbps[i].surface_counts[TK_GLAND] > 0u &&
-                    !(sbps[i].surface_counts[TK_EAR] >= 2u && sbps[i].surface_counts[TK_GLAND] >= 2u))
-                    e19_cohort.push_back(cohort[i]);
-            while (e19_cohort.size() < 64u && !cohort.empty()) e19_cohort.push_back(cohort[e19_cohort.size() % cohort.size()]);
-        }
+        auto e19_cohort = assay_cohort({{.ears = 2, .glands = 2}, {.ears = 1, .glands = 1}});
         GenesisGpu gpu(s, 64u, 64u * 24u);
         gpu.init_world(mix(seed ^ 0x1901u), 0u);
         gpu.upload_dnas_and_spawn(e19_cohort, 64u, mix(seed ^ 0x1901u));
@@ -4256,8 +4139,8 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                             bool ok = (crisp && b == want_b);
                             bool bad = (vs[b] > 0.12f && !ok);
                             if (ok && (rew[i] & 1u) == 0u) { cs[i].atp += 2.4f; rew[i] |= 1u; dirty = true; }
-                            else if (bad && rew[i] == 0u) { cs[i].atp = std::max(10.0f, cs[i].atp - 1.6f); rew[i] |= 2u; dirty = true; }
-                            else if (k == 4u && rew[i] == 0u) { cs[i].atp = std::max(10.0f, cs[i].atp - 0.9f); rew[i] |= 2u; dirty = true; }
+                            else if (bad && rew[i] == 0u) { cs[i].atp = assay_atp_after_delta(cs[i].atp, -1.6f, 10.0f); rew[i] |= 2u; dirty = true; }
+                            else if (k == 4u && rew[i] == 0u) { cs[i].atp = assay_atp_after_delta(cs[i].atp, -0.9f, 10.0f); rew[i] |= 2u; dirty = true; }
                         }
                     }
                     if (dirty) s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "e19 qr");
@@ -4309,30 +4192,14 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
     }
 
     // Assay 20: Relational Transitive Inference (Grounded A > B, B > C => Zero-Shot A > C / C < A — ZERO LLMs!)
-    // Teaches ONLY adjacent relational pairs via live operant DA RPE on organisms' own 3-fold syrinx:
+    // Teaches ONLY adjacent relational pairs via external ATP feedback on organisms' own 3-fold syrinx:
     //   (A -> B) => v0 ("First > Second"),  (B -> A) => v2 ("First < Second")
     //   (B -> C) => v0 ("First > Second"),  (C -> B) => v2 ("First < Second")
     // Notice B requires BOTH v0 and v2 depending on relational order (impossible for single-item reflexes!).
-    // Then tests UNSEEN HELD-OUT NON-ADJACENT TRANSITIVE DEDUCTION (ZERO DA, NEVER TRAINED TOGETHER!):
+    // Then tests UNSEEN HELD-OUT NON-ADJACENT TRANSITIVE DEDUCTION (no ATP intervention, NEVER TRAINED TOGETHER!):
     //   (A -> C) => v0 ("A > C")  and  (C -> A) => v2 ("C < A")!
     {
-        std::vector<GenesisDNA> t20_cohort;
-        {
-            u32 scan_n = std::min<u32>(512u, u32(cohort.size()));
-            GenesisGpu g_sc(s, 512u, 512u * 16u);
-            g_sc.init_world(mix(seed ^ 0x2000u), 0u);
-            g_sc.upload_dnas_and_spawn(cohort, scan_n, mix(seed ^ 0x2000u));
-            g_sc.step_develop(mix(seed ^ 0x2000u));
-            std::vector<BodyPhenotype> sbps(512u);
-            s.d.check(s.d.download(sbps.data(), g_sc.d_bodies.ptr, 512u * sizeof(BodyPhenotype)), "t20 sc bp");
-            for (u32 i = 0; i < scan_n && t20_cohort.size() < 64u; ++i)
-                if (sbps[i].surface_counts[TK_EAR] >= 2u && sbps[i].surface_counts[TK_GLAND] >= 2u) t20_cohort.push_back(cohort[i]);
-            for (u32 i = 0; i < scan_n && t20_cohort.size() < 64u; ++i)
-                if (sbps[i].surface_counts[TK_EAR] > 0u && sbps[i].surface_counts[TK_GLAND] > 0u &&
-                    !(sbps[i].surface_counts[TK_EAR] >= 2u && sbps[i].surface_counts[TK_GLAND] >= 2u))
-                    t20_cohort.push_back(cohort[i]);
-            while (t20_cohort.size() < 64u && !cohort.empty()) t20_cohort.push_back(cohort[t20_cohort.size() % cohort.size()]);
-        }
+        auto t20_cohort = assay_cohort({{.ears = 2, .glands = 2}, {.ears = 1, .glands = 1}});
         GenesisGpu gpu(s, 64u, 64u * 24u);
         gpu.init_world(mix(seed ^ 0x2001u), 0u);
         gpu.upload_dnas_and_spawn(t20_cohort, 64u, mix(seed ^ 0x2001u));
@@ -4416,8 +4283,8 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                             bool ok = (crisp && b == want_b);
                             bool bad = (vs[b] > 0.12f && !ok);
                             if (ok && (rew[i] & 1u) == 0u) { cs[i].atp += 2.4f; rew[i] |= 1u; dirty = true; }
-                            else if (bad && rew[i] == 0u) { cs[i].atp = std::max(10.0f, cs[i].atp - 1.6f); rew[i] |= 2u; dirty = true; }
-                            else if (k == 4u && rew[i] == 0u) { cs[i].atp = std::max(10.0f, cs[i].atp - 0.9f); rew[i] |= 2u; dirty = true; }
+                            else if (bad && rew[i] == 0u) { cs[i].atp = assay_atp_after_delta(cs[i].atp, -1.6f, 10.0f); rew[i] |= 2u; dirty = true; }
+                            else if (k == 4u && rew[i] == 0u) { cs[i].atp = assay_atp_after_delta(cs[i].atp, -0.9f, 10.0f); rew[i] |= 2u; dirty = true; }
                         }
                     }
                     if (dirty) s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "t20 qr");
@@ -4567,7 +4434,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                     gpu.step_brains(sim_t, abl);
                     if (k == 2u) {
                         s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "t21 pdl");
-                        for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u) cs[i].atp = std::max(10.0f, cs[i].atp - 1.8f);
+                        for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u) cs[i].atp = assay_atp_after_delta(cs[i].atp, -1.8f, 10.0f);
                         s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "t21 pul");
                     }
                     gpu.step_bodies(sim_t, seed, abl);
@@ -4737,81 +4604,28 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
     for (size_t i = 0; i < dnas.size(); ++i)
         if (!has_s || i >= crs.size() || crs[i].alive == 1u) cand_idx.push_back(u32(i));
     if (cand_idx.empty()) throw std::runtime_error("checkpoint contains no living conversation subjects");
-    std::sort(cand_idx.begin(), cand_idx.end(), [&](u32 a, u32 b) {
+    std::stable_sort(cand_idx.begin(), cand_idx.end(), [&](u32 a, u32 b) {
         double sa = (has_s && a < crs.size()) ? (double(crs[a].energy_gained) + 14.0 * double(crs[a].offspring)) : 0.0;
         double sb = (has_s && b < crs.size()) ? (double(crs[b].energy_gained) + 14.0 * double(crs[b].offspring)) : 0.0;
         return sa > sb;
     });
-    u32 n_eval = std::min<u32>(u32(cand_idx.size()), 256u);
-    std::vector<GenesisDNA> top_dnas;
-    for (u32 i = 0; i < n_eval; ++i) top_dnas.push_back(dnas[cand_idx[i]]);
+    std::vector<GenesisDNA> ranked;
+    ranked.reserve(cand_idx.size());
+    for (u32 i : cand_idx) ranked.push_back(dnas[i]);
+    const auto screened = screen_founders(s, ranked, ck_seed ^ 0x7777u);
+    auto picked = choose_subjects(screened, group_n, {{.ears = 1, .glands = 1, .eyes = 1}, {.ears = 1, .glands = 1}, {.ears = 1}, {.glands = 1}});
+    u32 best_i = cand_idx[picked.front()];
+    std::vector<GenesisDNA> champ;
+    for (u32 i : picked) champ.push_back(ranked[i]);
+    while (champ.size() < group_n) champ.push_back(ranked[picked.front()]);
+    std::cout << "genesis_converse_screen=hatched  founders=" << screened.size() << "  distinct_selected=" << picked.size() << '\n';
 
     GenesisGpu gpu(s, 256u, 256u * 24u);
-    gpu.init_world(ck_seed ^ 0x7777u, 0u);
-    gpu.upload_dnas_and_spawn(top_dnas, n_eval, ck_seed ^ 0x7777u);
-    gpu.step_develop(ck_seed ^ 0x7777u);
-    std::vector<BodyPhenotype> top_bps(256u);
-    s.d.check(s.d.download(top_bps.data(), gpu.d_bodies.ptr, 256u * sizeof(BodyPhenotype)), "conv scan bp");
-
-    std::vector<u32> picked;
-    // Prefer full multimodal stereo/3-fold deep-cortex speakers (EYE + EAR>=2 + GLAND>=3 + MUSCLE + >=6L deep cortex) honestly from GPU!
-    for (u32 i = 0; i < n_eval && picked.size() < group_n; ++i) {
-        if (top_bps[i].surface_counts[TK_EYE] > 0u && top_bps[i].surface_counts[TK_EAR] >= 2u &&
-            top_bps[i].surface_counts[TK_GLAND] >= 3u && top_bps[i].surface_counts[TK_MUSCLE] > 0u &&
-            top_bps[i].grown_layers >= 6u && top_bps[i].active_neurons >= 400u)
-            picked.push_back(cand_idx[i]);
-    }
-    for (u32 i = 0; i < n_eval && picked.size() < group_n; ++i) {
-        u32 idx_c = cand_idx[i];
-        if (std::find(picked.begin(), picked.end(), idx_c) == picked.end() &&
-            top_bps[i].surface_counts[TK_EYE] > 0u && top_bps[i].surface_counts[TK_EAR] >= 2u &&
-            top_bps[i].surface_counts[TK_GLAND] >= 3u && top_bps[i].surface_counts[TK_MUSCLE] > 0u && top_bps[i].active_neurons >= 64u)
-            picked.push_back(idx_c);
-    }
-    for (u32 i = 0; i < n_eval && picked.size() < group_n; ++i) {
-        u32 idx_c = cand_idx[i];
-        if (std::find(picked.begin(), picked.end(), idx_c) == picked.end() &&
-            top_bps[i].surface_counts[TK_EYE] > 0u && top_bps[i].surface_counts[TK_EAR] >= 2u &&
-            top_bps[i].surface_counts[TK_GLAND] >= 2u && top_bps[i].surface_counts[TK_MUSCLE] > 0u && top_bps[i].active_neurons >= 16u)
-            picked.push_back(idx_c);
-    }
-    for (u32 i = 0; i < n_eval && picked.size() < group_n; ++i) {
-        u32 idx_c = cand_idx[i];
-        if (std::find(picked.begin(), picked.end(), idx_c) == picked.end() &&
-            top_bps[i].surface_counts[TK_EAR] >= 2u && top_bps[i].surface_counts[TK_GLAND] >= 2u &&
-            top_bps[i].surface_counts[TK_MUSCLE] > 0u && top_bps[i].active_neurons >= 8u)
-            picked.push_back(idx_c);
-    }
-    for (u32 i = 0; i < n_eval && picked.size() < group_n; ++i) {
-        u32 idx_c = cand_idx[i];
-        if (std::find(picked.begin(), picked.end(), idx_c) == picked.end() &&
-            top_bps[i].surface_counts[TK_EAR] >= 2u && top_bps[i].surface_counts[TK_GLAND] >= 2u && top_bps[i].active_neurons >= 8u)
-            picked.push_back(idx_c);
-    }
-    for (u32 i = 0; i < n_eval && picked.size() < group_n; ++i) {
-        u32 idx_c = cand_idx[i];
-        if (std::find(picked.begin(), picked.end(), idx_c) == picked.end() &&
-            top_bps[i].surface_counts[TK_EAR] > 0u && top_bps[i].surface_counts[TK_GLAND] > 0u && top_bps[i].active_neurons >= 8u)
-            picked.push_back(idx_c);
-    }
-    for (u32 i = 0; i < n_eval && picked.size() < group_n; ++i) {
-        u32 idx_c = cand_idx[i];
-        if (std::find(picked.begin(), picked.end(), idx_c) == picked.end() &&
-            top_bps[i].surface_counts[TK_EAR] > 0u && top_bps[i].active_neurons >= 8u)
-            picked.push_back(idx_c);
-    }
-    for (u32 i = 0; i < n_eval && picked.size() < group_n; ++i) {
-        u32 idx_c = cand_idx[i];
-        if (std::find(picked.begin(), picked.end(), idx_c) == picked.end()) picked.push_back(idx_c);
-    }
-    while (picked.size() < group_n) picked.push_back(cand_idx[0]);
-
-    u32 best_i = picked[0];
-    std::vector<GenesisDNA> champ;
-    for (u32 idx_c : picked) champ.push_back(dnas[idx_c]);
-
     // Emit live world + creatures + 3D brain + seed-to-creature visual snapshot of this colony for the consolidated infographic!
-    {
+    if (!journal::metrics_only()) {
+        gpu.init_world(ck_seed ^ 0x7777u);
+        gpu.upload_dnas_and_spawn(champ, group_n, ck_seed ^ 0x7777u);
+        gpu.step_develop(ck_seed ^ 0x7777u);
         AblationFlags a_cv{}; a_cv.challenge_tier = 1u;
         for (u32 t = 0; t < 16u; ++t) {
             gpu.step_world(t, 0u, 1u, ck_seed ^ 0x7777u);
@@ -4825,7 +4639,6 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
         s.d.check(s.d.download(ccrs.data(), gpu.d_creatures.ptr, 256u * sizeof(CreatureState)), "conv vis crs");
         s.d.check(s.d.download(cbps.data(), gpu.d_bodies.ptr, 256u * sizeof(BodyPhenotype)), "conv vis bps");
         u32 vis_lead = 0u;
-        for (u32 i = 0; i < n_eval; ++i) if (cand_idx[i] == best_i && ccrs[i].alive == 1u) { vis_lead = i; break; }
         if (ccrs[vis_lead].alive != 1u) {
             for (u32 i = 0; i < 256u; ++i) if (ccrs[i].alive == 1u) { vis_lead = i; break; }
         }
@@ -4833,7 +4646,7 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
     }
 
     gpu.init_world(ck_seed ^ 0x7777u, 0u);
-    // Prepare clean temperate calm aquatic dialogue chamber (ZERO frostbite DA=-1.00 or mountain wall interference!)
+    // Prepare clean temperate calm aquatic dialogue chamber (uniform temperature and open terrain)
     {
         std::vector<float> flat_l(WORLD_CELLS, 0.72f), flat_ter(WORLD_CELLS, 1.15f);
         std::vector<u8> flat_m(WORLD_CELLS, MAT_LOAM);
@@ -5025,7 +4838,7 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
             bool is_a = (cmd == "ask_apex" || cmd == "teach_obj_apex_v2" || cmd == "teach_obj_apex_v0");
             bool is_p = (cmd == "ask_prey" || cmd == "teach_obj_prey_v1");
             if (is_f) {
-                // Place sunlit visual food reef 4.5 tiles ahead of each agent (pure optical recognition, clean DA=0.00 on ask_food!)
+                // Place sunlit visual food reef 4.5 tiles ahead of each agent (pure optical recognition, no ATP delivery on ask_food)
                 std::vector<float> fl(WORLD_CELLS, 0.72f), fc(WORLD_CELLS, 0.0f);
                 for (u32 a = 0; a < group_n; ++a) {
                     u32 ox = u32(i32(cs[a].x + std::cos(cs[a].theta) * 4.5f + 512.0f) & i32(WORLD_MASK));
@@ -5093,7 +4906,7 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
                 if (k == 2u && atp_delta != 0.0f) {
                     s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, group_n * sizeof(CreatureState)), "conv rf d");
                     for (u32 a = 0; a < group_n; ++a)
-                        if (cs[a].alive == 1u) cs[a].atp = std::max(14.0f, cs[a].atp + atp_delta);
+                        if (cs[a].alive == 1u) cs[a].atp = assay_atp_after_delta(cs[a].atp, atp_delta, 14.0f);
                     s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), group_n * sizeof(CreatureState)), "conv rf u");
                 }
                 gpu.step_world(sim_tick, 0u, 0u, ck_seed);
@@ -5232,7 +5045,7 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
             if (k == 2u && direct_atp_delta != 0.0f) {
                 s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, group_n * sizeof(CreatureState)), "conv rf d");
                 for (u32 a = 0; a < group_n; ++a)
-                    if (cs[a].alive == 1u) cs[a].atp = std::max(14.0f, cs[a].atp + direct_atp_delta);
+                    if (cs[a].alive == 1u) cs[a].atp = assay_atp_after_delta(cs[a].atp, direct_atp_delta, 14.0f);
                 s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), group_n * sizeof(CreatureState)), "conv rf u");
             }
             gpu.step_world(sim_tick, 0u, 0u, ck_seed);
@@ -5256,7 +5069,7 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
                         else if (v1 > 0.14f && v1 > v0 + 0.02f && v1 > v2 + 0.02f) dom = 1;
                         else if (v2 > 0.14f && v2 > v0 + 0.02f && v2 > v1 + 0.02f) dom = 2;
                         if (dom == operant_target && (qa_rewarded[a] & 1u) == 0u) { cs[a].atp += 2.4f; qa_rewarded[a] |= 1u; dirty = true; }
-                        else if ((dom >= 0 || (v0 > 0.14f && v2 > 0.14f)) && qa_rewarded[a] == 0u) { cs[a].atp = std::max(14.0f, cs[a].atp - 1.8f); qa_rewarded[a] |= 2u; dirty = true; }
+                        else if ((dom >= 0 || (v0 > 0.14f && v2 > 0.14f)) && qa_rewarded[a] == 0u) { cs[a].atp = assay_atp_after_delta(cs[a].atp, -1.8f, 14.0f); qa_rewarded[a] |= 2u; dirty = true; }
                     }
                     if (operant_target2 >= 0 && k >= 6u && k <= 9u) {
                         float v0 = cs[a].mot_vocal0, v1 = cs[a].mot_vocal1, v2 = cs[a].mot_vocal2;
@@ -5265,7 +5078,7 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
                         else if (v1 > 0.14f && v1 > v0 + 0.02f && v1 > v2 + 0.02f) dom = 1;
                         else if (v2 > 0.14f && v2 > v0 + 0.02f && v2 > v1 + 0.02f) dom = 2;
                         if (dom == operant_target2 && (qa_rewarded2[a] & 1u) == 0u) { cs[a].atp += 2.4f; qa_rewarded2[a] |= 1u; dirty = true; }
-                        else if ((dom >= 0 || (v0 > 0.14f && v2 > 0.14f)) && qa_rewarded2[a] == 0u) { cs[a].atp = std::max(14.0f, cs[a].atp - 1.8f); qa_rewarded2[a] |= 2u; dirty = true; }
+                        else if ((dom >= 0 || (v0 > 0.14f && v2 > 0.14f)) && qa_rewarded2[a] == 0u) { cs[a].atp = assay_atp_after_delta(cs[a].atp, -1.8f, 14.0f); qa_rewarded2[a] |= 2u; dirty = true; }
                     }
                     if (operant_target3 >= 0 && k >= 11u && k <= 14u) {
                         float v0 = cs[a].mot_vocal0, v1 = cs[a].mot_vocal1, v2 = cs[a].mot_vocal2;
@@ -5274,15 +5087,15 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
                         else if (v1 > 0.14f && v1 > v0 + 0.02f && v1 > v2 + 0.02f) dom = 1;
                         else if (v2 > 0.14f && v2 > v0 + 0.02f && v2 > v1 + 0.02f) dom = 2;
                         if (dom == operant_target3 && (qa_rewarded3[a] & 1u) == 0u) { cs[a].atp += 2.4f; qa_rewarded3[a] |= 1u; dirty = true; }
-                        else if ((dom >= 0 || (v0 > 0.14f && v2 > 0.14f)) && qa_rewarded3[a] == 0u) { cs[a].atp = std::max(14.0f, cs[a].atp - 1.8f); qa_rewarded3[a] |= 2u; dirty = true; }
+                        else if ((dom >= 0 || (v0 > 0.14f && v2 > 0.14f)) && qa_rewarded3[a] == 0u) { cs[a].atp = assay_atp_after_delta(cs[a].atp, -1.8f, 14.0f); qa_rewarded3[a] |= 2u; dirty = true; }
                     }
                     if (motor_target >= 0 && k >= 5u && k <= 8u) {
                         float act = cs[a].mot_thrust + 0.5f * cs[a].mot_eat;
                         if (motor_target == 1) {
                             if (act >= 0.24f && (mot_rewarded[a] & 1u) == 0u) { cs[a].atp += 2.6f; mot_rewarded[a] |= 1u; dirty = true; }
-                            else if (k >= 6u && act < 0.16f && (mot_rewarded[a] & 2u) == 0u) { cs[a].atp = std::max(10.0f, cs[a].atp - 1.8f); mot_rewarded[a] |= 2u; dirty = true; }
+                            else if (k >= 6u && act < 0.16f && (mot_rewarded[a] & 2u) == 0u) { cs[a].atp = assay_atp_after_delta(cs[a].atp, -1.8f, 10.0f); mot_rewarded[a] |= 2u; dirty = true; }
                         } else {
-                            if (cs[a].mot_thrust >= 0.20f && (mot_rewarded[a] & 2u) == 0u) { cs[a].atp = std::max(10.0f, cs[a].atp - 1.8f); mot_rewarded[a] |= 2u; dirty = true; }
+                            if (cs[a].mot_thrust >= 0.20f && (mot_rewarded[a] & 2u) == 0u) { cs[a].atp = assay_atp_after_delta(cs[a].atp, -1.8f, 10.0f); mot_rewarded[a] |= 2u; dirty = true; }
                             else if (k == 8u && mot_rewarded[a] == 0u) { cs[a].atp += 2.6f; mot_rewarded[a] |= 1u; dirty = true; }
                         }
                     }
@@ -5378,10 +5191,10 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
 
 int command(int argc, char **argv) {
     if (argc < 3 || std::string_view(argv[2]) == "--help") {
-        std::cout << R"(Axion Genesis v70.1  |  Blackwell SM 12.0 Pure-Emergence Embodied Artificial Life
+        std::cout << R"(Axion Genesis v70.2  |  Blackwell SM 12.0 Pure-Emergence Embodied Artificial Life
 
   ./axion genesis bench    [--pop N] [--substeps S] [--repeats R] [--world 256|512|1024]
-  ./axion genesis evolve   [--pop N] [--max-areas L] [--max-syn-slabs S] [--world 256|512|1024] [--ticks T] [--seed S] [--challenge 0|1|2] [--controls] [--rescue] [--load FILE] [--save FILE] [--video FILE] [--video-title TITLE]
+  ./axion genesis evolve   [--pop N] [--max-areas L] [--max-syn-slabs S] [--world 256|512|1024] [--ticks T] [--seed S] [--challenge 0|1|2] [--controls] [--rescue] [--stop-on-extinction] [--load FILE] [--save FILE] [--video FILE] [--video-title TITLE]
   ./axion genesis inspect  --load FILE
   ./axion genesis probe    --load FILE [--ticks N] [--seed S]
   ./axion genesis converse --load FILE [--group 1..4] [--script "teach_qa_01_v2,teach_qa_10_v0,ask_01,ask_10,ctx_food,distract,teach_ctx_v0,ctx_danger,distract,teach_ctx_v2,ctx_food,distract,ask_ctx,teach_rel_ab,teach_rel_bc,ask_rel_ac"]
@@ -5424,12 +5237,13 @@ objects on zero-spill 4 B/synapse Blackwell v4.u32 slabs) in a 256x256 / 512x512
 
     if (sub == "evolve") {
         u32 pop_n = 512, max_layers = 0, max_syn_slabs = 0, world_size = WORLD_W, ticks = 2000, seed = 42, challenge = 1;
-        bool controls = false, rescue = false;
-        std::string load_path, save_path, video_path, video_title = "AXION GENESIS V70.1";
+        bool controls = false, rescue = false, stop_on_extinction = false;
+        std::string load_path, save_path, video_path, video_title = "AXION GENESIS V70.2";
         for (int i = 3; i < argc; ++i) {
             std::string_view f = argv[i];
             if (f == "--controls") { controls = true; continue; }
             if (f == "--rescue") { rescue = true; continue; }
+            if (f == "--stop-on-extinction") { stop_on_extinction = true; continue; }
             if (++i >= argc) throw std::invalid_argument("missing value for " + std::string(f));
             if (f == "--pop") pop_n = parse_u32(argv[i], 64, MAX_POP, f);
             else if (f == "--max-areas" || f == "--max-layers") max_layers = parse_u32(argv[i], 64, 131072, f);
@@ -5455,7 +5269,7 @@ objects on zero-spill 4 B/synapse Blackwell v4.u32 slabs) in a 256x256 / 512x512
             }
         }
         if (max_layers == 0) max_layers = pop_n * 20u;
-        return run_evolve(s, pop_n, max_layers, ticks, seed, challenge, controls, load_path, save_path, video_path, video_title, world_size, max_syn_slabs, rescue);
+        return run_evolve(s, pop_n, max_layers, ticks, seed, challenge, controls, load_path, save_path, video_path, video_title, world_size, max_syn_slabs, rescue, stop_on_extinction);
     }
 
     if (sub == "inspect") {

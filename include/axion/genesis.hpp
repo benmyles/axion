@@ -107,11 +107,11 @@ enum TissueKind : u8 {
     TK_CHEM = 5,      // Chemoreceptor: senses local chem/temp gradients & fires spikes down olfactory axons!
     TK_EAR = 6,       // Mechano-acoustic hair cell: senses 3-band waves at its physical L/R body offset!
     TK_GRASP = 7,     // Manipulator / mandible / builder: spikes drive digging, pod pickup/cracking, building, eating!
-    TK_GLAND = 8,     // Secretory / catalytic / vocalizer / photophore: spikes drive A+B->C, 2-band vocal, kin share!
+    TK_GLAND = 8,     // Secretory effector for catalysis, light and three acoustic bands
     TK_NEU_EXC = 9,   // Excitatory spiking neuron (pyramidal/granule with evolved tau + active apical BAC plateau!)
-    TK_NEU_PV = 10,   // Fast-spiking somatic inhibitory interneuron (strict Dale's Law, gamma WTA / striatum-like)
-    TK_NEU_SST = 11,  // Dendritic apical inhibitory interneuron (strict Dale's Law, predictive gating)
-    TK_NEU_MOD = 12,  // Neuromodulatory spiking hub (VTA/BF intrinsic predictive DA & ACh projection!)
+    TK_NEU_PV = 10,   // Fast-spiking inhibitory cell
+    TK_NEU_SST = 11,  // Inhibitory cell with an evolved projection compartment
+    TK_NEU_MOD = 12,  // Spiking cell that releases an anonymous internal chemical signal
     TK_TYPES = 13
 };
 
@@ -358,8 +358,7 @@ struct WorldBuffers {
     u64 *chem;             // Packed 4x fp16 closed-mass chemistry: [chem_a, chem_b, chem_c, chem_d]
     u64 *chem_next;        // Packed 4x fp16 next tick chemistry
     u64 *acoust;           // Packed 4x fp16 2D wavefields: [p, v0, v1, v2] (lanes 0..3)
-    u64 *acoust_prev;      // Packed 4x fp16 previous tick wavefields
-    u64 *acoust_next;      // Packed 4x fp16 next tick wavefields
+    u64 *acoust_prev;      // Read the previous center sample, then overwrite it with the next wave
     u16 *light;            // fp16 optical irradiance field
     u32 *cell_occ;
     u32 *cell_occ_next;
@@ -382,6 +381,8 @@ struct WorldBuffers {
     u32 bloom_season;  // Current ocean season, including the held-out chemistry reversal
     float *vapor;          // Atmospheric water exchanged with the surface
     float *sediment;       // Finite undissolved mineral stock per tile
+    u32 *occupied_tiles;   // One entry per creature slot, owned by the first body to reach each tile
+    u32 *occupied_tiles_next; // Tile index + 1, or zero for a slot with no tile to clear
 };
 
 AX_FN u32 bloom_phase_at(const WorldBuffers &world, u32 x, u32 y) {

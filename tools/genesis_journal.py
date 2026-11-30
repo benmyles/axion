@@ -67,6 +67,18 @@ def _gen_i(row, key, default=0):
         return int(default)
 
 
+def _probe_score(row, key):
+    if any(name in row and _gen_i(row, name) == 0 for name in ("eligible", "vocalists", "agents", "observers")):
+        return "no subjects"
+    value = _gen_f(row, key, float("nan"))
+    return f"{100 * value:.0f}%" if math.isfinite(value) else "unavailable"
+
+
+def _change_pct(row, key):
+    value = _gen_f(row, key, float("nan"))
+    return f"{value:+.1f}%" if math.isfinite(value) else "undefined"
+
+
 def _obs_card(d, x, y, w, h, eyebrow="", title="", accent=OBS_EMERALD, badge="", subtitle=""):
     d.rect(x, y, w, h, OBS_CARD, 14, f'stroke="{OBS_BORDER}" stroke-width="1.5"')
     d.rect(x + 1, y + 1, w - 2, 3.5, accent, 2, 'opacity="0.88"')
@@ -425,17 +437,6 @@ def _render_brain_3d(d, x, y, w, h, layers_3d, edges_3d, bstats_row, layers_meta
         sy = y_bot - rank * z_step + u * ry_u + v * ry_v
         return (sx, sy)
 
-    def zone_style(lz):
-        if lz == 0:
-            return (OBS_GOLD, "Body & Senses")
-        if lz <= 2:
-            return (OBS_EMERALD, "Vision & Sound")
-        if lz <= 5:
-            return (OBS_CYAN, "Working Memory")
-        if lz <= 7:
-            return ("#58b8ff", "Spatial Map")
-        return (OBS_VIOLET, "Deep Planning")
-
     # 1. Faint 3D vertical wireframe corner pillars connecting bottom (L0) to top layer
     if n_sh >= 2:
         for cgx, cgy in ((0.0, 0.0), (15.0, 0.0), (15.0, 15.0), (0.0, 15.0)):
@@ -451,7 +452,7 @@ def _render_brain_3d(d, x, y, w, h, layers_3d, edges_3d, bstats_row, layers_meta
 
     # 2. Painter's Algorithm: draw each layer slab bottom -> top, interleaving cross-layer axon bundles!
     for rank, (lz, tot_l, grid_s) in enumerate(shown):
-        zcol, zname = zone_style(lz)
+        zcol = OBS_GOLD if lz == 0 else OBS_EMERALD
         c0 = proj(-0.4, -0.4, rank)
         c1 = proj(15.4, -0.4, rank)
         c2 = proj(15.4, 15.4, rank)
@@ -478,13 +479,13 @@ def _render_brain_3d(d, x, y, w, h, layers_3d, edges_3d, bstats_row, layers_meta
                 ecol = OBS_GOLD if ew > 0 else OBS_CORAL
                 op = 0.28
                 sw = 0.80
-            elif sz_orig < tz_orig:  # Rising feedforward signal tract (bottom -> top)
+            elif sz_orig < tz_orig:  # Projection toward a higher layer index
                 mx = 0.5 * (p_src[0] + p_dst[0]) - 13.0
                 my = 0.5 * (p_src[1] + p_dst[1])
                 ecol = OBS_EMERALD if comp == 0 else OBS_CYAN
                 op = min(0.48, 0.18 + abs(ew) / 140.0)
                 sw = 0.90 + min(0.85, abs(ew) / 65.0)
-            else:  # Descending top-down goal / prediction feedback tract (top -> bottom)
+            else:  # Projection toward a lower layer index
                 mx = 0.5 * (p_src[0] + p_dst[0]) + 13.0
                 my = 0.5 * (p_src[1] + p_dst[1])
                 ecol = OBS_VIOLET if ew > 0 else OBS_CORAL
@@ -506,13 +507,13 @@ def _render_brain_3d(d, x, y, w, h, layers_3d, edges_3d, bstats_row, layers_meta
         pts_layer.sort(key=lambda t: t[0])
         for sy, sx, tk in pts_layer:
             col = GEN_TK_COLORS.get(tk, ("#9aa8a1", ""))[0]
-            if tk == 12:  # Reward hub: bright cyan star dot
+            if tk == 12:  # Internal secretory cell
                 d.dot(sx, sy, 5.0, OBS_CYAN, 'opacity="0.38"')
                 d.dot(sx, sy, 2.8, "#f0fdff", f'stroke="{OBS_CYAN}" stroke-width="1.0"')
             elif tk in (4, 6, 8):  # Layer-0 Eyes / Ears / Vocal organ
                 d.dot(sx, sy, 4.8, col, 'opacity="0.36"')
                 d.dot(sx, sy, 2.7, col, 'stroke="#061014" stroke-width="0.6"')
-            elif tk in (10, 11):  # Balance / Feedback-Gate inhibitory neurons
+            elif tk in (10, 11):  # Inhibitory neurons
                 d.dot(sx, sy, 3.6, col, 'opacity="0.22"')
                 d.dot(sx, sy, 2.3, col, 'opacity="0.94"')
             elif tk == 9:  # Signal excitatory neuron
@@ -529,7 +530,7 @@ def _render_brain_3d(d, x, y, w, h, layers_3d, edges_3d, bstats_row, layers_meta
         d.text(lbl_x + 27.0, lbl_y + 1.0, f"L{lz}", 10.2, zcol, MONO, 700, "middle")
 
     # Compact bottom-inside axis hint
-    d.text(x + w * 0.5, y + h - 12, f"True 3D Isometric Stack ({n_sh} of {total_L} cortical layers shown · {len(edge_parsed)} strongest real 3D axon tracts)", 10.6, OBS_MUTED, MONO, 500, "middle")
+    d.text(x + w * 0.5, y + h - 12, f"True 3D Isometric Stack ({n_sh} of {total_L} tissue layers shown · {len(edge_parsed)} strongest real 3D axon tracts)", 10.6, OBS_MUTED, MONO, 500, "middle")
 
 
 def _rescue_additions(summary, ticks):
@@ -572,13 +573,23 @@ def genesis_summary(data):
             population += f" and {rescues:,} rescue additions"
             if "rescues" not in s:
                 population += " (inferred from births, deaths and living counts)"
+        requested = _gen_i(s, "requested_ticks", t_n)
+        duration = f"{t_n:,} of {requested:,} requested ticks" if t_n < requested else f"{t_n:,} ticks"
+        subtitle = f"{alive:,}/{pop:,} slots occupied after {duration} on a {wd_s}×{wd_s} ocean"
+        if alive:
+            subtitle += f" · Gen {mg} · {sp} morphologies · {m_neu:,.0f} mean neurons"
+        rows = [["Living / Births", f"{alive:,} / {births:,}"]]
+        if alive:
+            rows.extend([["Morphologies / Gen", f"{sp} / G{mg}"], ["Brain Layers", f"{m_ar:.1f} avg ({mx_ar} max)"]])
+        else:
+            rows.append(["Completed ticks", f"{t_n:,}"])
         return (
             "Evolved Artificial Life — World, Growth & 3D Spiking Brain",
-            f"{alive:,}/{pop:,} slots occupied after {t_n:,} ticks on a {wd_s}×{wd_s} ocean · Gen {mg} · {sp} morphologies · {m_neu:,.0f} mean neurons",
-            "Average brain size",
-            round(m_neu),
-            " neurons",
-            [["Living / Births", f"{alive:,} / {births:,}"], ["Morphologies / Gen", f"{sp} / G{mg}"], ["Brain Layers", f"{m_ar:.1f} avg ({mx_ar} max)"]],
+            subtitle,
+            "Average brain size" if alive else "Living organisms",
+            round(m_neu) if alive else 0,
+            " neurons" if alive else " organisms",
+            rows,
             [
                 population + ".",
                 "No living organisms remained at the endpoint." if alive == 0 else f"At tick {t_n:,}, survivors averaged {m_neu:,.1f} neurons and {m_ar:.1f} tissue layers. The deepest surviving organism had {mx_ar} layers.",
@@ -592,19 +603,21 @@ def genesis_summary(data):
         qa = pmap.get("vocal_qa_grounding", {})
         cx = pmap.get("context_dependent_dialogue", {})
         e19 = pmap.get("episodic_distractor_reasoning", {})
-        sgain = _gen_f(rev, "stdp_gain_pct")
+        sgain = _gen_f(rev, "stdp_gain_pct", float("nan"))
+        gain_label = _change_pct(rev, "stdp_gain_pct")
+        qa_label = _probe_score(qa, "hit_rate")
+        context_label = _probe_score(cx, "post_hit")
+        memory_label = _probe_score(e19, "post_hit")
         return (
-            "Cognitive Skill Evaluation — World, Growth & 3D Spiking Brain",
-            f"22 automated non-LLM skill tests · Live learning {sgain:+.1f}% · Spoken Q&A {_gen_f(qa,'hit_rate')*100:.0f}% · Context Dialogue {_gen_f(cx,'post_hit')*100:.0f}% · Memory Recall {_gen_f(e19,'post_hit')*100:.0f}%",
-            "Live learning gain",
-            sgain,
-            "%",
-            [["Live Adaptation", f"{sgain:+.1f}%"], ["Spoken Q&A", f"{_gen_f(qa,'hit_rate')*100:.0f}%"], ["Memory Recall", f"{_gen_f(e19,'post_hit')*100:.0f}%"]],
-            [
-                f"Evaluated evolved spiking creatures across 22 physical & cognitive tests with zero LLMs and zero hardcoded rules.",
-                f"Live learning boosted survival {sgain:+.1f}% on unseen shifting worlds; spoken Q&A hit {_gen_f(qa,'hit_rate')*100:.0f}%; memory recall hit {_gen_f(e19,'post_hit')*100:.0f}%.",
-            ],
-            ["Zero LLMs · Zero backpropagation · Real GPU spiking-body evaluation."],
+            "Controlled Behavioral Assays — World, Growth & Spiking Brain",
+            f"{len(probes)} assays · Harvested ATP {gain_label} relative to frozen weights · Spoken Q&A {qa_label} · Context dialogue {context_label}",
+            "Harvested ATP change" if math.isfinite(sgain) else "Assays run",
+            sgain if math.isfinite(sgain) else len(probes),
+            "%" if math.isfinite(sgain) else " assays",
+            [["ATP change", gain_label], ["Spoken Q&A", qa_label], ["Memory recall", memory_label]],
+            [f"The intact and frozen arms harvested {_gen_f(rev,'intact_atp'):,.1f} and {_gen_f(rev,'frozen_atp'):,.1f} ATP across two held-out worlds.",
+             f"Spoken Q&A had {_gen_i(qa,'eligible',_gen_i(qa,'vocalists'))} eligible subjects."],
+            [],
         )
 
     if convs:
@@ -631,7 +644,7 @@ def genesis_summary(data):
         gsyn = _gen_f(inf, "Gsyn_ops/s")
         return (
             "Blackwell GPU Simulation Engine — World, Growth & 3D Brain",
-            f"4 bytes/synapse · 8 bytes/neuron · {wld.get('grid','256x256')} world · {inf.get('local_B','0')} B register spill across all 12 CUDA kernels",
+            f"4 bytes/synapse · 8 bytes/neuron · {wld.get('grid','256x256')} world · {inf.get('local_B','0')} B local memory in the ocean kernel",
             "Synaptic speed",
             gsyn,
             " GSynOps/s",
@@ -1000,10 +1013,11 @@ def genesis_plate_drawing(data, b):
         ch_ar = _gen_i(bs, "areas", 1)
         _obs_card(
             d, 1134, 550, 1238, 486,
-            "3 · 3D RENDERING OF THE CHAMPION'S EVOLVED SPIKING BRAIN",
-            "Floating 3D Cortical Layers & Real Axon Bundles (Grown Automatically From DNA)",
+            "3 · CELL TYPES AND SYNAPTIC CONNECTIONS",
+            "Projections Across the Featured Organism’s Tissue Layers",
             OBS_CYAN, f"{ch_neu:,} neurons · {ch_syn:,} synapses · {ch_ar} layers",
-            "Real spiking neurons organized into stacked 3D sheets. Weights adapt live during life with zero backpropagation.",
+            ("Dots mark tissue cells. Lines connect the endpoints of sampled synapses." if ch_neu else
+             "This specimen has zero neural cells. Its synapses connect other excitable tissues."),
         )
 
         # Gather 3D layers & 3D edges (with automatic graceful fallback to legacy L0/L1 data)
@@ -1035,7 +1049,7 @@ def genesis_plate_drawing(data, b):
         # Right Side of Panel 3: Plain-English Software-Engineer Brain Guide
         gx_b = 1994
         d.rect(gx_b, 636, 358, 382, OBS_INNER, 10, f'stroke="{OBS_BORDER}" stroke-width="1.2"')
-        d.text(gx_b + 16, 660, "HOW THIS 3D BRAIN WORKS", 11.2, OBS_CYAN, MONO, 700, space=0.9)
+        d.text(gx_b + 16, 660, "CELL AND SYNAPSE MODEL", 11.2, OBS_CYAN, MONO, 700, space=0.9)
 
         regions = [
             (OBS_VIOLET, "Uniform Layers (L0..L63)", "Identical cell equations everywhere — zero designed roles."),
@@ -1051,12 +1065,12 @@ def genesis_plate_drawing(data, b):
             d.text(gx_b + 26, ry + 18, rdesc, 10.4, OBS_SUB, SANS, 400)
 
         d.rule(gx_b + 14, 916, gx_b + 344, 916, OBS_BORDER, 1.0)
-        d.text(gx_b + 16, 935, "NEURON & WIRE COLORS", 10.6, OBS_MUTED, MONO, 700, space=0.8)
+        d.text(gx_b + 16, 935, "CELL AND PROJECTION COLORS", 10.6, OBS_MUTED, MONO, 700, space=0.8)
         bkeys = [
-            (OBS_EMERALD, "Excitatory neuron"),
-            (OBS_CORAL, "Inhibitory neuron"),
+            (OBS_EMERALD, "Excitatory neuron") if ch_neu else (GEN_TK_COLORS[6][0], "Auditory receptor"),
+            (OBS_CORAL, "Inhibitory neuron") if ch_neu else (GEN_TK_COLORS[3][0], "Muscle cell"),
             (OBS_CYAN, "Upward wire (+z)"),
-            (OBS_VIOLET, "Feedback wire (-z)"),
+            (OBS_VIOLET, "Downward wire (-z)"),
         ]
         for ki, (kcol, klbl) in enumerate(bkeys):
             kx = gx_b + 16 + (ki % 2) * 168
@@ -1181,15 +1195,15 @@ def genesis_plate_drawing(data, b):
         persistence = _gen_f(wm, "persist_ratio", float("nan"))
         persistence_label = f"{persistence:.1f}×" if math.isfinite(persistence) else "undefined"
         cards_p = [
-            ("Live Adaptation (Unseen World)", f"{_gen_f(rev,'stdp_gain_pct'):+.1f}%", min(1.0, max(0.05, (_gen_f(rev, "stdp_gain_pct") + 10) / 50.0)), "Relative to frozen weights", OBS_EMERALD),
-            ("Top-Down Feedback Benefit", f"{_gen_f(rev,'bac_gain_pct'):+.1f}%", min(1.0, max(0.05, _gen_f(rev, "bac_gain_pct") / 80.0)), "Relative to silenced apical input", OBS_VIOLET),
+            ("Live Adaptation (Unseen World)", _change_pct(rev, "stdp_gain_pct"), min(1.0, max(0.05, (_gen_f(rev, "stdp_gain_pct") + 10) / 50.0)), "Relative to frozen weights", OBS_EMERALD),
+            ("Top-Down Feedback Benefit", _change_pct(rev, "bac_gain_pct"), min(1.0, max(0.05, _gen_f(rev, "bac_gain_pct") / 80.0)), "Relative to silenced apical input", OBS_VIOLET),
             ("Pitch-Dark Working Memory", persistence_label, min(1.0, math.log10(max(1.0, _gen_f(wm, "persist_ratio"))) / 2.2), "Firing during a 60-tick dark interval", OBS_GOLD),
-            ("Spoken Question & Answer", f"{_gen_f(qa,'hit_rate')*100:.0f}%", _gen_f(qa, "hit_rate"), f"Reversal: {_gen_f(qa,'rev_hit')*100:.0f}%", OBS_CYAN),
-            ("Context-Aware Dialogue", f"{_gen_f(cx,'post_hit')*100:.0f}%", _gen_f(cx, "post_hit"), f"Before training {_gen_f(cx,'pre_hit')*100:.0f}%", OBS_EMERALD),
-            ("Memory Past Distractors", f"{_gen_f(e19,'post_hit')*100:.0f}%", _gen_f(e19, "post_hit"), "Holds episode across interruption", OBS_CYAN),
+            ("Spoken Question & Answer", _probe_score(qa, "hit_rate"), _gen_f(qa, "hit_rate"), f"Reversal {_probe_score(qa, 'rev_hit')}", OBS_CYAN),
+            ("Context-Aware Dialogue", _probe_score(cx, "post_hit"), _gen_f(cx, "post_hit"), f"Before training {_probe_score(cx, 'pre_hit')}", OBS_EMERALD),
+            ("Memory Past Distractors", _probe_score(e19, "post_hit"), _gen_f(e19, "post_hit"), "Response after an interrupting cue", OBS_CYAN),
             ("Peer-to-Peer Teaching", f"{_gen_f(pt,'post_stu_hit')*100:.0f}%", _gen_f(pt, "post_stu_hit"), f"{_gen_i(pt,'peer_replies'):,} post-sound emissions", OBS_GOLD),
-            ("Transitive Reasoning (A>B>C)", f"{_gen_f(t20,'post_trans')*100:.0f}%", _gen_f(t20, "post_trans"), "Never trained directly on A vs C", OBS_VIOLET),
-            ("Action Imitation (No Food)", f"{_gen_f(o22,'post_hit')*100:.0f}%", _gen_f(o22, "post_hit"), f"Blind control: {_gen_f(o22,'blind_hit')*100:.0f}% · {_gen_i(o22,'observed_demonstrations'):,} demonstrations", OBS_COPPER),
+            ("Transitive Reasoning (A>B>C)", _probe_score(t20, "post_trans"), _gen_f(t20, "post_trans"), "Never trained directly on A vs C", OBS_VIOLET),
+            ("Action Imitation (No Food)", _probe_score(o22, "post_hit"), _gen_f(o22, "post_hit"), f"Blind control {_probe_score(o22, 'blind_hit')} · {_gen_i(o22,'observed_demonstrations'):,} demonstrations", OBS_COPPER),
         ]
         for ci, (ct, cv, cfrac, csub, ccol) in enumerate(cards_p):
             kx = 1154 + (ci % 3) * 404
@@ -1198,7 +1212,8 @@ def genesis_plate_drawing(data, b):
             d.text(kx + 14, ky + 24, ct, 11.8, OBS_TEXT, SANS, 600)
             d.text(kx + 376, ky + 25, cv, 16.5, ccol, MONO, 700, "end")
             d.rect(kx + 14, ky + 38, 362, 12, "#0d1f26", 4)
-            d.rect(kx + 14, ky + 38, max(6.0, 362.0 * min(1.0, max(0.0, cfrac))), 12, ccol, 4)
+            if cv not in ("no subjects", "undefined", "unavailable") and cfrac > 0:
+                d.rect(kx + 14, ky + 38, 362.0 * min(1.0, cfrac), 12, ccol, 4)
             d.text(kx + 14, ky + 72, csub, 10.4, OBS_SUB, SANS, 400)
 
     elif convs:
@@ -1262,7 +1277,7 @@ def genesis_plate_drawing(data, b):
             "Saved Checkpoint Anatomy & Brain Complexity",
             OBS_EMERALD, "",
         )
-        d.text(1170, 1200, f"Champion: {ch_neu:,} spiking neurons · {ch_syn:,} synapses · {ch_ar} cortical layers · {ch_cells:,} total cells.", 16, OBS_TEXT, SANS, 600)
+        d.text(1170, 1200, f"Champion: {ch_neu:,} spiking neurons · {ch_syn:,} synapses · {ch_ar} tissue layers · {ch_cells:,} total cells.", 16, OBS_TEXT, SANS, 600)
         d.text(1170, 1240, f"Hardware: {dev_clean} · 4 B/synapse · 8 B/neuron · Zero LLMs · Zero Backprop.", 13, OBS_SUB, MONO, 500)
 
     return d

@@ -40,6 +40,7 @@ struct Session {
         d.check(d.retain(&ctx, device), "retain GPU");
         d.check(d.push(ctx), "activate GPU");
         current = true;
+        d.configure_compression(device);
         char label[256];
         d.check(d.device_name(label, sizeof(label), device), "identify GPU");
         name = label;
@@ -57,14 +58,49 @@ struct Session {
 struct Temporary {
     Driver &d;
     DevicePtr ptr{};
-    Temporary(Driver &driver, size_t bytes) : d(driver) {
-        if (bytes) d.check(d.alloc(&ptr, bytes), "allocate GPU buffer");
+    size_t mapped_bytes{};
+    Temporary(Driver &driver, size_t bytes, bool compress = false) : d(driver) {
+        if (!bytes) return;
+        if (compress && d.compression_granularity) {
+            size_t gran = d.compression_granularity;
+            size_t padding = (gran - bytes % gran) % gran;
+            if (bytes <= size_t(-1) - padding && try_compressed(bytes + padding)) return;
+        }
+        d.check(d.alloc(&ptr, bytes), "allocate GPU buffer");
     }
     ~Temporary() {
-        if (ptr) d.free_mem(ptr);
+        if (mapped_bytes) {
+            d.context_sync();
+            d.unmap(ptr, mapped_bytes);
+            d.free_address(ptr, mapped_bytes);
+        } else if (ptr) {
+            d.free_mem(ptr);
+        }
     }
     Temporary(const Temporary &) = delete;
     Temporary &operator=(const Temporary &) = delete;
+private:
+    bool try_compressed(size_t bytes) {
+        AllocationHandle handle{};
+        if (d.create_allocation(&handle, bytes, &d.compressible, 0)) return false;
+        AllocationProperties actual{};
+        DevicePtr address{};
+        bool reserved = !d.allocation_properties(&actual, handle) && actual.compression == d.compressible.compression &&
+                        !d.reserve_address(&address, bytes, 0, 0, 0);
+        bool mapped = reserved && !d.map(address, bytes, 0, handle, 0);
+        d.release_allocation(handle);
+        if (mapped) {
+            MemoryAccess access{d.compressible.location, 3}; // CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+            if (!d.set_access(address, bytes, &access, 1)) {
+                ptr = address;
+                mapped_bytes = bytes;
+                return true;
+            }
+            d.unmap(address, bytes);
+        }
+        if (reserved) d.free_address(address, bytes);
+        return false;
+    }
 };
 
 } // namespace axion::life::runtime

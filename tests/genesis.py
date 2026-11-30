@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Automated verification suite for Axion Genesis (Blackwell SM 12.0 embodied ALife & CA-DNA SNN)."""
+import json
 import os
 import re
 import struct
@@ -83,6 +84,62 @@ def check_growth_cone_compartment(checkpoint: Path, workdir: Path) -> None:
     assert int(stats["apical_syn"]) > 0 and int(stats["basal_syn"]) == 0, stats
 
 
+def check_extinction_horizon(workdir: Path) -> None:
+    # A single founder with neutral morphogen rules exhausts its reserve in this ocean.
+    genome = bytearray(1568)
+    for rule in range(8):
+        genome[rule * 16 + 6] = 1  # OP_SIGNAL with zero secretion
+    genome[1562] = 15  # Highest inherited reproduction reserve
+    genome[1564:] = bytes([8, 1, 8, 2])
+    fixture = workdir / "single-cell.gen"
+    fixture.write_bytes(struct.pack("<8sIII", b"AXGEN016", 1, 0, 77) + genome)
+    checkpoint = workdir / "extinct-endpoint.gen"
+    journal = workdir / "extinction-journal"
+    args = ["genesis", "evolve", "--world", "256", "--pop", "64", "--ticks", "4096", "--seed", "77", "--load", str(fixture)]
+    def summary(output):
+        return next(parse_kv(line) for line in output.splitlines() if line.startswith("genesis_summary="))
+    early = run_axion([*args, "--stop-on-extinction", "--controls", "--save", str(checkpoint)], journal)
+    selected = summary(early)
+    completed = int(selected["ticks"])
+    assert 0 < completed < 4096 and int(selected["requested_ticks"]) == 4096 and int(selected["alive"]) == 0
+    assert int(selected["founders"]) + int(selected["births"]) == int(selected["deaths"])
+    assert struct.unpack_from("<8sIII", checkpoint.read_bytes())[2] == completed
+    assert max(int(parse_kv(l)["genesis_tick"]) for l in early.splitlines() if l.startswith("genesis_tick=")) == completed
+    drift = next(parse_kv(l) for l in early.splitlines() if l.startswith("genesis_drift="))
+    if int(drift["ticks"]) < 4096:
+        assert int(drift["alive"]) == 0
+    brief = json.loads(next((journal / "runs").glob("*/summary.json")).read_text())
+    assert brief["family"] == "Living organisms" and "4,096 requested ticks" in brief["subtitle"]
+    full = summary(run_axion([*args, "--metrics-only"], journal))
+    assert int(full["ticks"]) == 4096 and full["alive"] == selected["alive"] and full["deaths"] == selected["deaths"]
+    rescued = summary(run_axion([*args, "--stop-on-extinction", "--rescue", "--metrics-only"], journal))
+    assert int(rescued["ticks"]) == 4096 and int(rescued["rescues"]) > 0
+
+
+def check_population_screen(checkpoint: Path, workdir: Path) -> None:
+    # The only gland-bearing founder lies beyond both historical screening cutoffs.
+    dna = checkpoint.read_bytes()[20:20 + 1568]
+    def differentiated(tissue):
+        genome = bytearray(dna)
+        for offset in range(0, 16 * 96, 16):
+            if genome[offset + 6] == 2:
+                genome[offset + 8] = tissue
+        return bytes(genome)
+    rare = workdir / "rare-emitter.gen"
+    rare.write_bytes(struct.pack("<8sIII", b"AXGEN016", 513, 0, 77) + differentiated(2) * 512 + differentiated(8))
+    report = workdir / "screen-journal"
+    probe = run_axion(["genesis", "probe", "--load", str(rare)], report)
+    census = next(parse_kv(l) for l in probe.splitlines() if l.startswith("genesis_cohort_screen="))
+    assert int(census["founders"]) == 513 and int(census["glands"]) == 1 and int(census["ears_and_glands"]) == 0, census
+    qa = next(parse_kv(l) for l in probe.splitlines() if l.startswith("genesis_probe=vocal_qa_grounding "))
+    assert int(qa["eligible"]) == 0 and int(qa["vocalists"]) == 1, qa
+    brief = json.loads(next((report / "runs").glob("*/summary.json")).read_text())
+    assert dict(brief["stats"])["Spoken Q&A"] == "no subjects"
+    conversation = run_axion(["genesis", "converse", "--load", str(rare), "--script", "step 1", "--metrics-only"], report)
+    choice = next(parse_kv(l) for l in conversation.splitlines() if l.startswith("genesis_converse=ready"))
+    assert int(choice["specimen_idx"]) == 512, choice
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory(prefix="axion-genesis-test-") as td:
         tdir = Path(td)
@@ -148,6 +205,8 @@ def main() -> None:
         check_somatic_differentiation(ckpt, tdir)
         check_growth_cone_compartment(ckpt, tdir)
         check_checkpoint_errors(ckpt, tdir)
+        check_extinction_horizon(tdir)
+        check_population_screen(ckpt, tdir)
 
         # 3. Continuous Multi-Epoch --load Resume + Inspect Round-Trip
         ckpt2 = tdir / "colony_epoch2.gen"

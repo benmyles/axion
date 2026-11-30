@@ -15,6 +15,20 @@ using Event = struct CUevent_st *;
 using Stream = struct CUstream_st *;
 using Result = int;
 
+// CUDA Driver VMM ABI. The executable also builds on hosts without CUDA headers.
+using AllocationHandle = unsigned long long;
+struct MemoryLocation { int type; int id; };
+struct AllocationProperties {
+    int type, requested_handles;
+    MemoryLocation location;
+    void *win32_metadata;
+    unsigned char compression, rdma;
+    unsigned short usage;
+    unsigned char reserved[4];
+};
+struct MemoryAccess { MemoryLocation location; int flags; };
+static_assert(sizeof(AllocationProperties) == 32 && sizeof(MemoryAccess) == 12);
+
 struct Driver {
     void *lib = nullptr;
     Result (*init)(unsigned);
@@ -29,6 +43,18 @@ struct Driver {
     Result (*module_free)(Module);
     Result (*function)(Function *, Module, const char *);
     Result (*func_attr)(int *, int, Function);
+    size_t compression_granularity{};
+    AllocationProperties compressible{};
+    Result (*granularity)(size_t *, const AllocationProperties *, int){};
+    Result (*create_allocation)(AllocationHandle *, size_t, const AllocationProperties *, unsigned long long){};
+    Result (*allocation_properties)(AllocationProperties *, AllocationHandle){};
+    Result (*release_allocation)(AllocationHandle){};
+    Result (*reserve_address)(DevicePtr *, size_t, size_t, DevicePtr, unsigned long long){};
+    Result (*free_address)(DevicePtr, size_t){};
+    Result (*map)(DevicePtr, size_t, size_t, AllocationHandle, unsigned long long){};
+    Result (*unmap)(DevicePtr, size_t){};
+    Result (*set_access)(DevicePtr, size_t, const MemoryAccess *, size_t){};
+    Result (*context_sync)(){};
     Result (*alloc)(DevicePtr *, size_t);
     Result (*free_mem)(DevicePtr);
     Result (*upload)(DevicePtr, const void *, size_t);
@@ -53,9 +79,28 @@ struct Driver {
     ~Driver() { if (lib) dlclose(lib); }
 
     template<class T>
-    void load(T &slot, const char *name) {
+    bool find(T &slot, const char *name) {
         slot = reinterpret_cast<T>(dlsym(lib, name));
-        if (!slot) throw std::runtime_error(std::string("missing CUDA driver entry ") + name);
+        return slot != nullptr;
+    }
+    template<class T>
+    void load(T &slot, const char *name) {
+        if (!find(slot, name)) throw std::runtime_error(std::string("missing CUDA driver entry ") + name);
+    }
+    void configure_compression(int device_id) {
+        constexpr int generic_compression_supported = 107;
+        int supported = 0;
+        if (attribute(&supported, generic_compression_supported, device_id) || !supported) return;
+        if (!find(granularity, "cuMemGetAllocationGranularity") || !find(create_allocation, "cuMemCreate") ||
+            !find(allocation_properties, "cuMemGetAllocationPropertiesFromHandle") ||
+            !find(release_allocation, "cuMemRelease") || !find(reserve_address, "cuMemAddressReserve") ||
+            !find(free_address, "cuMemAddressFree") || !find(map, "cuMemMap") || !find(unmap, "cuMemUnmap") ||
+            !find(set_access, "cuMemSetAccess") || !find(context_sync, "cuCtxSynchronize")) return;
+        compressible.type = 1;        // CU_MEM_ALLOCATION_TYPE_PINNED
+        compressible.location = {1, device_id}; // CU_MEM_LOCATION_TYPE_DEVICE
+        compressible.compression = 1; // CU_MEM_ALLOCATION_COMP_GENERIC
+        size_t minimum{};
+        if (!granularity(&minimum, &compressible, 0)) compression_granularity = minimum;
     }
     void open() {
         lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);

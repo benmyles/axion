@@ -66,7 +66,7 @@ def main() -> None:
             jdir = tdir / f"j_{sd}"
             ckpt = tdir / f"evo_{sd}.gen"
             cmd = [
-                "genesis", "evolve",
+                "genesis", "evolve", "--stop-on-extinction",
                 "--pop", str(args.pop),
                 "--world", str(args.world),
                 "--ticks", str(args.ticks),
@@ -119,7 +119,7 @@ def main() -> None:
                 ctrl_str = " | extinct, no held-out subjects"
 
             print(
-                f"[seed {sd} {dt:.1f}s] alive={sr['alive']}/{args.pop} births={sr['births']} rescues={sr.get('rescues', 'n/a')} "
+                f"[seed {sd} {dt:.1f}s] ticks={sr['ticks']}/{args.ticks} alive={sr['alive']}/{args.pop} births={sr['births']} rescues={sr.get('rescues', 'n/a')} "
                 f"morphs={sr['species']} L={sr['mean_areas']} neu={sr['mean_neurons']} "
                 f"prey={sr['prey']} pods={sr['pods']} mi={sr['vocal_mi_bits']}{ctrl_str}",
                 flush=True,
@@ -129,10 +129,12 @@ def main() -> None:
                 pout = run_cmd(["genesis", "probe", "--load", str(ckpt), "--seed", str(sd + 100)], jdir)
                 pr = {parse_kv(l)["genesis_probe"]: parse_kv(l) for l in pout.splitlines() if l.startswith("genesis_probe=")}
                 def addp(k: str, row: str, field: str, scale: float = 1.0) -> None:
-                    if row in pr and field in pr[row]:
-                        value = float(pr[row][field]) * scale
-                        if math.isfinite(value):
-                            probe_stats[k].append(value)
+                    result = pr.get(row, {})
+                    if field not in result or any(int(result.get(n, "1")) == 0 for n in ("eligible", "vocalists", "agents", "observers")):
+                        return
+                    value = float(result[field]) * scale
+                    if math.isfinite(value):
+                        probe_stats[k].append(value)
                 addp("stdp_gain", "reversal_learning", "stdp_gain_pct")
                 addp("bac_gain", "reversal_learning", "bac_gain_pct")
                 addp("wm_ratio", "working_memory", "persist_ratio")
