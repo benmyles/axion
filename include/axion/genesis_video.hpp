@@ -1,5 +1,11 @@
 #pragma once
 #include "axion/genesis.hpp"
+#include "axion/pending_output.hpp"
+#include <cerrno>
+#include <optional>
+#include <spawn.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -15,7 +21,7 @@ namespace axion::genesis {
 // Zero-Dependency Dark-Observatory 1280x768 C++ MP4 Evolution Animator
 // Pipes native 256x256 GPU world + acoustic ripples + objects + creatures +
 // live champion body/cortex + animated telemetry curves directly into
-// Blackwell hardware NVENC (h264_nvenc, fallback libopenh264/mpeg4), <= 60s!
+// hardware AV1 NVENC, at most 60 seconds.
 // ---------------------------------------------------------------------------
 class GenesisVideoRecorder {
   public:
@@ -47,52 +53,57 @@ class GenesisVideoRecorder {
     };
 
     GenesisVideoRecorder() = default;
-    ~GenesisVideoRecorder() { close(); }
+    ~GenesisVideoRecorder() { finish_encoder(); }
 
     bool open(const std::string &path, const std::string &title, u32 total_ticks, u32 pop_n) {
         close();
-        path_ = path;
-        title_ = title;
-        total_ticks_ = std::max(1u, total_ticks);
-        pop_n_ = std::max(1u, pop_n);
+        title_ = title.substr(0, 36);
+        total_ticks_ = total_ticks;
+        pop_n_ = pop_n;
         frame_.assign(size_t(VID_W) * VID_H * 4u, 0u);
         hist_.clear();
         frames_written_ = 0u;
+        output_.emplace(path);
 
-        // Try Blackwell hardware h264_nvenc first, fallback cleanly to libopenh264 or mpeg4.
-        std::string safe_path;
-        for (char c : path) {
-            if (c == '\'' || c == '"' || c == '\\' || c == '$' || c == '`' || c == ';') continue;
-            safe_path.push_back(c);
+        int sockets[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) != 0)
+            throw std::runtime_error("cannot open video encoder input");
+        posix_spawn_file_actions_t actions;
+        int err = posix_spawn_file_actions_init(&actions);
+        if (err == 0) {
+            err = posix_spawn_file_actions_adddup2(&actions, sockets[1], STDIN_FILENO);
+            if (err == 0) {
+                std::vector<std::string> args = {
+                    "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
+                    "-f", "rawvideo", "-pix_fmt", "rgba", "-s", std::to_string(VID_W) + "x" + std::to_string(VID_H),
+                    "-r", std::to_string(FPS), "-i", "-", "-c:v", "av1_nvenc", "-preset", "p4", "-cq", "30",
+                    "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-f", "mp4", output_->path()
+                };
+                std::vector<char *> argv;
+                for (auto &arg : args) argv.push_back(arg.data());
+                argv.push_back(nullptr);
+                err = posix_spawnp(&encoder_, argv[0], &actions, nullptr, argv.data(), environ);
+            }
+            posix_spawn_file_actions_destroy(&actions);
         }
-        if (safe_path.empty()) return false;
-
-        auto try_cmd = [&](const std::string &vcodec_args) -> bool {
-            std::ostringstream cmd;
-            cmd << "ffmpeg -y -hide_banner -loglevel error "
-                << "-f rawvideo -pix_fmt rgba -s " << VID_W << "x" << VID_H << " -r " << FPS << " -i - "
-                << vcodec_args << " -pix_fmt yuv420p -movflags +faststart '" << safe_path << "' 2>/dev/null";
-            pipe_ = popen(cmd.str().c_str(), "w");
-            return pipe_ != nullptr;
-        };
-
-        // Probe royalty-free Blackwell hardware AV1 (av1_nvenc) first, fallback to VP9 (libvpx-vp9).
-        // Both decode natively in browsers, Linux/macOS/Windows players & stripped-H.264 distros!
-        int av1_ok = system("ffmpeg -hide_banner -loglevel error -f lavfi -i color=c=black:s=1280x768:d=0.05 -pix_fmt yuv420p -c:v av1_nvenc -f null - 2>/dev/null");
-        if (av1_ok == 0 && try_cmd("-c:v av1_nvenc -preset p4 -cq 30")) return true;
-        int vp9_ok = system("ffmpeg -hide_banner -loglevel error -f lavfi -i color=c=black:s=1280x768:d=0.05 -pix_fmt yuv420p -c:v libvpx-vp9 -crf 32 -b:v 0 -f null - 2>/dev/null");
-        if (vp9_ok == 0 && try_cmd("-c:v libvpx-vp9 -deadline realtime -cpu-used 5 -crf 32 -b:v 0")) return true;
-        return try_cmd("-c:v mpeg4 -q:v 4");
+        ::close(sockets[1]);
+        if (err) {
+            ::close(sockets[0]);
+            encoder_ = -1;
+            throw std::runtime_error(std::string("cannot start AV1 encoder: ") + std::strerror(err));
+        }
+        input_ = sockets[0];
+        return true;
     }
 
-    bool is_open() const { return pipe_ != nullptr; }
+    bool is_open() const { return input_ >= 0; }
     u32 frames_written() const { return frames_written_; }
 
     void close() {
-        if (pipe_) {
-            pclose(pipe_);
-            pipe_ = nullptr;
-        }
+        if (!is_open()) return;
+        if (!finish_encoder() || frames_written_ == 0u) throw std::runtime_error("AV1 video encoding failed");
+        output_->commit();
+        output_.reset();
     }
 
     void push_frame(u32 tick, u32 world_w, u32 world_h,
@@ -102,7 +113,7 @@ class GenesisVideoRecorder {
                     const WorldObject *objects, u32 max_objects,
                     const CreatureState *crs, const BodyPhenotype *bps, u32 pop_n,
                     u32 best_idx, const TelemetryPoint &tp) {
-        if (!pipe_ || frames_written_ >= MAX_FRAMES) return;
+        if (!is_open() || frames_written_ >= MAX_FRAMES) return;
         hist_.push_back(tp);
 
         // 1. Fill Observatory Dark Background (#081013)
@@ -256,16 +267,33 @@ class GenesisVideoRecorder {
         fill_rect(MAP_PX, 0, 2, VID_H, 31, 57, 65);
 
         // 5. Right Observatory Dashboard HUD (x = 770..1280)
-        draw_hud(tick, best_idx < pop_n ? &crs[best_idx] : nullptr,
-                 best_idx < pop_n ? &bps[best_idx] : nullptr, tp);
+        draw_hud(tick, tp.alive && best_idx < pop_n ? &crs[best_idx] : nullptr,
+                 tp.alive && best_idx < pop_n ? &bps[best_idx] : nullptr, tp);
 
-        size_t wrote = fwrite(frame_.data(), 1, frame_.size(), pipe_);
-        if (wrote == frame_.size()) ++frames_written_;
+        size_t offset = 0;
+        while (offset < frame_.size()) {
+            auto n = send(input_, frame_.data() + offset, frame_.size() - offset, MSG_NOSIGNAL);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) throw std::runtime_error("AV1 encoder stopped while writing a frame");
+            offset += size_t(n);
+        }
+        ++frames_written_;
     }
 
   private:
-    FILE *pipe_ = nullptr;
-    std::string path_;
+    bool finish_encoder() noexcept {
+        if (input_ >= 0) ::close(input_);
+        input_ = -1;
+        if (encoder_ <= 0) return false;
+        int status = 0;
+        pid_t result;
+        do { result = waitpid(encoder_, &status, 0); } while (result < 0 && errno == EINTR);
+        encoder_ = -1;
+        return result > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    }
+    int input_ = -1;
+    pid_t encoder_ = -1;
+    std::optional<PendingOutput> output_;
     std::string title_;
     u32 total_ticks_ = 1u;
     u32 pop_n_ = 1u;

@@ -27,6 +27,8 @@ using u64 = unsigned long long;
 // surplus ATP and spiking-activity neurotrophin feedback!
 
 // Default world dimensions (runtime-scalable to 256x256, 512x512, or 1024x1024 via WorldBuffers & --world!)
+inline constexpr u32 OCEAN_TILE_W = 64;
+inline constexpr u32 OCEAN_TILE_H = 4;
 inline constexpr u32 WORLD_W = 256;
 inline constexpr u32 WORLD_H = 256;
 inline constexpr u32 WORLD_MASK = 255;
@@ -182,6 +184,7 @@ struct alignas(16) BodyPhenotype {
     u8 surface[TISSUE_CELLS]; // 256 B: Layer-0 16x16 anatomical body+head tissue map (for fast sensing & visualization!)
     u16 counts[TK_TYPES];     //  26 B: exact cell count of every somatic & neural TissueKind across ALL layers!
     u16 surface_counts[TK_TYPES]; // Tissue in contact with the external world
+    u16 surface_cells;
     u16 total_cells;          //   2 B: total living cells across all layers
     u16 active_neurons;       //   2 B: total living spiking neurons across all layers
     u16 max_fanin;            //   2 B: peak variable fan-in of any single hub neuron in this organism!
@@ -281,6 +284,7 @@ struct alignas(16) CreatureState {
 // Unified GPU Tissue & Variable-Fan-In Synapse Slab Pool (Blackwell GDDR7!)
 // ---------------------------------------------------------------------------
 struct TissuePool {
+    float *release; // Per creature, four secreted signals and one neural energy debit
     u32 max_layers;       // Total allocated 256-cell unified tissue slabs
     u32 max_syn_slabs;    // Total allocated 4,096-synapse coalesced v4.u32 SynSlabs
     u32 *layer_bitmap;    // Lock-free atomic allocation bitmap for tissue layers
@@ -336,11 +340,20 @@ struct AblationFlags {
 // Runtime-Scalable World Device Buffer Views (Full Blackwell fp16 Packed
 // World Fields: Chemistry, Water/Temp, Flow, Acoustics & Light for 2x L2/GDDR7!)
 // ---------------------------------------------------------------------------
+struct WorldSources {
+    u32 reefs[128], storms[24];
+    float sunlight, tidal_scale, precursor;
+    u32 winter, heat, cold;
+};
+
 struct WorldBuffers {
+    WorldSources *sources;
+    u32 *source_masks;     // Four reef bitmasks and one storm bitmask per 16x16 tile
     float *terrain;
     u8 *material;
     u32 *wt;               // Packed 2x fp16 hydrodynamics & temp: [water, temp] (lanes 0..1)
     u32 *wt_next;          // Packed 2x fp16 next tick [water, temp]
+    u32 *flow_next;
     u32 *flow;             // Packed 2x fp16 fluid velocity: [vx, vy] (bits 0..15, 16..31)
     u64 *chem;             // Packed 4x fp16 closed-mass chemistry: [chem_a, chem_b, chem_c, chem_d]
     u64 *chem_next;        // Packed 4x fp16 next tick chemistry
@@ -349,9 +362,13 @@ struct WorldBuffers {
     u64 *acoust_next;      // Packed 4x fp16 next tick wavefields
     u16 *light;            // fp16 optical irradiance field
     u32 *cell_occ;
+    u32 *cell_occ_next;
+    u16 *tile_occ_id_next;
+    u16 *tile_obj_id_next;
     u16 *tile_occ_id;      // Creature ID + 1 (0 = empty, supports up to 65,534 creatures)
     u16 *tile_obj_id;      // WorldObject ID + 1 (0 = empty, supports up to 65,534 objects)
     WorldObject *objects;
+    float *object_impulse, *object_impulse_next; // Trap damage applied by the target on its next step
     u32 max_objects;
     u32 w;          // Runtime world width (256, 512, or 1024 — power of two!)
     u32 h;          // Runtime world height (256, 512, or 1024 — power of two!)
@@ -363,7 +380,8 @@ struct WorldBuffers {
     u32 num_storms; // Scaled barometric storms (3 @ 256, 8 @ 512+)
     u32 challenge_tier;
     u32 bloom_season;  // Current ocean season, including the held-out chemistry reversal
-    float *eco_state; // 16-float planetary closed-mass ecology state: [0]=alive, [1]=sum_atp, [2]=pp_scale, [3]=occ_frac
+    float *vapor;          // Atmospheric water exchanged with the surface
+    float *sediment;       // Finite undissolved mineral stock per tile
 };
 
 AX_FN u32 bloom_phase_at(const WorldBuffers &world, u32 x, u32 y) {
@@ -402,7 +420,6 @@ struct SimCounters {
     u32 total_beacons;        // Persistent etched acoustic/optical tribal landmarks placed!
     u32 total_caches;         // Insulated portable/stationary storage caches sealed!
     u32 total_kiln_smelts;    // Tools/pods smelted/cooked inside organism-built thermal kilns!
-    u32 total_obs_imitations; // Mirror-neuron observational motor imitations across peers!
     u32 total_rewires;
     u32 total_maturations;    // Post-natal juvenile->adult live CA growth events!
     u32 active_count;
@@ -432,38 +449,14 @@ AX_FN u8 tis_budget(u64 t) { return u8((t >> 8) & 0xffu); }
 AX_FN u16 tis_tag(u64 t) { return u16((t >> 16) & 0xffffu); }
 AX_FN i32 tis_m(u64 t, u32 c) { return i32(i8((t >> (32u + c * 8u)) & 0xffu)); }
 
-// Zero-overhead 5-bit modular layer addressing (supports 1..64 layers in 5 bits with 0 B extra VRAM!):
-// - num_layers <= 32: exact 1-to-1 code = src_l (0..31)
-// - num_layers >  32: tz < 24 -> 0..23 direct + 24..31 top-8 apex layers;
-//                     tz >= 24 -> 0..15 global hubs + 16..31 local window [tz-8..tz+7] (covers dz<=4 & local!)
-AX_FN u32 encode_src_layer(u32 tz, u32 sz, u32 num_layers) {
-    if (num_layers <= 32u) return sz & 31u;
-    if (tz < 24u) {
-        if (sz < 24u) return sz;
-        if (sz + 8u >= num_layers) return 24u + (sz + 8u - num_layers);
-        return sz & 15u;
-    }
-    if (sz < 16u) return sz;
-    i32 rel = i32(sz) - i32(tz) + 8;
-    if (rel >= 0 && rel < 16) return 16u + u32(rel);
-    return sz & 15u;
-}
-AX_FN u32 decode_src_layer(u32 tz, u32 code, u32 num_layers) {
-    code &= 31u;
-    if (num_layers <= 32u) return (code < num_layers) ? code : 0u;
-    if (tz < 24u) {
-        if (code < 24u) return code;
-        return (num_layers - 8u) + (code - 24u);
-    }
-    if (code < 16u) return code;
-    i32 sz = i32(tz) + i32(code) - 24;
-    if (sz < 0) sz = 0;
-    if (sz >= i32(num_layers)) sz = i32(num_layers) - 1;
-    return u32(sz);
-}
+// Six source bits address all 64 tissue layers. The other two bits summarize
+// short-term plasticity and eligibility for this stripe of synapses.
+inline constexpr u32 STRIPE_SOURCE_MASK = 0x3fu;
+static_assert(MAX_LAYERS_PER_CREATURE == STRIPE_SOURCE_MASK + 1u);
+AX_FN u32 stripe_source(u32 metadata) { return metadata & STRIPE_SOURCE_MASK; }
 
 // Packed layer_n_act u16: bits 0..9 = active excitable count (0..256),
-// bits 14..15 = exact min brain tier (0: <=32 warp, 1: <=64 2-warp, 2: >64 dense)
+// bits 14..15 = exact min brain tier (0: <=32 warp, 1: <=64, 2: <=128, 3: dense)
 AX_FN u32 layer_nact_cnt(u16 v) { return u32(v & 0x3ffu); }
 AX_FN u32 layer_nact_tier(u16 v) { return u32(v >> 14); }
 AX_FN u16 pack_layer_nact(u32 n_act, u32 tier) { return u16((n_act & 0x3ffu) | ((tier & 3u) << 14)); }

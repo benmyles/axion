@@ -581,7 +581,7 @@ def genesis_summary(data):
             [["Living / Births", f"{alive:,} / {births:,}"], ["Species / Gen", f"{sp} / G{mg}"], ["Brain Layers", f"{m_ar:.1f} avg ({mx_ar} max)"]],
             [
                 population + ".",
-                f"At tick {t_n:,}, survivors averaged {m_neu:,.1f} neurons and {m_ar:.1f} tissue layers. The deepest surviving organism had {mx_ar} layers.",
+                "No living organisms remained at the endpoint." if alive == 0 else f"At tick {t_n:,}, survivors averaged {m_neu:,.1f} neurons and {m_ar:.1f} tissue layers. The deepest surviving organism had {mx_ar} layers.",
             ],
             [f"Total spikes: {_gen_i(s,'spikes'):,} · Live weight updates: {_gen_i(s,'edits'):,}."],
         )
@@ -916,153 +916,157 @@ def genesis_plate_drawing(data, b):
     # =========================================================================
     # PANEL 2 (TOP-RIGHT): HIGH-FIDELITY "1 SEED CELL -> FULL CREATURE" GROWTH
     # =========================================================================
-    ch_rules = _gen_i(bs, "rules", 45)
-    ch_cells = _gen_i(bs, "body_cells", 0)
-    ch_sym = _gen_i(bs, "symmetry_pct", 0)
-    _obs_card(
-        d, 1134, 124, 1238, 408,
-        "2 · FROM ONE SINGLE SEED CELL TO A FULL MULTICELLULAR CREATURE",
-        "No Hardcoded Body Blueprint — Each Creature Grows Step-by-Step From DNA Rules",
-        OBS_GOLD, f"{ch_rules} DNA rules (~1.5 KB) · {ch_sym}% symmetric",
-        "Every organism starts as 1 stem cell. Local chemical gradients trigger cell division, organs, and crawling brain wires.",
-    )
+    if sums and _gen_i(sm, "alive") == 0:
+        _obs_card(d, 1134, 124, 1238, 912, "FINAL POPULATION", "The population went extinct", OBS_COPPER)
+        d.text(1160, 236, "There was no living specimen to image at the final tick.", 18, OBS_SUB, SANS)
+    else:
+        ch_rules = _gen_i(bs, "rules", 45)
+        ch_cells = _gen_i(bs, "body_cells", 0)
+        ch_sym = _gen_i(bs, "symmetry_pct", 0)
+        _obs_card(
+            d, 1134, 124, 1238, 408,
+            "2 · FROM ONE SINGLE SEED CELL TO A FULL MULTICELLULAR CREATURE",
+            "No Hardcoded Body Blueprint — Each Creature Grows Step-by-Step From DNA Rules",
+            OBS_GOLD, f"{ch_rules} DNA rules (~1.5 KB) · {ch_sym}% symmetric",
+            "Every organism starts as 1 stem cell. Local chemical gradients trigger cell division, organs, and crawling brain wires.",
+        )
 
-    stages = [
-        ("step0", "1. SINGLE SEED CELL", "1 stem cell + DNA rules", OBS_EMERALD, True),
-        ("step3", "2. CELL DIVISION", "Body axes & symmetry", OBS_CYAN, False),
-        ("step6", "3. ORGANS BUDDING", "Eyes, muscles & brain", OBS_VIOLET, False),
-        ("step9", "4. MATURE CREATURE", f"{ch_cells:,} cells grown" if ch_cells else "Full living body", OBS_GOLD, False),
-    ]
-    sx_start = 1154
-    sy_box = 206
-    box_sz = 172
-    gap_x = 34
-    for si, (sk, stitle, ssub, saccent, is_sd) in enumerate(stages):
-        bx = sx_start + si * (box_sz + gap_x)
-        _render_organic_organism(d, bx, sy_box, box_sz, embryos.get(sk, ""), stitle, ssub, saccent, is_seed=is_sd)
-        if si < 3:
-            ax0 = bx + box_sz + 5
-            ax1 = bx + box_sz + gap_x - 5
-            ay_m = sy_box + box_sz * 0.5
-            d.path(f"M{ax0:.1f} {ay_m:.1f} L{ax1-5:.1f} {ay_m:.1f}", OBS_MUTED, 2.2)
-            d.add(f'<polygon points="{ax1:.1f},{ay_m:.1f} {ax1-8:.1f},{ay_m-5:.1f} {ax1-8:.1f},{ay_m+5:.1f}" fill="{OBS_GOLD}"/>')
+        stages = [
+            ("step0", "1. SINGLE SEED CELL", "1 stem cell + DNA rules", OBS_EMERALD, True),
+            ("step3", "2. CELL DIVISION", "Body axes & symmetry", OBS_CYAN, False),
+            ("step6", "3. ORGANS BUDDING", "Eyes, muscles & brain", OBS_VIOLET, False),
+            ("step9", "4. MATURE CREATURE", f"{ch_cells:,} cells grown" if ch_cells else "Full living body", OBS_GOLD, False),
+        ]
+        sx_start = 1154
+        sy_box = 206
+        box_sz = 172
+        gap_x = 34
+        for si, (sk, stitle, ssub, saccent, is_sd) in enumerate(stages):
+            bx = sx_start + si * (box_sz + gap_x)
+            _render_organic_organism(d, bx, sy_box, box_sz, embryos.get(sk, ""), stitle, ssub, saccent, is_seed=is_sd)
+            if si < 3:
+                ax0 = bx + box_sz + 5
+                ax1 = bx + box_sz + gap_x - 5
+                ay_m = sy_box + box_sz * 0.5
+                d.path(f"M{ax0:.1f} {ay_m:.1f} L{ax1-5:.1f} {ay_m:.1f}", OBS_MUTED, 2.2)
+                d.add(f'<polygon points="{ax1:.1f},{ay_m:.1f} {ax1-8:.1f},{ay_m-5:.1f} {ax1-8:.1f},{ay_m+5:.1f}" fill="{OBS_GOLD}"/>')
 
-    # Right callout inside Panel 2: Plain-English Champion Anatomy & Organ Key
-    an_x = 1978
-    d.rect(an_x, 206, 374, 214, OBS_INNER, 10, f'stroke="{OBS_BORDER}" stroke-width="1.2"')
-    d.text(an_x + 16, 230, "WHAT THE COLORED CELLS DO", 11.0, OBS_GOLD, MONO, 700, space=0.8)
-    # Count surface organs cleanly from step9 grid
-    g9 = embryos.get("step9", "")
-    cnt9 = {k: 0 for k in range(13)}
-    for ch in g9:
-        cnt9[_hex_val(ch)] = cnt9.get(_hex_val(ch), 0) + 1
-    org_items = [
-        (OBS_GOLD, "Eyes (Vision)", f"{cnt9[4]} sensors · sees food, tools & peers"),
-        (OBS_CYAN, "Ears (Hearing)", f"{cnt9[6]} sensors · hears 3 sound bands"),
-        ("#f06461", "Muscles (Swim)", f"{cnt9[3]} fibers · thrust & steering torque"),
-        (OBS_COPPER, "Claws / Jaw", f"{cnt9[7]} cells · dig, craft, build & eat"),
-        (OBS_VIOLET, "Vocal Organ", f"{cnt9[8]} folds · emits musical calls"),
-        (OBS_EMERALD, "Brain & Armor", f"{_gen_i(bs,'active_neurons',cnt9[9]):,} neurons · {cnt9[2]} armor"),
-    ]
-    for oi, (ocol, oname, odesc) in enumerate(org_items):
-        oy = 256 + oi * 26.8
-        d.dot(an_x + 22, oy - 3, 5.2, ocol, 'stroke="#061014" stroke-width="0.7"')
-        d.text(an_x + 36, oy + 1, oname, 11.4, OBS_TEXT, SANS, 600)
-        d.text(an_x + 360, oy + 1, odesc, 10.4, OBS_SUB, SANS, 400, "end")
+        # Right callout inside Panel 2: Plain-English Champion Anatomy & Organ Key
+        an_x = 1978
+        d.rect(an_x, 206, 374, 214, OBS_INNER, 10, f'stroke="{OBS_BORDER}" stroke-width="1.2"')
+        d.text(an_x + 16, 230, "WHAT THE COLORED CELLS DO", 11.0, OBS_GOLD, MONO, 700, space=0.8)
+        # Count surface organs cleanly from step9 grid
+        g9 = embryos.get("step9", "")
+        cnt9 = {k: 0 for k in range(13)}
+        for ch in g9:
+            cnt9[_hex_val(ch)] = cnt9.get(_hex_val(ch), 0) + 1
+        org_items = [
+            (OBS_GOLD, "Eyes (Vision)", f"{cnt9[4]} sensors · sees food, tools & peers"),
+            (OBS_CYAN, "Ears (Hearing)", f"{cnt9[6]} sensors · hears 3 sound bands"),
+            ("#f06461", "Muscles (Swim)", f"{cnt9[3]} fibers · thrust & steering torque"),
+            (OBS_COPPER, "Claws / Jaw", f"{cnt9[7]} cells · dig, craft, build & eat"),
+            (OBS_VIOLET, "Vocal Organ", f"{cnt9[8]} folds · emits musical calls"),
+            (OBS_EMERALD, "Brain & Armor", f"{_gen_i(bs,'active_neurons',cnt9[9]):,} neurons · {cnt9[2]} armor"),
+        ]
+        for oi, (ocol, oname, odesc) in enumerate(org_items):
+            oy = 256 + oi * 26.8
+            d.dot(an_x + 22, oy - 3, 5.2, ocol, 'stroke="#061014" stroke-width="0.7"')
+            d.text(an_x + 36, oy + 1, oname, 11.4, OBS_TEXT, SANS, 600)
+            d.text(an_x + 360, oy + 1, odesc, 10.4, OBS_SUB, SANS, 400, "end")
 
-    # Bottom strip of Panel 2: Evolved Species Gallery (shows biodiversity across lineages!)
-    d.rect(1154, 434, 1198, 84, OBS_INNER, 10, f'stroke="{OBS_BORDER}" stroke-width="1.1"')
-    d.text(1170, 456, "OTHER EVOLVED SPECIES", 10.8, OBS_CYAN, MONO, 700, space=1.0)
-    d.text(1170, 474, "Evolution freely mutates DNA rules,", 10.8, OBS_SUB, SANS, 400)
-    d.text(1170, 491, "producing completely different body", 10.8, OBS_SUB, SANS, 400)
-    d.text(1170, 508, "shapes, organs, and brain sizes.", 10.8, OBS_SUB, SANS, 400)
+        # Bottom strip of Panel 2: Evolved Species Gallery (shows biodiversity across lineages!)
+        d.rect(1154, 434, 1198, 84, OBS_INNER, 10, f'stroke="{OBS_BORDER}" stroke-width="1.1"')
+        d.text(1170, 456, "OTHER EVOLVED SPECIES", 10.8, OBS_CYAN, MONO, 700, space=1.0)
+        d.text(1170, 474, "Evolution freely mutates DNA rules,", 10.8, OBS_SUB, SANS, 400)
+        d.text(1170, 491, "producing completely different body", 10.8, OBS_SUB, SANS, 400)
+        d.text(1170, 508, "shapes, organs, and brain sizes.", 10.8, OBS_SUB, SANS, 400)
 
-    sp_cards = species_top[:4]
-    for spi, sr in enumerate(sp_cards):
-        sx = 1434 + spi * 230
-        _render_organic_organism(d, sx, 443, 66, sr.get("grid", ""), "", "", GEN_LINEAGE_COLORS[spi % 8])
-        st_lbl = "★ Champion" if spi == 0 else f"Species #{spi+1}"
-        d.text(sx + 76, 460, st_lbl, 11.4, GEN_LINEAGE_COLORS[spi % 8], MONO, 700)
-        d.text(sx + 76, 478, f"Gen {_gen_i(sr,'gen',1)} · {_gen_i(sr,'layers',1)}L · {_gen_i(sr,'neurons',0):,} neu", 10.8, OBS_TEXT, SANS, 600)
-        d.text(sx + 76, 496, f"{_gen_i(sr,'eye',0)} eye · {_gen_i(sr,'ear',0)} ear · {_gen_i(sr,'mu',0)} mus", 10.2, OBS_SUB, MONO, 400)
+        sp_cards = species_top[:4]
+        for spi, sr in enumerate(sp_cards):
+            sx = 1434 + spi * 230
+            _render_organic_organism(d, sx, 443, 66, sr.get("grid", ""), "", "", GEN_LINEAGE_COLORS[spi % 8])
+            st_lbl = "★ Champion" if spi == 0 else f"Species #{spi+1}"
+            d.text(sx + 76, 460, st_lbl, 11.4, GEN_LINEAGE_COLORS[spi % 8], MONO, 700)
+            d.text(sx + 76, 478, f"Gen {_gen_i(sr,'gen',1)} · {_gen_i(sr,'layers',1)}L · {_gen_i(sr,'neurons',0):,} neu", 10.8, OBS_TEXT, SANS, 600)
+            d.text(sx + 76, 496, f"{_gen_i(sr,'eye',0)} eye · {_gen_i(sr,'ear',0)} ear · {_gen_i(sr,'mu',0)} mus", 10.2, OBS_SUB, MONO, 400)
 
-    # =========================================================================
-    # PANEL 3 (MIDDLE-RIGHT): TRUE 3D PERSPECTIVE RENDERING OF THE BRAIN
-    # =========================================================================
-    ch_neu = _gen_i(bs, "active_neurons", 0)
-    ch_exc = _gen_i(bs, "exc_syn", 0)
-    ch_inh = _gen_i(bs, "inh_syn", 0)
-    ch_syn = ch_exc + ch_inh
-    ch_ar = _gen_i(bs, "areas", 1)
-    _obs_card(
-        d, 1134, 550, 1238, 486,
-        "3 · 3D RENDERING OF THE CHAMPION'S EVOLVED SPIKING BRAIN",
-        "Floating 3D Cortical Layers & Real Axon Bundles (Grown Automatically From DNA)",
-        OBS_CYAN, f"{ch_neu:,} neurons · {ch_syn:,} synapses · {ch_ar} layers",
-        "Real spiking neurons organized into stacked 3D sheets. Weights adapt live during life with zero backpropagation.",
-    )
+        # =========================================================================
+        # PANEL 3 (MIDDLE-RIGHT): TRUE 3D PERSPECTIVE RENDERING OF THE BRAIN
+        # =========================================================================
+        ch_neu = _gen_i(bs, "active_neurons", 0)
+        ch_exc = _gen_i(bs, "exc_syn", 0)
+        ch_inh = _gen_i(bs, "inh_syn", 0)
+        ch_syn = ch_exc + ch_inh
+        ch_ar = _gen_i(bs, "areas", 1)
+        _obs_card(
+            d, 1134, 550, 1238, 486,
+            "3 · 3D RENDERING OF THE CHAMPION'S EVOLVED SPIKING BRAIN",
+            "Floating 3D Cortical Layers & Real Axon Bundles (Grown Automatically From DNA)",
+            OBS_CYAN, f"{ch_neu:,} neurons · {ch_syn:,} synapses · {ch_ar} layers",
+            "Real spiking neurons organized into stacked 3D sheets. Weights adapt live during life with zero backpropagation.",
+        )
 
-    # Gather 3D layers & 3D edges (with automatic graceful fallback to legacy L0/L1 data)
-    layers_3d = []
-    for lr in b3d_layers_rows:
-        lz = _gen_i(lr, "genesis_brain_3d_layer", 0)
-        tot_l = _gen_i(lr, "total", ch_ar)
-        layers_3d.append((lz, tot_l, lr.get("types", "")))
-    if not layers_3d:
-        if bnodes:
-            layers_3d.append((0, max(1, ch_ar), bnodes[-1].get("types", "")))
-        if barea1:
-            layers_3d.append((1, max(2, ch_ar), barea1[-1].get("types", "")))
+        # Gather 3D layers & 3D edges (with automatic graceful fallback to legacy L0/L1 data)
+        layers_3d = []
+        for lr in b3d_layers_rows:
+            lz = _gen_i(lr, "genesis_brain_3d_layer", 0)
+            tot_l = _gen_i(lr, "total", ch_ar)
+            layers_3d.append((lz, tot_l, lr.get("types", "")))
+        if not layers_3d:
+            if bnodes:
+                layers_3d.append((0, max(1, ch_ar), bnodes[-1].get("types", "")))
+            if barea1:
+                layers_3d.append((1, max(2, ch_ar), barea1[-1].get("types", "")))
 
-    edges_3d = []
-    for er in b3d_edges_rows:
-        for tok in er.get("list", "").split(";"):
-            ps = tok.split(",")
-            if len(ps) >= 6:
-                edges_3d.append((int(ps[0]), int(ps[1]), int(ps[2]), int(ps[3]), int(ps[4]), int(ps[5])))
-    if not edges_3d and bedges:
-        for tok in bedges[-1].get("list", "").split(";"):
-            ps = tok.split(",")
-            if len(ps) >= 6:
-                edges_3d.append((0, int(ps[0]), 0, int(ps[1]), int(ps[2]), int(ps[3])))
+        edges_3d = []
+        for er in b3d_edges_rows:
+            for tok in er.get("list", "").split(";"):
+                ps = tok.split(",")
+                if len(ps) >= 6:
+                    edges_3d.append((int(ps[0]), int(ps[1]), int(ps[2]), int(ps[3]), int(ps[4]), int(ps[5])))
+        if not edges_3d and bedges:
+            for tok in bedges[-1].get("list", "").split(";"):
+                ps = tok.split(",")
+                if len(ps) >= 6:
+                    edges_3d.append((0, int(ps[0]), 0, int(ps[1]), int(ps[2]), int(ps[3])))
 
-    _render_brain_3d(d, 1154, 636, 824, 382, layers_3d, edges_3d, bs, layers_r)
+        _render_brain_3d(d, 1154, 636, 824, 382, layers_3d, edges_3d, bs, layers_r)
 
-    # Right Side of Panel 3: Plain-English Software-Engineer Brain Guide
-    gx_b = 1994
-    d.rect(gx_b, 636, 358, 382, OBS_INNER, 10, f'stroke="{OBS_BORDER}" stroke-width="1.2"')
-    d.text(gx_b + 16, 660, "HOW THIS 3D BRAIN WORKS", 11.2, OBS_CYAN, MONO, 700, space=0.9)
+        # Right Side of Panel 3: Plain-English Software-Engineer Brain Guide
+        gx_b = 1994
+        d.rect(gx_b, 636, 358, 382, OBS_INNER, 10, f'stroke="{OBS_BORDER}" stroke-width="1.2"')
+        d.text(gx_b + 16, 660, "HOW THIS 3D BRAIN WORKS", 11.2, OBS_CYAN, MONO, 700, space=0.9)
 
-    regions = [
-        (OBS_VIOLET, "Uniform Layers (L0..L63)", "Identical cell equations everywhere — zero designed roles."),
-        ("#58b8ff", "3D Crawling Axons", "Wires grow along chemical gradients with real path delays."),
-        (OBS_CYAN, "4 Internal Chem Signals", "Anonymous diffusible signals secreted by evolved cells."),
-        (OBS_EMERALD, "Evolvable Plasticity LUTs", "Local spike-timing rules mutate in DNA (zero backprop)."),
-        (OBS_GOLD, "Outer Body Surface (L0)", "Physical eyes, ears, taste, muscles, claws & glands."),
-    ]
-    for ri, (rcol, rtitle, rdesc) in enumerate(regions):
-        ry = 682 + ri * 46
-        d.rect(gx_b + 14, ry - 11, 4, 34, rcol, 2)
-        d.text(gx_b + 26, ry + 2, rtitle, 11.8, rcol, SANS, 700)
-        d.text(gx_b + 26, ry + 18, rdesc, 10.4, OBS_SUB, SANS, 400)
+        regions = [
+            (OBS_VIOLET, "Uniform Layers (L0..L63)", "Identical cell equations everywhere — zero designed roles."),
+            ("#58b8ff", "3D Crawling Axons", "Wires grow along chemical gradients with real path delays."),
+            (OBS_CYAN, "4 Internal Chem Signals", "Anonymous diffusible signals secreted by evolved cells."),
+            (OBS_EMERALD, "Evolvable Plasticity LUTs", "Local spike-timing rules mutate in DNA (zero backprop)."),
+            (OBS_GOLD, "Outer Body Surface (L0)", "Physical eyes, ears, taste, muscles, claws & glands."),
+        ]
+        for ri, (rcol, rtitle, rdesc) in enumerate(regions):
+            ry = 682 + ri * 46
+            d.rect(gx_b + 14, ry - 11, 4, 34, rcol, 2)
+            d.text(gx_b + 26, ry + 2, rtitle, 11.8, rcol, SANS, 700)
+            d.text(gx_b + 26, ry + 18, rdesc, 10.4, OBS_SUB, SANS, 400)
 
-    d.rule(gx_b + 14, 916, gx_b + 344, 916, OBS_BORDER, 1.0)
-    d.text(gx_b + 16, 935, "NEURON & WIRE COLORS", 10.6, OBS_MUTED, MONO, 700, space=0.8)
-    bkeys = [
-        (OBS_EMERALD, "Excitatory neuron"),
-        (OBS_CORAL, "Inhibitory neuron"),
-        (OBS_CYAN, "Upward wire (+z)"),
-        (OBS_VIOLET, "Feedback wire (-z)"),
-    ]
-    for ki, (kcol, klbl) in enumerate(bkeys):
-        kx = gx_b + 16 + (ki % 2) * 168
-        ky = 956 + (ki // 2) * 20
-        if ki < 2:
-            d.dot(kx + 5, ky - 3, 4.2, kcol)
-        else:
-            d.path(f"M{kx} {ky-3} L{kx+12} {ky-3}", kcol, 2.4)
-        d.text(kx + 18, ky + 1, klbl, 10.4, OBS_TEXT, SANS, 500)
-    d.text(gx_b + 16, 1004, "4 B/synapse · 8 B/neuron · Local spike-timing learning", 10.2, OBS_GOLD, MONO, 600)
+        d.rule(gx_b + 14, 916, gx_b + 344, 916, OBS_BORDER, 1.0)
+        d.text(gx_b + 16, 935, "NEURON & WIRE COLORS", 10.6, OBS_MUTED, MONO, 700, space=0.8)
+        bkeys = [
+            (OBS_EMERALD, "Excitatory neuron"),
+            (OBS_CORAL, "Inhibitory neuron"),
+            (OBS_CYAN, "Upward wire (+z)"),
+            (OBS_VIOLET, "Feedback wire (-z)"),
+        ]
+        for ki, (kcol, klbl) in enumerate(bkeys):
+            kx = gx_b + 16 + (ki % 2) * 168
+            ky = 956 + (ki // 2) * 20
+            if ki < 2:
+                d.dot(kx + 5, ky - 3, 4.2, kcol)
+            else:
+                d.path(f"M{kx} {ky-3} L{kx+12} {ky-3}", kcol, 2.4)
+            d.text(kx + 18, ky + 1, klbl, 10.4, OBS_TEXT, SANS, 500)
+        d.text(gx_b + 16, 1004, "4 B/synapse · 8 B/neuron · Local spike-timing learning", 10.2, OBS_GOLD, MONO, 600)
 
     # =========================================================================
     # PANEL 4 (BOTTOM-RIGHT): PLAIN-ENGLISH PROOF IT ACTUALLY WORKS
@@ -1124,9 +1128,9 @@ def genesis_plate_drawing(data, b):
                 ("evolved_blind", "Blinded (No Vision)", OBS_CORAL),
                 ("drift_unselected", "Random reproduction (drift)", "#7f969c"),
             ]
-            rows_ab = [(lbl, _gen_f(cmap[k], "energy"), col, k == "evolved_intact") for k, lbl, col in ab_order if k in cmap]
-            vmax_ab = max([1.0] + [v for _, v, _, _ in rows_ab]) * 1.05
-            for ri, (rlbl, rval, rcol, is_base) in enumerate(rows_ab[:8]):
+            rows_ab = [(lbl, _gen_f(cmap[k], "energy"), col, k == "evolved_intact", _gen_i(cmap[k], "ticks", 1) > 0) for k, lbl, col in ab_order if k in cmap]
+            vmax_ab = max([1.0] + [v for _, v, _, _, _ in rows_ab]) * 1.05
+            for ri, (rlbl, rval, rcol, is_base, tested) in enumerate(rows_ab[:8]):
                 ry = ay_p + 40 + ri * 30.5
                 d.text(ax_p + 16, ry + 14, rlbl, 11.0, OBS_TEXT if is_base else OBS_SUB, SANS, 700 if is_base else 500)
                 bx0 = ax_p + 252
@@ -1135,6 +1139,8 @@ def genesis_plate_drawing(data, b):
                 if rval > 0:
                     d.rect(bx0, ry + 3, bw0 * rval / vmax_ab, 15, rcol, 4, 'opacity="0.90"')
                 pstr = f"{rval:,.0f} ATP" if is_base or e_int <= 0 else f"{(rval / e_int - 1) * 100:+.1f}%"
+                if not tested:
+                    pstr = "no subjects"
                 pcol = OBS_EMERALD if is_base else (OBS_CORAL if rval < 0.95 * e_int else OBS_GOLD)
                 d.text(ax_p + aw_p - 14, ry + 15, pstr, 11.2, pcol, MONO, 700, "end")
         else:
@@ -1159,7 +1165,7 @@ def genesis_plate_drawing(data, b):
         pmap = {p.get("genesis_probe", ""): p for p in probes}
         _obs_card(
             d, 1134, 1054, 1238, 380,
-            "4 · PROOF IT WORKS — 22 AUTOMATED COGNITIVE & LEARNING TESTS",
+            "4 · CONTROLLED STIMULUS AND RESPONSE TESTS",
             "Plain-English Report Card (Zero LLMs, Zero Pre-Trained Weights)",
             OBS_VIOLET, f"{len(probes)} tests completed",
         )
@@ -1172,16 +1178,18 @@ def genesis_plate_drawing(data, b):
         g18 = pmap.get("compositional_generalization", {})
         t20 = pmap.get("relational_transitive_inference", {})
         o22 = pmap.get("observational_motor_imitation", {})
+        persistence = _gen_f(wm, "persist_ratio", float("nan"))
+        persistence_label = f"{persistence:.1f}×" if math.isfinite(persistence) else "undefined"
         cards_p = [
-            ("Live Adaptation (Unseen World)", f"{_gen_f(rev,'stdp_gain_pct'):+.1f}%", min(1.0, max(0.05, (_gen_f(rev, "stdp_gain_pct") + 10) / 50.0)), "Beats weight-frozen clone", OBS_EMERALD),
-            ("Top-Down Feedback Benefit", f"{_gen_f(rev,'bac_gain_pct'):+.1f}%", min(1.0, max(0.05, _gen_f(rev, "bac_gain_pct") / 80.0)), "Beats feedback-ablated clone", OBS_VIOLET),
-            ("Pitch-Dark Working Memory", f"{_gen_f(wm,'persist_ratio'):.1f}×", min(1.0, math.log10(max(1.0, _gen_f(wm, "persist_ratio"))) / 2.2), "Holds cue active 60 ticks in dark", OBS_GOLD),
+            ("Live Adaptation (Unseen World)", f"{_gen_f(rev,'stdp_gain_pct'):+.1f}%", min(1.0, max(0.05, (_gen_f(rev, "stdp_gain_pct") + 10) / 50.0)), "Relative to frozen weights", OBS_EMERALD),
+            ("Top-Down Feedback Benefit", f"{_gen_f(rev,'bac_gain_pct'):+.1f}%", min(1.0, max(0.05, _gen_f(rev, "bac_gain_pct") / 80.0)), "Relative to silenced apical input", OBS_VIOLET),
+            ("Pitch-Dark Working Memory", persistence_label, min(1.0, math.log10(max(1.0, _gen_f(wm, "persist_ratio"))) / 2.2), "Firing during a 60-tick dark interval", OBS_GOLD),
             ("Spoken Question & Answer", f"{_gen_f(qa,'hit_rate')*100:.0f}%", _gen_f(qa, "hit_rate"), f"Reversal: {_gen_f(qa,'rev_hit')*100:.0f}%", OBS_CYAN),
-            ("Context-Aware Dialogue", f"{_gen_f(cx,'post_hit')*100:.0f}%", _gen_f(cx, "post_hit"), f"Up from {_gen_f(cx,'pre_hit')*100:.0f}%", OBS_EMERALD),
+            ("Context-Aware Dialogue", f"{_gen_f(cx,'post_hit')*100:.0f}%", _gen_f(cx, "post_hit"), f"Before training {_gen_f(cx,'pre_hit')*100:.0f}%", OBS_EMERALD),
             ("Memory Past Distractors", f"{_gen_f(e19,'post_hit')*100:.0f}%", _gen_f(e19, "post_hit"), "Holds episode across interruption", OBS_CYAN),
-            ("Peer-to-Peer Teaching", f"{_gen_f(pt,'post_stu_hit')*100:.0f}%", _gen_f(pt, "post_stu_hit"), f"Students learned from tutors ({_gen_i(pt,'peer_replies'):,} replies)", OBS_GOLD),
+            ("Peer-to-Peer Teaching", f"{_gen_f(pt,'post_stu_hit')*100:.0f}%", _gen_f(pt, "post_stu_hit"), f"{_gen_i(pt,'peer_replies'):,} post-sound emissions", OBS_GOLD),
             ("Transitive Reasoning (A>B>C)", f"{_gen_f(t20,'post_trans')*100:.0f}%", _gen_f(t20, "post_trans"), "Never trained directly on A vs C", OBS_VIOLET),
-            ("Action Imitation (No Food)", f"{_gen_f(o22,'post_hit')*100:.0f}%", _gen_f(o22, "post_hit"), f"Blind control: {_gen_f(o22,'blind_hit')*100:.0f}% · {_gen_i(o22,'imitations'):,} copies", OBS_COPPER),
+            ("Action Imitation (No Food)", f"{_gen_f(o22,'post_hit')*100:.0f}%", _gen_f(o22, "post_hit"), f"Blind control: {_gen_f(o22,'blind_hit')*100:.0f}% · {_gen_i(o22,'observed_demonstrations'):,} demonstrations", OBS_COPPER),
         ]
         for ci, (ct, cv, cfrac, csub, ccol) in enumerate(cards_p):
             kx = 1154 + (ci % 3) * 404

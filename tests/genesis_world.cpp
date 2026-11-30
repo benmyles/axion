@@ -1,0 +1,147 @@
+#include "axion/genesis.hpp"
+#include "life_runtime.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <iostream>
+#include <memory>
+#include <stdexcept>
+#include <vector>
+
+using namespace axion::genesis;
+using namespace axion::life::runtime;
+
+namespace {
+
+constexpr u32 side = 256, n = side * side;
+
+void require(bool condition, const char *failure) {
+    if (!condition) throw std::runtime_error(failure);
+}
+
+double half_value(u16 h) {
+    unsigned exponent = (h >> 10) & 31u;
+    require(!(h & 0x8000u) && exponent != 31u, "negative or nonfinite chemical stock");
+    return std::ldexp(double((h & 1023u) + (exponent ? 1024 : 0)), exponent ? int(exponent) - 25 : -24);
+}
+
+void check(Session &s) {
+    Function init{}, sources{}, fields{}, objects{}, stimulus{};
+    s.bind(init, "genesis_world_init");
+    s.bind(sources, "genesis_world_sources");
+    s.bind(fields, "genesis_world_step");
+    s.bind(objects, "genesis_objects_step");
+    s.bind(stimulus, "genesis_write_lane");
+
+    Result (*count_functions)(unsigned *, Module);
+    Result (*enumerate_functions)(Function *, unsigned, Module);
+    s.d.load(count_functions, "cuModuleGetFunctionCount");
+    s.d.load(enumerate_functions, "cuModuleEnumerateFunctions");
+    unsigned count = 0;
+    auto module = s.modules[int(Image::genesis)];
+    s.d.check(count_functions(&count, module), "count kernels");
+    std::vector<Function> kernels(count);
+    s.d.check(enumerate_functions(kernels.data(), count, module), "enumerate kernels");
+    for (auto kernel : kernels) {
+        int local_bytes = -1;
+        s.d.check(s.d.func_attr(&local_bytes, 3, kernel), "kernel local memory");
+        require(local_bytes == 0, "compiled GPU kernel uses local memory");
+    }
+    for (u32 layer = 0; layer < MAX_LAYERS_PER_CREATURE; ++layer)
+        for (u32 flags : {0u, 0x40u, 0x80u, 0xc0u})
+            require(stripe_source(layer | flags) == layer, "stripe metadata changes its source layer");
+
+    WorldBuffers w{};
+    w.w = w.h = side;
+    w.mask_x = w.mask_y = side - 1u;
+    w.shift_y = 8; w.num_reefs = 16; w.num_vents = 10; w.num_storms = 3; w.max_objects = 1;
+    std::vector<std::unique_ptr<Temporary>> storage;
+    auto allocate = [&]<typename T>(T *&field, size_t elements = n) {
+        auto buffer = std::make_unique<Temporary>(s.d, elements * sizeof(T));
+        field = reinterpret_cast<T *>(buffer->ptr);
+        storage.push_back(std::move(buffer));
+    };
+    allocate(w.source_masks, (n / 256u) * 5u); allocate(w.sources, 1); allocate(w.objects, 1); allocate(w.object_impulse, 1); allocate(w.object_impulse_next, 1);
+    s.d.check(s.d.zero(DevicePtr(w.object_impulse), 0, sizeof(float)), "clear impact");
+    allocate(w.terrain); allocate(w.material); allocate(w.wt); allocate(w.wt_next);
+    allocate(w.flow); allocate(w.flow_next); allocate(w.chem); allocate(w.chem_next);
+    allocate(w.acoust_prev); allocate(w.acoust); allocate(w.acoust_next); allocate(w.light);
+    allocate(w.cell_occ); allocate(w.tile_occ_id); allocate(w.tile_obj_id);
+    allocate(w.cell_occ_next); allocate(w.tile_occ_id_next); allocate(w.tile_obj_id_next); allocate(w.sediment); allocate(w.vapor);
+    u32 seed = 77, shift = 1;
+    void *init_args[]{&w, &seed, &shift};
+    s.d.check(s.d.launch(init, 16, 16, 1, 16, 16, 1, 0, nullptr, init_args, nullptr), "world init");
+    std::vector<u64> chem(n);
+    std::vector<float> bed(n);
+    auto mineral_mass = [&]() {
+        s.d.check(s.d.download(chem.data(), DevicePtr(w.chem), n * sizeof(u64)), "chemical stocks");
+        s.d.check(s.d.download(bed.data(), DevicePtr(w.sediment), n * sizeof(float)), "sediment stocks");
+        double total = 0;
+        for (size_t i = 0; i < n; ++i) {
+            require(std::isfinite(bed[i]) && bed[i] >= 0.0f, "invalid mineral bed");
+            total += bed[i];
+            for (u32 lane = 0; lane < 4; ++lane) total += half_value(u16(chem[i] >> (16u * lane)));
+        }
+        return total;
+    };
+    auto water_mass = [&]() {
+        std::vector<u32> water(n);
+        s.d.check(s.d.download(water.data(), DevicePtr(w.wt), n * sizeof(u32)), "water");
+        s.d.check(s.d.download(bed.data(), DevicePtr(w.vapor), n * sizeof(float)), "vapor");
+        double total = 0;
+        for (size_t i = 0; i < n; ++i) {
+            require(std::isfinite(bed[i]) && bed[i] >= 0.0f, "invalid vapor stock");
+            total += half_value(u16(water[i])) + bed[i];
+        }
+        return total;
+    };
+    double initial_water = water_mass();
+    double start = mineral_mass();
+    u32 occupants = 3u;
+    s.d.check(s.d.upload(DevicePtr(w.cell_occ + 17), &occupants, sizeof(occupants)), "seed occupied tile");
+    for (u32 tick = 0; tick < 192u; ++tick) {
+        w.challenge_tier = 2u; w.bloom_season = ((tick / 85u) ^ shift) & 1u;
+        void *source_args[]{&w, &tick, &shift, &seed};
+        s.d.check(s.d.launch(sources, 1, 1, 1, 128, 1, 1, 0, nullptr, source_args, nullptr), "weather");
+        void *field_args[]{&w, &tick};
+        s.d.check(s.d.launch(fields, side / OCEAN_TILE_W, side / OCEAN_TILE_H, 1, OCEAN_TILE_W, OCEAN_TILE_H, 1, 0, nullptr, field_args, nullptr), "ocean step");
+        std::swap(w.chem, w.chem_next); std::swap(w.wt, w.wt_next); std::swap(w.flow, w.flow_next);
+        std::swap(w.acoust_prev, w.acoust); std::swap(w.acoust, w.acoust_next);
+    }
+    double water_drift = (water_mass() - initial_water) / initial_water;
+    require(std::abs(water_drift) < 2e-6, "liquid plus atmospheric water changed");
+    double end = mineral_mass();
+    require(std::abs(end - start) < 2e-6 * start, "ocean chemistry changed total mineral mass");
+    s.d.check(s.d.download(&occupants, DevicePtr(w.cell_occ + 17), sizeof(occupants)), "published occupancy");
+    require(occupants == 3u, "ocean erased occupancy before wildlife could sense it");
+    s.d.check(s.d.download(&occupants, DevicePtr(w.cell_occ_next + 17), sizeof(occupants)), "next occupancy");
+    require(occupants == 0u, "previous occupants persisted in the write buffer");
+
+    WorldObject fuel{};
+    fuel.kind = OBJ_FUEL; fuel.carrier_id = INVALID_OBJ; fuel.x = fuel.y = 10.5f;
+    fuel.age = 2001; fuel.energy = 7.6f;
+    s.d.check(s.d.upload(DevicePtr(w.objects), &fuel, sizeof(fuel)), "seed food");
+    DevicePtr none = 0;
+    u32 population = 0, tick = 193;
+    void *object_args[]{&w, &none, &none, &population, &tick, &seed, &shift};
+    s.d.check(s.d.launch(objects, 1, 1, 1, 128, 1, 1, 0, nullptr, object_args, nullptr), "food decay");
+    s.d.check(s.d.download(&fuel, DevicePtr(w.objects), sizeof(fuel)), "read food");
+    require(fuel.kind == OBJ_NONE && std::abs(mineral_mass() - end - 1.0) < 0.002, "food decay lost its stored nutrient");
+    u32 stride = 4, plane_cells = n;
+    auto lane_address = DevicePtr(w.chem) + sizeof(u16);
+    float value = 1.0f;
+    auto before = chem;
+    void *lane_args[]{&lane_address, &stride, &plane_cells, &none, &value};
+    s.d.check(s.d.launch(stimulus, n / 256, 1, 1, 256, 1, 1, 0, nullptr, lane_args, nullptr), "stimulus");
+    s.d.check(s.d.download(chem.data(), DevicePtr(w.chem), n * sizeof(u64)), "read stimulus");
+    for (size_t i = 0; i < n; ++i)
+        require(chem[i] == ((before[i] & ~0xffff0000ull) | 0x3c000000ull), "stimulus damaged another lane");
+    std::cout << "OK GPU physics: " << count << " kernels, 0 local bytes, relative mineral drift "
+              << (end - start) / start << ", relative water drift " << water_drift << '\n';
+}
+} // namespace
+
+int main() {
+    try { Session s; s.open(); check(s); }
+    catch (const std::exception &e) { std::cerr << e.what() << '\n'; return 1; }
+}

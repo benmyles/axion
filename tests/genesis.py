@@ -43,6 +43,30 @@ def check_somatic_differentiation(checkpoint: Path, workdir: Path) -> None:
     assert float(row["mean_neurons"]) == 0.0, f"non-neural DNA produced neurons: {row}"
 
 
+def check_checkpoint_errors(checkpoint: Path, workdir: Path) -> None:
+    data = checkpoint.read_bytes()
+    _, pop, _, _ = struct.unpack_from("<8sIII", data)
+    truncated = workdir / "truncated.gen"
+    truncated.write_bytes(data[:-1])
+    dead = workdir / "extinct.gen"
+    end_of_genomes = 20 + pop * 1568
+    dead.write_bytes(data[:end_of_genomes] + bytes(len(data) - end_of_genomes))
+    cases = [(["inspect", "--load", str(truncated)], "checkpoint length"),
+             (["evolve", "--world", "257"], "--world must be"),
+             (["evolve", "--ticks", "1000001", "--load", str(dead)], "no living founders"),
+             (["probe", "--load", str(dead)], "no living"),
+             (["converse", "--load", str(dead)], "no living")]
+    journal = workdir / "metrics-only-journal"
+    for args, message in cases:
+        proc = subprocess.run([AXION, "genesis", *args, "--metrics-only"], capture_output=True, text=True,
+                              env=dict(os.environ, AXION_JOURNAL_DIR=str(journal)))
+        assert proc.returncode != 0 and message in proc.stderr, (args, proc.stderr)
+    result = run_axion(["genesis", "inspect", "--load", str(dead), "--metrics-only"], journal)
+    row = next(parse_kv(line) for line in result.splitlines() if line.startswith("genesis_inspect="))
+    assert int(row["alive"]) == 0 and float(row["mean_areas"]) == 0.0, row
+    assert not journal.exists(), "metrics-only mode wrote a journal"
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory(prefix="axion-genesis-test-") as td:
         tdir = Path(td)
@@ -106,6 +130,7 @@ def main() -> None:
         assert int(ctrl_rows["evolved_intact"]["edits"]) > 0, f"intact arm must have >0 plastic edits: {ctrl_rows['evolved_intact']}"
         assert ckpt.is_file() and ckpt.stat().st_size > 1024, "checkpoint not written"
         check_somatic_differentiation(ckpt, tdir)
+        check_checkpoint_errors(ckpt, tdir)
 
         # 3. Continuous Multi-Epoch --load Resume + Inspect Round-Trip
         ckpt2 = tdir / "colony_epoch2.gen"

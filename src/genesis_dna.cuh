@@ -136,6 +136,25 @@ AX_FN void atomic_add_acoust(u64 *ac, u32 idx, u32 lane, float val) {
 AX_FN void atomic_add_chem(u64 *ch, u32 idx, u32 lane, float val) {
     atomic_add_f16(reinterpret_cast<u16 *>(ch + idx) + lane, val);
 }
+// Only credit the representable amount removed, even when several grazers
+// or objects take material from the same half-precision pool in one tick.
+AX_FN float take_chem(u64 *chem, u32 tile, u32 lane, float requested) {
+    u16 *addr = reinterpret_cast<u16 *>(chem + tile) + lane;
+    u16 before;
+    asm volatile("ld.relaxed.gpu.global.u16 %0, [%1];" : "=h"(before) : "l"(addr) : "memory");
+    while (requested > 0.0f) {
+        float stock = f16_to_f32(before);
+        if (stock <= 0.0f) break;
+        u16 after = f32_to_f16(clampf(stock - requested, 0.0f, stock));
+        if (before == after) break;
+        u16 observed;
+        asm volatile("atom.global.cas.b16 %0, [%1], %2, %3;"
+                     : "=h"(observed) : "l"(addr), "h"(before), "h"(after) : "memory");
+        if (observed == before) return stock - f16_to_f32(after);
+        before = observed;
+    }
+    return 0.0f;
+}
 AX_FN void atomic_add_temp(u32 *wt, u32 idx, float val) {
     atomic_add_f16(reinterpret_cast<u16 *>(wt + idx) + 1u, val);
 }
@@ -231,6 +250,22 @@ AX_FN u32 atomic_cas_u32(u32 *addr, u32 cmp, u32 val) {
     asm volatile("atom.global.cas.b32 %0, [%1], %2, %3;" : "=r"(old) : "l"(addr), "r"(cmp), "r"(val));
     return old;
 }
+
+AX_FN float take_stock(float *addr, float requested, float reserve = 0.0f) {
+    u32 before;
+    asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(before) : "l"(addr) : "memory");
+    while (requested > 0.0f) {
+        float stock = __builtin_bit_cast(float, before);
+        if (stock <= reserve) break;
+        float after = stock - clampf(requested, 0.0f, stock - reserve);
+        if (after == stock) break;
+        u32 observed = atomic_cas_u32(reinterpret_cast<u32 *>(addr), before, __builtin_bit_cast(u32, after));
+        if (before == observed) return stock - after;
+        before = observed;
+    }
+    return 0.0f;
+}
+
 AX_FN u32 atomic_or_u32(u32 *addr, u32 val) {
     u32 old;
     asm volatile("atom.global.or.b32 %0, [%1], %2;" : "=r"(old) : "l"(addr), "r"(val));
@@ -1004,7 +1039,7 @@ AX_FN void develop_grow_organism(const GenesisDNA &dna, BodyPhenotype &body, Cre
                 else if (step == 5u) snap_out->step6[tid] = st_tk;
                 else if (step + 1u == n_steps) snap_out->step9[tid] = st_tk;
             }
-            if (warp_ballot(tis_kind(res) != my_tk || budded_cell) && lane_id() == 0u) {
+            if (warp_ballot(res != my_t || budded_cell) && lane_id() == 0u) {
                 atomic_or_gen_u32(&s_tz_room, 1u);
             }
         }
@@ -1386,12 +1421,10 @@ AX_FN void develop_wire_target_layer(const GenesisDNA &dna, BodyPhenotype &body,
                 }
             }
         }
-        if (tid == 0u) { s_ctrl[3] = 0u; s_ctrl[5] = 0u; }
+        if (tid == 0u) s_ctrl[5] = 0u;
         sync_block();
         u32 raw_landed = min_u32(s_in_cnt[tid], SYN_PER_STRIPE);
-        if (warp_ballot(raw_landed != 0u) && lane_id() == 0u) atomic_or_gen_u32(&s_ctrl[3], 1u);
-        sync_block();
-        if (s_ctrl[3] == 0u) continue;
+        if (!__nvvm_bar0_or(raw_landed != 0u)) continue;
 
         // 5. In-Place Shared-Memory Deduplication & Compact 32-Cell-Tiled v4.u32 SynSlab Commit!
         u32 ts = s_t_state[tid];
@@ -1429,7 +1462,7 @@ AX_FN void develop_wire_target_layer(const GenesisDNA &dna, BodyPhenotype &body,
         for (u32 st_pass = 0; st_pass < MAX_STRIPES_PER_LAYER; ++st_pass) {
             if ((pass_mask & (1u << st_pass)) == 0u) continue;
             bool me_this = wants_write && (st_before == st_pass);
-            if (s_t_lss[st_pass] == INVALID_SLAB) {
+            if (__nvvm_bar0_or(tid == 0u && s_t_lss[st_pass] == INVALID_SLAB)) {
                 if (tid == 0u) {
                     u32 new_ss = alloc_slab(pool.syn_bitmap, pool.max_syn_slabs, dev_seed + tz * 53u + sz * 19u + st_pass);
                     pool.layer_syn_slabs[u64(t_sl) * MAX_STRIPES_PER_LAYER + st_pass] = new_ss;
@@ -1459,7 +1492,7 @@ AX_FN void develop_wire_target_layer(const GenesisDNA &dna, BodyPhenotype &body,
                     }
                     u32 m0 = 0u, m1 = 0u, m2 = 0u, m3 = 0u;
                     ld_syn_quad(pool.cell_stripe_meta + u64(t_sl) * TISSUE_CELLS + tc, m0, m1, m2, m3);
-                    meta_set_st(m0, m1, m2, st_pass, (encode_src_layer(tz, sz, final_L) & 0x1fu) | 0x40u);
+                    meta_set_st(m0, m1, m2, st_pass, sz | 0x40u);
                     u32 exc_tot = min_u32(((ts >> 13) & 0x1ffu) + exc_landed, 511u);
                     u32 exc_q = min_u32(15u, (exc_tot + 4u) >> 3);
                     if (exc_tot > 0u && exc_q == 0u) exc_q = 1u;
@@ -1540,7 +1573,7 @@ AX_FN void develop_finish_organism(BodyPhenotype &body, const CreatureState &cr,
                 ld_syn_quad(pool.cell_stripe_meta + u64(sl) * TISSUE_CELLS + cc, qm0, qm1, qm2, qm3);
                 st_c = min_u32(qm3 & 0x0fu, MAX_STRIPES_PER_LAYER);
                 for (u32 st = 0u; st < st_c; ++st) {
-                    u32 src_l = decode_src_layer(z, meta_get_st(qm0, qm1, qm2, st) & 0x1fu, final_L);
+                    u32 src_l = stripe_source(meta_get_st(qm0, qm1, qm2, st));
                     if (src_l < final_L) my_src_max = max_u32(my_src_max, u32(s_l_nact[src_l]));
                 }
             }
@@ -1710,6 +1743,7 @@ AX_FN void develop_finish_organism(BodyPhenotype &body, const CreatureState &cr,
 
         u32 sym_pct = (sym_p >= 3u) ? (100u * sym_m / sym_p) : (35u + sym_p * 15u);
 
+        body.surface_cells = u16(surf_cells);
         body.total_cells = u16(min_u32(65535u, tot_cells));
         body.active_neurons = u16(min_u32(65535u, act_neu));
         body.total_synapses = body.cones_landed;

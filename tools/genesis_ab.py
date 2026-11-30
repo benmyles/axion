@@ -8,6 +8,7 @@ Runs rapid (~60-90s) multi-seed experiments in isolated /var/tmp directories
   3. Full non-LLM cognitive probe battery
 """
 import argparse
+import math
 import os
 import re
 import statistics
@@ -27,7 +28,7 @@ def parse_kv(line: str) -> dict[str, str]:
 
 def run_cmd(args: list[str], jdir: Path) -> str:
     env = dict(os.environ, AXION_JOURNAL_DIR=str(jdir))
-    proc = subprocess.run([AXION, *args], cwd=ROOT, env=env, capture_output=True, text=True, check=True)
+    proc = subprocess.run([AXION, *args, "--metrics-only"], cwd=ROOT, env=env, capture_output=True, text=True, check=True)
     return proc.stdout
 
 
@@ -53,10 +54,11 @@ def main() -> None:
 
     seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
     t0 = time.monotonic()
+    extinct = 0
 
     evo_stats: dict[str, list[float]] = {k: [] for k in ("alive", "births", "rescues", "species", "mean_areas", "mean_neurons", "prey", "pods", "tools", "tempered", "shelters", "vocal_mi_bits", "composites", "traps", "beacons", "caches", "kilns", "obs_im")}
     ctrl_gaps: dict[str, list[float]] = {k: [] for k in ("intact_E", "intact_alive", "frozen", "no_apical", "zero_delay", "no_neuromod", "blind", "deaf", "drift")}
-    probe_stats: dict[str, list[float]] = {k: [] for k in ("stdp_gain", "bac_gain", "wm_ratio", "qa_hit", "qa_rev", "peer_stu", "ctx13", "c3", "syl2", "cmd16", "syl3", "gen18_v", "gen18_j", "epi19", "trans20", "td_plan", "obs_imit")}
+    probe_stats: dict[str, list[float]] = {k: [] for k in ("stdp_gain", "bac_gain", "wm_ratio", "qa_hit", "qa_rev", "peer_stu", "ctx13", "c3", "syl2", "cmd16", "syl3", "gen18_v", "gen18_j", "epi19", "trans20", "signal_rms", "obs_imit")}
 
     with tempfile.TemporaryDirectory(prefix="axion-ab-", dir="/var/tmp") as td:
         tdir = Path(td)
@@ -85,12 +87,16 @@ def main() -> None:
             c_rows = {parse_kv(l)["genesis_control"]: parse_kv(l) for l in out.splitlines() if l.startswith("genesis_control=")}
             assert s_rows, f"no genesis_summary for seed {sd}"
             sr = s_rows[-1]
+            if int(sr["alive"]) == 0:
+                extinct += 1
             for k in evo_stats:
+                if k in ("mean_areas", "mean_neurons") and int(sr["alive"]) == 0:
+                    continue
                 if k in sr:
                     evo_stats[k].append(float(sr[k]))
 
             ctrl_str = ""
-            if "evolved_intact" in c_rows:
+            if "evolved_intact" in c_rows and int(c_rows["evolved_intact"]["ticks"]) > 0:
                 ie = float(c_rows["evolved_intact"]["energy"])
                 ctrl_gaps["intact_E"].append(ie)
                 ctrl_gaps["intact_alive"].append(float(c_rows["evolved_intact"]["alive"]))
@@ -104,11 +110,13 @@ def main() -> None:
                     ("deaf", "evolved_deaf"),
                     ("drift", "drift_unselected"),
                 ]:
-                    if full in c_rows and ie > 0:
+                    if full in c_rows and ie > 0 and int(c_rows[full].get("ticks", "0")) > 0:
                         gap = (float(c_rows[full]["energy"]) - ie) / ie * 100.0
                         ctrl_gaps[short].append(gap)
                         parts.append(f"{short}:{gap:+.1f}%")
                 ctrl_str = " | " + (" ".join(parts) if ie > 0 else "intact energy=0 ATP, relative gaps undefined")
+            elif "evolved_intact" in c_rows:
+                ctrl_str = " | extinct, no held-out subjects"
 
             print(
                 f"[seed {sd} {dt:.1f}s] alive={sr['alive']}/{args.pop} births={sr['births']} rescues={sr.get('rescues', 'n/a')} "
@@ -117,12 +125,14 @@ def main() -> None:
                 flush=True,
             )
 
-            if not args.skip_probe:
+            if not args.skip_probe and int(sr["alive"]) > 0:
                 pout = run_cmd(["genesis", "probe", "--load", str(ckpt), "--seed", str(sd + 100)], jdir)
                 pr = {parse_kv(l)["genesis_probe"]: parse_kv(l) for l in pout.splitlines() if l.startswith("genesis_probe=")}
                 def addp(k: str, row: str, field: str, scale: float = 1.0) -> None:
                     if row in pr and field in pr[row]:
-                        probe_stats[k].append(float(pr[row][field]) * scale)
+                        value = float(pr[row][field]) * scale
+                        if math.isfinite(value):
+                            probe_stats[k].append(value)
                 addp("stdp_gain", "reversal_learning", "stdp_gain_pct")
                 addp("bac_gain", "reversal_learning", "bac_gain_pct")
                 addp("wm_ratio", "working_memory", "persist_ratio")
@@ -138,11 +148,12 @@ def main() -> None:
                 addp("gen18_j", "compositional_generalization", "post_joint_hit", 100.0)
                 addp("epi19", "episodic_distractor_reasoning", "post_hit", 100.0)
                 addp("trans20", "relational_transitive_inference", "post_trans", 100.0)
-                addp("td_plan", "td_multistep_planning", "td_sep")
+                addp("signal_rms", "cue_signal_separation", "post_rms")
                 addp("obs_imit", "observational_motor_imitation", "post_hit", 100.0)
 
     wall = time.monotonic() - t0
     print(f"\n=== Axion Genesis A/B Summary ({len(seeds)} seeds, {args.world}x{args.world}, pop={args.pop}, {wall:.1f}s) ===")
+    print(f"Extinctions={extinct}/{len(seeds)}. Brain-size means use the {len(seeds) - extinct} surviving populations.")
     print(
         f"Ecology: alive={fmt_ms(evo_stats['alive'], prec=0)}/{args.pop}  births={fmt_ms(evo_stats['births'], prec=0)}  "
         f"rescues={fmt_ms(evo_stats['rescues'], prec=0)}  morphs={fmt_ms(evo_stats['species'], prec=0)}  L={fmt_ms(evo_stats['mean_areas'], prec=2)}  "
@@ -153,7 +164,7 @@ def main() -> None:
         print(
             f"Tech:    comp={fmt_ms(evo_stats['composites'], prec=0)}  traps={fmt_ms(evo_stats['traps'], prec=0)}  "
             f"beacons={fmt_ms(evo_stats['beacons'], prec=0)}  caches={fmt_ms(evo_stats['caches'], prec=0)}  "
-            f"kilns={fmt_ms(evo_stats['kilns'], prec=0)}  obs_im={fmt_ms(evo_stats['obs_im'], prec=0)}"
+            f"kilns={fmt_ms(evo_stats['kilns'], prec=0)}"
         )
     if ctrl_gaps["intact_E"]:
         print(
@@ -165,8 +176,8 @@ def main() -> None:
         )
     if probe_stats["qa_hit"]:
         extra = ""
-        if probe_stats["td_plan"]:
-            extra += f"  TDsep={fmt_ms(probe_stats['td_plan'], '', 3)}"
+        if probe_stats["signal_rms"]:
+            extra += f"  SignalRMS={fmt_ms(probe_stats['signal_rms'], '', 3)}"
         if probe_stats["obs_imit"]:
             extra += f"  ObsIm={fmt_ms(probe_stats['obs_imit'], '%')}"
         print(

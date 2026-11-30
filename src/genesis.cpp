@@ -1,6 +1,7 @@
 #include "axion/genesis.hpp"
 #include "axion/genesis_video.hpp"
 #include "axion/journal.hpp"
+#include "axion/pending_output.hpp"
 #include "life_runtime.hpp"
 
 #include <algorithm>
@@ -11,8 +12,11 @@
 #include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <iostream>
 #include <numeric>
+#include <optional>
+#include <random>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -83,6 +87,8 @@ inline float host_f16_to_f32(u16 h) {
 struct GenesisGpu {
     Session &s;
     u32 pop_n;
+    bool worklist_dirty = true;
+    bool occupancy_cleared = false;
     u32 world_w;
     u32 world_h;
     u32 world_cells;
@@ -90,19 +96,20 @@ struct GenesisGpu {
     u32 max_layers;
     u32 max_syn_slabs;
 
-    Function fn_world_init{}, fn_world_step{}, fn_obj_step{}, fn_pop_init{}, fn_build_devlist{}, fn_dev_grow{}, fn_dev_wire{}, fn_dev_finish{}, fn_develop_trace{};
-    Function fn_build_wl{}, fn_brain_step_warp{}, fn_brain_step_64{}, fn_brain_step_128{}, fn_brain_step{}, fn_body_eco{}, fn_check_extinct{};
+    Function fn_snapshot_stripes{}, fn_write_lane{}, fn_world_sources{}, fn_world_init{}, fn_world_step{}, fn_obj_step{}, fn_pop_init{}, fn_build_devlist{}, fn_dev_grow{}, fn_dev_wire{}, fn_dev_finish{}, fn_develop_trace{};
+    Function fn_build_wl{}, fn_brain_step_warp{}, fn_brain_step_64{}, fn_brain_step_128{}, fn_brain_step{}, fn_contacts{}, fn_body_eco{}, fn_check_extinct{};
     Function fn_snn_bench_infer{}, fn_snn_bench_plastic{};
 
     // Runtime-Scalable (256/512/1024) World GPU buffers (Full Packed fp16 Chem[4] + Water/Temp[2] + Acoustics[4] + Flow[2] + Light!)
     Temporary d_terrain, d_material;
-    Temporary d_wt, d_wt_next, d_flow;
+    Temporary d_wt, d_wt_next, d_flow, d_flow_next;
     Temporary d_chem, d_chem_next;
     Temporary d_acoust, d_acoust_prev, d_acoust_next;
-    Temporary d_light, d_occ, d_occ_id, d_obj_id, d_objects, d_eco_state;
+    Temporary d_light, d_occ, d_occ_next, d_occ_id, d_occ_id_next, d_obj_id, d_obj_id_next, d_objects, d_sediment, d_sources, d_vapor, d_source_masks, d_impulse, d_impulse_next;
+    std::optional<Temporary> d_stimulus;
 
     // Population & Unified 3D Tissue + Variable Fan-In Synapse Slab Pool
-    Temporary d_dnas, d_bodies, d_creatures, d_needs_dev, d_counters;
+    Temporary d_dnas, d_bodies, d_creatures, d_needs_dev, d_counters, d_release;
     Temporary d_layer_bitmap, d_syn_bitmap;
     Temporary d_tissue, d_neurons, d_spike_ring, d_spike_ring_next;
     Temporary d_layer_syn_slabs, d_syn_slabs, d_cell_stripe_meta;
@@ -148,6 +155,7 @@ struct GenesisGpu {
           d_wt(s.d, size_t(world_cells) * sizeof(u32)),
           d_wt_next(s.d, size_t(world_cells) * sizeof(u32)),
           d_flow(s.d, size_t(world_cells) * sizeof(u32)),
+          d_flow_next(s.d, size_t(world_cells) * sizeof(u32)),
           d_chem(s.d, size_t(world_cells) * sizeof(u64)),
           d_chem_next(s.d, size_t(world_cells) * sizeof(u64)),
           d_acoust(s.d, size_t(world_cells) * sizeof(u64)),
@@ -155,15 +163,24 @@ struct GenesisGpu {
           d_acoust_next(s.d, size_t(world_cells) * sizeof(u64)),
           d_light(s.d, size_t(world_cells) * sizeof(u16)),
           d_occ(s.d, size_t(world_cells) * sizeof(u32)),
+          d_occ_next(s.d, size_t(world_cells) * sizeof(u32)),
           d_occ_id(s.d, size_t(world_cells) * sizeof(u16)),
+          d_occ_id_next(s.d, size_t(world_cells) * sizeof(u16)),
           d_obj_id(s.d, size_t(world_cells) * sizeof(u16)),
+          d_obj_id_next(s.d, size_t(world_cells) * sizeof(u16)),
           d_objects(s.d, size_t(max_objects) * sizeof(WorldObject)),
-          d_eco_state(s.d, 16u * sizeof(float)),
+          d_sediment(s.d, size_t(world_cells) * sizeof(float)),
+          d_sources(s.d, sizeof(WorldSources)),
+          d_vapor(s.d, size_t(world_cells) * sizeof(float)),
+          d_source_masks(s.d, size_t(world_cells / 256u) * 5u * sizeof(u32)),
+          d_impulse(s.d, size_t(max_objects) * sizeof(float)),
+          d_impulse_next(s.d, size_t(max_objects) * sizeof(float)),
           d_dnas(s.d, size_t(pop_n) * sizeof(GenesisDNA)),
           d_bodies(s.d, size_t(pop_n) * sizeof(BodyPhenotype)),
           d_creatures(s.d, size_t(pop_n) * sizeof(CreatureState)),
           d_needs_dev(s.d, size_t(pop_n) * sizeof(u8)),
           d_counters(s.d, sizeof(SimCounters)),
+          d_release(s.d, size_t(pop_n) * 5u * sizeof(float)),
           d_layer_bitmap(s.d, size_t((max_layers + 31u) / 32u) * sizeof(u32)),
           d_syn_bitmap(s.d, size_t((max_syn_slabs + 31u) / 32u) * sizeof(u32)),
           d_tissue(s.d, size_t(max_layers) * TISSUE_CELLS * sizeof(u64)),
@@ -189,6 +206,9 @@ struct GenesisGpu {
           d_dev_list(s.d, size_t(pop_n) * sizeof(u32)),
           d_wire_list(s.d, size_t(max_layers) * sizeof(u32)),
           d_dev_meta(s.d, 8u * sizeof(u32)) {
+        s.bind(fn_snapshot_stripes, "genesis_snapshot_stripes", Image::genesis);
+        s.bind(fn_world_sources, "genesis_world_sources", Image::genesis);
+        s.bind(fn_write_lane, "genesis_write_lane", Image::genesis);
         s.bind(fn_world_init, "genesis_world_init", Image::genesis);
         s.bind(fn_world_step, "genesis_world_step", Image::genesis);
         s.bind(fn_obj_step, "genesis_objects_step", Image::genesis);
@@ -203,6 +223,7 @@ struct GenesisGpu {
         s.bind(fn_brain_step_64, "genesis_brain_step_64", Image::genesis);
         s.bind(fn_brain_step_128, "genesis_brain_step_128", Image::genesis);
         s.bind(fn_brain_step, "genesis_brain_step", Image::genesis);
+        s.bind(fn_contacts, "genesis_contacts", Image::genesis);
         s.bind(fn_body_eco, "genesis_body_ecology", Image::genesis);
         s.bind(fn_check_extinct, "genesis_check_extinct", Image::genesis);
         s.bind(fn_snn_bench_infer, "genesis_snn_bench_infer", Image::genesis);
@@ -213,6 +234,7 @@ struct GenesisGpu {
         wb.wt = reinterpret_cast<u32 *>(d_wt.ptr);
         wb.wt_next = reinterpret_cast<u32 *>(d_wt_next.ptr);
         wb.flow = reinterpret_cast<u32 *>(d_flow.ptr);
+        wb.flow_next = reinterpret_cast<u32 *>(d_flow_next.ptr);
         wb.chem = reinterpret_cast<u64 *>(d_chem.ptr);
         wb.chem_next = reinterpret_cast<u64 *>(d_chem_next.ptr);
         wb.acoust = reinterpret_cast<u64 *>(d_acoust.ptr);
@@ -220,8 +242,11 @@ struct GenesisGpu {
         wb.acoust_next = reinterpret_cast<u64 *>(d_acoust_next.ptr);
         wb.light = reinterpret_cast<u16 *>(d_light.ptr);
         wb.cell_occ = reinterpret_cast<u32 *>(d_occ.ptr);
+        wb.cell_occ_next = reinterpret_cast<u32 *>(d_occ_next.ptr);
         wb.tile_occ_id = reinterpret_cast<u16 *>(d_occ_id.ptr);
+        wb.tile_occ_id_next = reinterpret_cast<u16 *>(d_occ_id_next.ptr);
         wb.tile_obj_id = reinterpret_cast<u16 *>(d_obj_id.ptr);
+        wb.tile_obj_id_next = reinterpret_cast<u16 *>(d_obj_id_next.ptr);
         wb.objects = reinterpret_cast<WorldObject *>(d_objects.ptr);
         wb.max_objects = max_objects;
         wb.w = world_w;
@@ -232,8 +257,14 @@ struct GenesisGpu {
         wb.num_reefs = (world_w >= 1024u) ? 128u : ((world_w >= 512u) ? 64u : 16u);
         wb.num_vents = (world_w >= 1024u) ? 56u : ((world_w >= 512u) ? 28u : 10u);
         wb.num_storms = (world_w >= 1024u) ? 20u : ((world_w >= 512u) ? 8u : 3u);
-        wb.eco_state = reinterpret_cast<float *>(d_eco_state.ptr);
+        wb.vapor = reinterpret_cast<float *>(d_vapor.ptr);
+        wb.object_impulse = reinterpret_cast<float *>(d_impulse.ptr);
+        wb.object_impulse_next = reinterpret_cast<float *>(d_impulse_next.ptr);
+        wb.source_masks = reinterpret_cast<u32 *>(d_source_masks.ptr);
+        wb.sources = reinterpret_cast<WorldSources *>(d_sources.ptr);
+        wb.sediment = reinterpret_cast<float *>(d_sediment.ptr);
 
+        pool.release = reinterpret_cast<float *>(d_release.ptr);
         pool.max_layers = max_layers;
         pool.max_syn_slabs = max_syn_slabs;
         pool.layer_bitmap = reinterpret_cast<u32 *>(d_layer_bitmap.ptr);
@@ -258,6 +289,9 @@ struct GenesisGpu {
         pool.work_count_64 = reinterpret_cast<u32 *>(d_work_count_64.ptr);
         pool.work_list_warp = reinterpret_cast<u32 *>(d_work_list_warp.ptr);
         pool.work_count_warp = reinterpret_cast<u32 *>(d_work_count_warp.ptr);
+        // Warm-up can step wildlife before any population has been spawned.
+        s.d.check(s.d.zero(d_creatures.ptr, 0, size_t(pop_n) * sizeof(CreatureState)), "initialize empty population");
+        s.d.check(s.d.zero(d_counters.ptr, 0, sizeof(SimCounters)), "initialize counters");
         gpu_sync = (std::getenv("AXION_GPU_SYNC") != nullptr);
         if (gpu_sync) s.d.check(s.d.event_new(&sync_ev, 0), "sync ev");
         // Non-blocking concurrent streams + timing-disabled GPU semaphores for 4-tier brain overlap!
@@ -271,6 +305,9 @@ struct GenesisGpu {
     }
 
     void reset_pool() {
+        worklist_dirty = true;
+        s.d.check(s.d.zero(d_release.ptr, 0, size_t(pop_n) * 5u * sizeof(float)), "clear neural flux");
+        s.d.check(s.d.zero(d_bodies.ptr, 0, size_t(pop_n) * sizeof(BodyPhenotype)), "clear phenotypes");
         s.d.check(s.d.zero(d_layer_bitmap.ptr, 0, size_t((max_layers + 31u) / 32u) * sizeof(u32)), "zero lbm");
         s.d.check(s.d.zero(d_syn_bitmap.ptr, 0, size_t((max_syn_slabs + 31u) / 32u) * sizeof(u32)), "zero sbm");
         s.d.check(s.d.zero(d_spike_ring.ptr, 0, size_t(max_layers) * TISSUE_CELLS * sizeof(u8)), "zero ring");
@@ -279,21 +316,17 @@ struct GenesisGpu {
         s.d.check(s.d.zero(d_layer_n_act.ptr, 0, size_t(max_layers) * sizeof(u16)), "zero nact");
         s.d.check(s.d.zero(d_layer_active.ptr, 0, size_t(max_layers) * sizeof(u8)), "zero lact");
         s.d.check(s.d.zero(d_layer_active_next.ptr, 0, size_t(max_layers) * sizeof(u8)), "zero lactn");
-        std::vector<u32> inv(size_t(max_layers) * MAX_STRIPES_PER_LAYER, INVALID_SLAB);
-        s.d.check(s.d.upload(d_layer_syn_slabs.ptr, inv.data(), inv.size() * sizeof(u32)), "init lss");
+        s.d.check(s.d.zero(d_layer_syn_slabs.ptr, 0xff, size_t(max_layers) * MAX_STRIPES_PER_LAYER * sizeof(u32)), "init lss");
         s.d.check(s.d.zero(d_counters.ptr, 0, sizeof(SimCounters)), "zero counters");
-        std::array<float, 16> eco_init{};
-        eco_init[2] = 1.0f;
-        s.d.check(s.d.upload(d_eco_state.ptr, eco_init.data(), sizeof(eco_init)), "init eco_state");
     }
 
     void init_world(u32 seed, u32 shift_chem = 0) {
+        occupancy_cleared = true;
+        s.d.check(s.d.zero(d_impulse.ptr, 0, size_t(max_objects) * sizeof(float)), "clear trap impulses");
+        s.d.check(s.d.zero(d_impulse_next.ptr, 0, size_t(max_objects) * sizeof(float)), "clear next trap impulses");
         wb.bloom_season = shift_chem & 1u;
         wb.challenge_tier = 0u;
         s.d.check(s.d.zero(d_objects.ptr, 0, size_t(max_objects) * sizeof(WorldObject)), "zero objects");
-        std::array<float, 16> eco_init{};
-        eco_init[2] = 1.0f;
-        s.d.check(s.d.upload(d_eco_state.ptr, eco_init.data(), sizeof(eco_init)), "init eco_state w");
         void *args[]{&wb, &seed, &shift_chem};
         s.d.check(s.d.launch(fn_world_init, world_w / 16u, world_h / 16u, 1, 16, 16, 1, 0, nullptr, args, nullptr),
                   "genesis world init");
@@ -307,7 +340,8 @@ struct GenesisGpu {
     }
 
     void upload_dnas_and_spawn(const std::vector<GenesisDNA> &dnas_in, u32 spawn_n, u32 world_seed,
-                               u32 base_gen = 1u) {
+                               const std::vector<CreatureState> &ancestors = {}) {
+        if (spawn_n && dnas_in.empty()) throw std::invalid_argument("no founder genomes");
         reset_pool();
         std::vector<GenesisDNA> full(pop_n);
         std::vector<CreatureState> crs(pop_n);
@@ -339,8 +373,9 @@ struct GenesisGpu {
             crs[i].prev_hp = 100.0f;
             crs[i].body_temp = 0.45f;
             crs[i].alive = 1u;
-            crs[i].generation = base_gen;
-            crs[i].lineage_id = i + 1u;
+            size_t parent = i % dnas_in.size();
+            crs[i].generation = ancestors.empty() ? 1u : ancestors[parent].generation;
+            crs[i].lineage_id = ancestors.empty() ? i + 1u : ancestors[parent].lineage_id;
             nd[i] = 1u;
         }
         s.d.check(s.d.upload(d_layer_bitmap.ptr, lbm.data(), lbm.size() * sizeof(u32)), "upload lbm");
@@ -350,6 +385,7 @@ struct GenesisGpu {
     }
 
     void step_develop(u32 seed) {
+        worklist_dirty = true;
         void *dl_args[]{&d_creatures.ptr, &d_needs_dev.ptr, &d_dev_list.ptr, &d_dev_meta.ptr, &pop_n};
         s.d.check(s.d.launch(fn_build_devlist, 1, 1, 1, 256, 1, 1, 0, nullptr, dl_args, nullptr),
                   "genesis build devlist");
@@ -377,8 +413,7 @@ struct GenesisGpu {
         s.d.check(s.d.upload(DevicePtr(wb.light), h.data(), size_t(cnt) * sizeof(u16)), "up lgt");
     }
     void upload_light_const(float val) {
-        std::vector<u16> h(world_cells, host_f32_to_f16(val));
-        s.d.check(s.d.upload(DevicePtr(wb.light), h.data(), size_t(world_cells) * sizeof(u16)), "up lgtc");
+        write_lane(DevicePtr(wb.light), 1u, 0u, nullptr, val);
     }
     void download_light(std::vector<float> &dst) {
         std::vector<u16> h(world_cells);
@@ -391,29 +426,23 @@ struct GenesisGpu {
         s.d.check(s.d.zero(DevicePtr(wb.acoust_prev), 0, size_t(world_cells) * sizeof(u64)), "z acp");
         s.d.check(s.d.zero(DevicePtr(wb.acoust_next), 0, size_t(world_cells) * sizeof(u64)), "z acn");
     }
-    void upload_acoust_band(u32 lane, const float *src, bool prev = false) {
-        u64 *ptr = prev ? wb.acoust_prev : wb.acoust;
-        std::vector<u64> buf(world_cells);
-        s.d.check(s.d.download(buf.data(), DevicePtr(ptr), size_t(world_cells) * sizeof(u64)), "dl acb");
-        u32 sh = lane << 4;
-        u64 keep = ~(0xffffull << sh);
+    void write_lane(DevicePtr target, u32 stride, u32 lane, const float *src, float value = 0.0f) {
+        DevicePtr input = 0;
         if (src) {
-            for (u32 i = 0; i < world_cells; ++i)
-                buf[i] = (buf[i] & keep) | (u64(host_f32_to_f16(src[i])) << sh);
-        } else {
-            for (u32 i = 0; i < world_cells; ++i) buf[i] &= keep;
+            if (!d_stimulus) d_stimulus.emplace(s.d, size_t(world_cells) * sizeof(float));
+            input = d_stimulus->ptr;
+            s.d.check(s.d.upload(input, src, size_t(world_cells) * sizeof(float)), "upload stimulus");
         }
-        s.d.check(s.d.upload(DevicePtr(ptr), buf.data(), size_t(world_cells) * sizeof(u64)), "up acb");
+        target += lane * sizeof(u16);
+        void *args[]{&target, &stride, &world_cells, &input, &value};
+        s.d.check(s.d.launch(fn_write_lane, (world_cells + 255u) / 256u, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr),
+                  "write stimulus lane");
+    }
+    void upload_acoust_band(u32 lane, const float *src, bool prev = false) {
+        write_lane(DevicePtr(prev ? wb.acoust_prev : wb.acoust), 4u, lane, src);
     }
     void upload_acoust_band_const(u32 lane, float val, bool prev = false) {
-        u64 *ptr = prev ? wb.acoust_prev : wb.acoust;
-        std::vector<u64> buf(world_cells);
-        s.d.check(s.d.download(buf.data(), DevicePtr(ptr), size_t(world_cells) * sizeof(u64)), "dl acc");
-        u32 sh = lane << 4;
-        u64 keep = ~(0xffffull << sh);
-        u64 hv = u64(host_f32_to_f16(val)) << sh;
-        for (u32 i = 0; i < world_cells; ++i) buf[i] = (buf[i] & keep) | hv;
-        s.d.check(s.d.upload(DevicePtr(ptr), buf.data(), size_t(world_cells) * sizeof(u64)), "up acc");
+        write_lane(DevicePtr(prev ? wb.acoust_prev : wb.acoust), 4u, lane, nullptr, val);
     }
     void download_acoust(std::vector<float> &p, std::vector<float> &v0, std::vector<float> &v1, std::vector<float> &v2) {
         std::vector<u64> buf(world_cells);
@@ -434,11 +463,7 @@ struct GenesisGpu {
         if (both) s.d.check(s.d.upload(DevicePtr(wb.wt_next), buf.data(), size_t(world_cells) * sizeof(u32)), "up wtcn");
     }
     void upload_temp_const(float t_val) {
-        std::vector<u32> buf(world_cells);
-        s.d.check(s.d.download(buf.data(), DevicePtr(wb.wt), size_t(world_cells) * sizeof(u32)), "dl wt");
-        u32 ht = u32(host_f32_to_f16(t_val)) << 16;
-        for (u32 i = 0; i < world_cells; ++i) buf[i] = (buf[i] & 0xffffu) | ht;
-        s.d.check(s.d.upload(DevicePtr(wb.wt), buf.data(), size_t(world_cells) * sizeof(u32)), "up tmpc");
+        write_lane(DevicePtr(wb.wt), 2u, 1u, nullptr, t_val);
     }
     void download_water(std::vector<float> &wat) {
         std::vector<u32> buf(world_cells);
@@ -463,27 +488,11 @@ struct GenesisGpu {
         s.d.check(s.d.upload(DevicePtr(wb.chem), buf.data(), size_t(world_cells) * sizeof(u64)), "up chm");
     }
     void upload_chem_lane(u32 lane, const float *src) {
-        std::vector<u64> buf(world_cells);
-        s.d.check(s.d.download(buf.data(), DevicePtr(wb.chem), size_t(world_cells) * sizeof(u64)), "dl chl");
-        u32 sh = lane << 4;
-        u64 keep = ~(0xffffull << sh);
-        if (src) {
-            for (u32 i = 0; i < world_cells; ++i)
-                buf[i] = (buf[i] & keep) | (u64(host_f32_to_f16(src[i])) << sh);
-        } else {
-            for (u32 i = 0; i < world_cells; ++i) buf[i] &= keep;
-        }
-        s.d.check(s.d.upload(DevicePtr(wb.chem), buf.data(), size_t(world_cells) * sizeof(u64)), "up chl");
+        write_lane(DevicePtr(wb.chem), 4u, lane, src);
     }
     void upload_chem_cd(const float *c_src, const float *d_src) {
-        std::vector<u64> buf(world_cells);
-        s.d.check(s.d.download(buf.data(), DevicePtr(wb.chem), size_t(world_cells) * sizeof(u64)), "dl chcd");
-        for (u32 i = 0; i < world_cells; ++i) {
-            u64 hc = c_src ? u64(host_f32_to_f16(c_src[i])) : 0ull;
-            u64 hd = d_src ? u64(host_f32_to_f16(d_src[i])) : 0ull;
-            buf[i] = (buf[i] & 0x00000000ffffffffull) | (hc << 32) | (hd << 48);
-        }
-        s.d.check(s.d.upload(DevicePtr(wb.chem), buf.data(), size_t(world_cells) * sizeof(u64)), "up chcd");
+        upload_chem_lane(2u, c_src);
+        upload_chem_lane(3u, d_src);
     }
     void download_chem_bcd(std::vector<float> &cb, std::vector<float> &cc, std::vector<float> *cd = nullptr) {
         std::vector<u64> buf(world_cells);
@@ -501,11 +510,14 @@ struct GenesisGpu {
     void step_world(u32 tick, u32 shift_chem, u32 challenge_tier, u32 seed, Event fields_done = nullptr) {
         wb.challenge_tier = challenge_tier;
         wb.bloom_season = ((tick / (challenge_tier >= 2u ? 85u : 160u)) ^ shift_chem) & 1u;
-        void *args[]{&wb, &tick, &shift_chem, &seed};
-        s.d.check(s.d.launch(fn_world_step, world_w / 16u, world_h / 16u, 1, 16, 16, 1, 0, nullptr, args, nullptr),
+        void *source_args[]{&wb, &tick, &shift_chem, &seed};
+        s.d.check(s.d.launch(fn_world_sources, 1, 1, 1, 128, 1, 1, 0, nullptr, source_args, nullptr), "ocean forcing");
+        void *args[]{&wb, &tick};
+        s.d.check(s.d.launch(fn_world_step, world_w / OCEAN_TILE_W, world_h / OCEAN_TILE_H, 1, OCEAN_TILE_W, OCEAN_TILE_H, 1, 0, nullptr, args, nullptr),
                   "genesis world step");
         maybe_sync("sync world_step");
         std::swap(wb.wt, wb.wt_next);
+        std::swap(wb.flow, wb.flow_next);
         std::swap(wb.chem, wb.chem_next);
         u64 *old_prev = wb.acoust_prev; wb.acoust_prev = wb.acoust; wb.acoust = wb.acoust_next; wb.acoust_next = old_prev;
         if (fields_done) s.d.check(s.d.record(fields_done, nullptr), "world fields ready");
@@ -515,13 +527,20 @@ struct GenesisGpu {
         s.d.check(s.d.launch(fn_obj_step, ob_blocks, 1, 1, 128, 1, 1, 0, nullptr, ob_args, nullptr),
                   "genesis objects step");
         maybe_sync("sync objects_step");
+        std::swap(wb.tile_obj_id, wb.tile_obj_id_next);
+        std::swap(wb.object_impulse, wb.object_impulse_next);
+        occupancy_cleared = true;
+    }
+
+    void prepare_worklist() {
+        if (!worklist_dirty) return;
+        void *args[]{&d_creatures.ptr, &pool, &pop_n};
+        s.d.check(s.d.launch(fn_build_wl, 1, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr), "genesis build worklist");
+        worklist_dirty = false;
     }
 
     void step_brains(u32 tick, AblationFlags abl) {
-        // Heavy-first 4-tier worklist -> CONCURRENT 4-stream dynamic work-stealing (dense || b128 || b64 || warp)!
-        void *wl_args[]{&d_creatures.ptr, &pool, &wb, &pop_n};
-        s.d.check(s.d.launch(fn_build_wl, 1, 1, 1, 256, 1, 1, 0, nullptr, wl_args, nullptr),
-                  "genesis build worklist");
+        prepare_worklist();
         s.d.check(s.d.record(ev_wl_done, nullptr), "rec wl");
         s.d.check(s.d.stream_wait_event(stream_b128, ev_wl_done, 0u), "wait wl b128");
         s.d.check(s.d.stream_wait_event(stream_b64, ev_wl_done, 0u), "wait wl b64");
@@ -557,12 +576,22 @@ struct GenesisGpu {
     }
 
     void step_bodies(u32 tick, u32 seed, AblationFlags abl) {
+        if (!occupancy_cleared) {
+            // Clamped probe worlds may advance bodies without stepping the ocean.
+            s.d.check(s.d.zero(DevicePtr(wb.cell_occ_next), 0, world_cells * sizeof(u32)), "clear next occupancy");
+            s.d.check(s.d.zero(DevicePtr(wb.tile_occ_id_next), 0, world_cells * sizeof(u16)), "clear next occupants");
+        }
         // 32 threads/CTA saturates all Blackwell SMs even at pop=256/512/1024!
         u32 blocks = (pop_n + 31u) / 32u;
+        void *contacts[]{&d_bodies.ptr, &d_creatures.ptr, &wb, &d_counters.ptr, &pop_n};
+        s.d.check(s.d.launch(fn_contacts, blocks, 1, 1, 32, 1, 1, 0, nullptr, contacts, nullptr), "genesis contacts");
         void *args[]{&d_dnas.ptr, &d_bodies.ptr, &d_creatures.ptr, &d_needs_dev.ptr, &wb, &pool, &d_counters.ptr,
                      &pop_n, &tick, &seed, &abl};
         s.d.check(s.d.launch(fn_body_eco, blocks, 1, 1, 32, 1, 1, 0, nullptr, args, nullptr), "genesis body ecology");
         maybe_sync("sync body_ecology");
+        std::swap(wb.cell_occ, wb.cell_occ_next);
+        std::swap(wb.tile_occ_id, wb.tile_occ_id_next);
+        occupancy_cleared = false;
     }
 
     void rescue_extinct(u32 min_alive, u32 seed, u32 tick) {
@@ -591,12 +620,12 @@ struct GenesisGpu {
         lbm0[0] = 1u;
         s.d.check(s.d.upload(tlbm.ptr, lbm0.data(), sizeof(lbm0)), "t lbm");
         s.d.check(s.d.zero(tsbm.ptr, 0, (TS / 32u) * sizeof(u32)), "t sbm");
+        s.d.check(s.d.zero(tbp.ptr, 0, sizeof(BodyPhenotype)), "t phenotype");
         s.d.check(s.d.zero(tsnap.ptr, 0, sizeof(DevSnapshots)), "t snap");
         s.d.check(s.d.zero(tmeta.ptr, 0, TL * TISSUE_CELLS * sizeof(SynQuad)), "t meta");
         s.d.check(s.d.zero(tnact.ptr, 0, TL * sizeof(u16)), "t nact");
         s.d.check(s.d.zero(tlact.ptr, 0, TL * sizeof(u8)), "t lact");
-        std::vector<u32> inv(TL * MAX_STRIPES_PER_LAYER, INVALID_SLAB);
-        s.d.check(s.d.upload(tlss.ptr, inv.data(), inv.size() * sizeof(u32)), "t lss");
+        s.d.check(s.d.zero(tlss.ptr, 0xff, size_t(TL) * MAX_STRIPES_PER_LAYER * sizeof(u32)), "t lss");
 
         CreatureState cr{};
         for (u32 l = 0; l < MAX_LAYERS_PER_CREATURE; ++l) cr.layer_slabs[l] = INVALID_SLAB;
@@ -636,14 +665,14 @@ struct PopSummary {
     u32 species = 0;
     u32 lineages = 0;
     u32 max_gen = 0;
-    u32 max_layers = 1;
+    u32 max_layers = 0;
     u32 max_rules = 0;
     u32 max_fanin = 0;
     double mean_gen = 0.0;
     double mean_atp = 0.0;
     double mean_cells = 0.0;
     double mean_neurons = 0.0;
-    double mean_layers = 1.0;
+    double mean_layers = 0.0;
     double mean_rules = 0.0;
     double mean_fanin = 0.0;
     double mean_synapses = 0.0;
@@ -715,8 +744,10 @@ double compute_vocal_mi(const SimCounters &c) {
 
 void save_checkpoint(const std::string &path, u32 tick, u32 seed, const std::vector<GenesisDNA> &dnas,
                      const std::vector<CreatureState> &crs) {
-    std::ofstream out(path, std::ios::binary);
+    PendingOutput pending(path);
+    std::ofstream out(pending.path(), std::ios::binary);
     if (!out) throw std::runtime_error("cannot write genesis checkpoint " + path);
+    out.exceptions(std::ios::badbit | std::ios::failbit);
     const char magic[8] = {'A', 'X', 'G', 'E', 'N', '0', '1', '6'};
     out.write(magic, 8);
     u32 n = u32(dnas.size());
@@ -725,12 +756,16 @@ void save_checkpoint(const std::string &path, u32 tick, u32 seed, const std::vec
     out.write(reinterpret_cast<const char *>(&seed), sizeof(seed));
     out.write(reinterpret_cast<const char *>(dnas.data()), std::streamsize(n * sizeof(GenesisDNA)));
     out.write(reinterpret_cast<const char *>(crs.data()), std::streamsize(n * sizeof(CreatureState)));
+    out.close();
+    pending.commit();
 }
 
 void load_checkpoint(const std::string &path, u32 &tick, u32 &seed, std::vector<GenesisDNA> &dnas,
                      std::vector<CreatureState> &crs, bool &has_states) {
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
     if (!in) throw std::runtime_error("cannot read genesis checkpoint " + path);
+    const auto bytes = in.tellg();
+    in.seekg(0);
     char magic[8]{};
     in.read(magic, 8);
     if (std::memcmp(magic, "AXGEN016", 8) != 0)
@@ -739,17 +774,23 @@ void load_checkpoint(const std::string &path, u32 &tick, u32 &seed, std::vector<
     in.read(reinterpret_cast<char *>(&n), sizeof(n));
     in.read(reinterpret_cast<char *>(&tick), sizeof(tick));
     in.read(reinterpret_cast<char *>(&seed), sizeof(seed));
-    if (n == 0 || n > MAX_POP * 4u) throw std::runtime_error("corrupt population count in " + path);
+    if (!in || n == 0 || n > MAX_POP * 4u) throw std::runtime_error("corrupt checkpoint header in " + path);
+    constexpr size_t header_bytes = sizeof(magic) + 3 * sizeof(u32);
+    const auto genome_bytes = header_bytes + size_t(n) * sizeof(GenesisDNA);
+    has_states = bytes == std::streamoff(genome_bytes + size_t(n) * sizeof(CreatureState));
+    if (!has_states && bytes != std::streamoff(genome_bytes))
+        throw std::runtime_error("incomplete or invalid checkpoint length in " + path);
     dnas.resize(n);
     in.read(reinterpret_cast<char *>(dnas.data()), std::streamsize(n * sizeof(GenesisDNA)));
-    crs.resize(n);
-    in.read(reinterpret_cast<char *>(crs.data()), std::streamsize(n * sizeof(CreatureState)));
-    has_states = true;
+    crs.resize(has_states ? n : 0u);
+    if (has_states) in.read(reinterpret_cast<char *>(crs.data()), std::streamsize(n * sizeof(CreatureState)));
+    if (!in) throw std::runtime_error("incomplete checkpoint payload in " + path);
 }
 
 void emit_visual_snapshot(GenesisGpu &gpu, const std::vector<GenesisDNA> &dnas,
                           const std::vector<CreatureState> &crs, const std::vector<BodyPhenotype> &bps,
                           u32 best_idx, u32 seed) {
+    if (journal::metrics_only()) return;
     const u32 wc = gpu.world_cells;
     const u32 ww = gpu.world_w;
     const u32 mo = gpu.max_objects;
@@ -858,6 +899,7 @@ void emit_visual_snapshot(GenesisGpu &gpu, const std::vector<GenesisDNA> &dnas,
 
     // Replay champion's unified 16x16 embryogenesis (Zygote -> Step 3 -> Step 6 -> Adult!)
     BodyPhenotype trace_bp{};
+    if (best_idx >= crs.size() || crs[best_idx].alive != 1u) return;
     DevSnapshots snaps{};
     gpu.trace_embryogenesis(dnas[best_idx], trace_bp, snaps, mix(seed ^ best_idx));
     auto emit_grid = [&](const char *tag, const u8 *g) {
@@ -890,6 +932,8 @@ void emit_visual_snapshot(GenesisGpu &gpu, const std::vector<GenesisDNA> &dnas,
     std::vector<std::pair<u32, std::vector<u64>>> all_tis;
     bool has_l1 = false;
 
+    Temporary snapshot(gpu.s.d, size_t(MAX_STRIPES_PER_LAYER) * LAYER_SYN_QUADS * sizeof(SynQuad));
+    std::vector<SynQuad> stripes;
     std::array<u16, MAX_LAYERS_PER_CREATURE> l_nact{};
     std::array<std::array<u8, TISSUE_CELLS>, MAX_LAYERS_PER_CREATURE> l_act_pos{};
     for (u32 z = 0; z < best_layers && z < MAX_LAYERS_PER_CREATURE; ++z) {
@@ -897,7 +941,7 @@ void emit_visual_snapshot(GenesisGpu &gpu, const std::vector<GenesisDNA> &dnas,
         if (sl == INVALID_SLAB || sl >= gpu.max_layers) continue;
         gpu.s.d.check(gpu.s.d.download(&l_nact[z], gpu.d_layer_n_act.ptr + size_t(sl) * sizeof(u16), sizeof(u16)), "dl nact");
         l_nact[z] = u16(layer_nact_cnt(l_nact[z]));
-        gpu.s.d.check(gpu.s.d.download(l_act_pos[z].data(), gpu.d_layer_act_pos.ptr + size_t(sl) * TISSUE_CELLS, TISSUE_CELLS), "dl actp");
+        if (l_nact[z]) gpu.s.d.check(gpu.s.d.download(l_act_pos[z].data(), gpu.d_layer_act_pos.ptr + size_t(sl) * TISSUE_CELLS, l_nact[z]), "dl actp");
     }
 
     for (u32 z = 0; z < best_layers && z < MAX_LAYERS_PER_CREATURE; ++z) {
@@ -922,16 +966,23 @@ void emit_visual_snapshot(GenesisGpu &gpu, const std::vector<GenesisDNA> &dnas,
             else if (tk >= TK_STRUCT && tk <= TK_GLAND) ++lprof[z].soma;
         }
         u32 zn = std::min<u32>(l_nact[z], TISSUE_CELLS);
-        for (u32 st = 0; st < MAX_STRIPES_PER_LAYER; ++st) {
-            u32 ss = lss[st];
-            if (ss == INVALID_SLAB || ss >= gpu.max_syn_slabs) continue;
-            std::vector<SynQuad> sqv(LAYER_SYN_QUADS);
-            gpu.s.d.check(gpu.s.d.download(sqv.data(), gpu.d_syn_slabs.ptr + size_t(ss) * LAYER_SYN_QUADS * sizeof(SynQuad), LAYER_SYN_QUADS * sizeof(SynQuad)), "dl syn");
+        u32 ns = 0;
+        for (u32 i = 0; i < zn; ++i) ns = std::max(ns, cmeta[i].w & 15u);
+        ns = std::min(ns, MAX_STRIPES_PER_LAYER);
+        if (ns > 0u) {
+            void *args[]{&gpu.pool, &sl, &zn, &snapshot.ptr};
+            gpu.s.d.check(gpu.s.d.launch(gpu.fn_snapshot_stripes, ns, 1, 1, TISSUE_CELLS, 1, 1, 0, nullptr, args, nullptr), "collect snapshot synapses");
+            stripes.resize(size_t(ns) * LAYER_SYN_QUADS);
+            gpu.s.d.check(gpu.s.d.download(stripes.data(), snapshot.ptr, stripes.size() * sizeof(SynQuad)), "read snapshot synapses");
+        }
+        for (u32 st = 0; st < ns; ++st) {
+            if (lss[st] >= gpu.max_syn_slabs) continue;
+            const auto *sqv = stripes.data() + size_t(st) * LAYER_SYN_QUADS;
             for (u32 post_c = 0; post_c < zn; ++post_c) {
                 if (st >= (cmeta[post_c].w & 0x0fu)) continue;
                 u32 post = u32(l_act_pos[z][post_c]);
                 u32 raw_sl = meta_get_st(cmeta[post_c].x, cmeta[post_c].y, cmeta[post_c].z, st);
-                u32 sz = decode_src_layer(z, raw_sl, best_layers);
+                u32 sz = stripe_source(raw_sl);
                 bool cross = (sz != z);
                 for (u32 g = 0; g < QUADS_PER_STRIPE; ++g) {
                     const SynQuad &sq = sqv[syn_quad_idx(post_c, g)];
@@ -1143,24 +1194,24 @@ int run_bench(Session &s, u32 pop_n, u32 substeps, u32 repeats, u32 world_size =
               const std::string &load_path = "") {
     u32 max_layers = pop_n * (load_path.empty() ? 8u : 20u);
     GenesisGpu gpu(s, pop_n, max_layers, world_size);
-    gpu.init_world(42u, 0u);
+    std::vector<GenesisDNA> founders;
     if (!load_path.empty()) {
-        u32 lt = 0, ls = 0;
-        std::vector<GenesisDNA> ldnas;
-        std::vector<CreatureState> lcrs;
-        bool has_s = false;
-        load_checkpoint(load_path, lt, ls, ldnas, lcrs, has_s);
-        std::vector<GenesisDNA> alive_only;
-        for (size_t i = 0; i < lcrs.size() && i < ldnas.size(); ++i)
-            if (lcrs[i].alive == 1u) alive_only.push_back(ldnas[i]);
-        if (!alive_only.empty()) ldnas = std::move(alive_only);
-        for (u32 t = 0; t < 64u; ++t) gpu.step_world(t, 0u, 2u, 42u);
-        gpu.upload_dnas_and_spawn(ldnas, pop_n, 42u);
-        gpu.step_develop(42u);
-    } else {
-        gpu.init_pop(pop_n, 42u);
-        gpu.step_develop(42u);
+        u32 tick = 0, seed = 0;
+        bool has_states = false;
+        std::vector<GenesisDNA> genomes;
+        std::vector<CreatureState> saved;
+        load_checkpoint(load_path, tick, seed, genomes, saved, has_states);
+        for (size_t i = 0; i < genomes.size(); ++i)
+            if (!has_states || saved[i].alive == 1u) founders.push_back(genomes[i]);
+        if (founders.empty()) throw std::runtime_error("checkpoint contains no living benchmark subjects");
     }
+    auto spawn = [&](u32 seed) {
+        if (founders.empty()) gpu.init_pop(pop_n, seed);
+        else gpu.upload_dnas_and_spawn(founders, pop_n, seed);
+    };
+    gpu.init_world(42u);
+    spawn(42u);
+    gpu.step_develop(42u);
 
     int regs_snn = 0, lmem_snn = 0, smem_snn = 0;
     int regs_pla = 0, lmem_pla = 0, smem_pla = 0;
@@ -1212,11 +1263,16 @@ int run_bench(Session &s, u32 pop_n, u32 substeps, u32 repeats, u32 world_size =
     s.d.check(s.d.event_new(&b, 0), "ev b");
 
     Temporary d_spk(s.d, sizeof(u64)), d_ed(s.d, sizeof(u64));
+    size_t bench_neuron_bytes = size_t(pop_n) * TISSUE_CELLS * sizeof(u64);
+    size_t bench_synapse_bytes = size_t(pop_n) * LAYER_SYN_QUADS * sizeof(SynQuad);
+    Temporary bench_neurons(s.d, bench_neuron_bytes), bench_synapses(s.d, bench_synapse_bytes);
     auto bench_snn = [&](bool plastic) -> std::tuple<double, double, double, u64, u64> {
+        s.d.check(s.d.zero(bench_neurons.ptr, 0, bench_neuron_bytes), "initialize benchmark neurons");
+        s.d.check(s.d.zero(bench_synapses.ptr, 0, bench_synapse_bytes), "initialize benchmark synapses");
         s.d.check(s.d.zero(d_spk.ptr, 0, sizeof(u64)), "z spk");
         s.d.check(s.d.zero(d_ed.ptr, 0, sizeof(u64)), "z ed");
-        void *args_inf[]{&gpu.d_dnas.ptr, &gpu.d_neurons.ptr, &gpu.d_syn_slabs.ptr, &pop_n, &substeps, &d_spk.ptr};
-        void *args_pla[]{&gpu.d_dnas.ptr, &gpu.d_neurons.ptr, &gpu.d_syn_slabs.ptr, &pop_n, &substeps, &d_spk.ptr, &d_ed.ptr};
+        void *args_inf[]{&gpu.d_dnas.ptr, &bench_neurons.ptr, &bench_synapses.ptr, &pop_n, &substeps, &d_spk.ptr};
+        void *args_pla[]{&gpu.d_dnas.ptr, &bench_neurons.ptr, &bench_synapses.ptr, &pop_n, &substeps, &d_spk.ptr, &d_ed.ptr};
         Function fn = plastic ? gpu.fn_snn_bench_plastic : gpu.fn_snn_bench_infer;
         void **args = plastic ? args_pla : args_inf;
         s.d.check(s.d.launch(fn, pop_n, 1, 1, TISSUE_CELLS, 1, 1, 0, nullptr, args, nullptr), "warmup snn");
@@ -1261,54 +1317,23 @@ int run_bench(Session &s, u32 pop_n, u32 substeps, u32 repeats, u32 world_size =
     double world_us = wtimes[wtimes.size() / 2] * 1000.0;
 
     std::vector<double> dtimes;
-    if (load_path.empty()) {
-        for (u32 r = 0; r < repeats; ++r) {
-            gpu.init_pop(pop_n, 100u + r);
-            s.d.check(s.d.record(a, nullptr), "rec da");
-            gpu.step_develop(100u + r);
-            s.d.check(s.d.record(b, nullptr), "rec db");
-            s.d.check(s.d.wait(b), "wait db");
-            float ms = 0.0f;
-            s.d.check(s.d.elapsed(&ms, a, b), "delapsed");
-            dtimes.push_back(double(ms));
-        }
-    } else {
-        // Measure morphogenesis on the actual evolved colony!
-        u32 lt = 0, ls = 0;
-        std::vector<GenesisDNA> ldnas;
-        std::vector<CreatureState> lcrs;
-        bool has_s = false;
-        load_checkpoint(load_path, lt, ls, ldnas, lcrs, has_s);
-        std::vector<GenesisDNA> alive_only;
-        for (size_t i = 0; i < lcrs.size() && i < ldnas.size(); ++i)
-            if (lcrs[i].alive == 1u) alive_only.push_back(ldnas[i]);
-        if (!alive_only.empty()) ldnas = std::move(alive_only);
-        for (u32 r = 0; r < std::min(repeats, 3u); ++r) {
-            gpu.upload_dnas_and_spawn(ldnas, pop_n, 100u + r);
-            s.d.check(s.d.record(a, nullptr), "rec da");
-            gpu.step_develop(100u + r);
-            s.d.check(s.d.record(b, nullptr), "rec db");
-            s.d.check(s.d.wait(b), "wait db");
-            float ms = 0.0f;
-            s.d.check(s.d.elapsed(&ms, a, b), "delapsed");
-            dtimes.push_back(double(ms));
-        }
+    for (u32 r = 0; r < repeats; ++r) {
+        spawn(42u);
+        s.d.check(s.d.record(a, nullptr), "start development");
+        gpu.step_develop(42u);
+        s.d.check(s.d.record(b, nullptr), "end development");
+        s.d.check(s.d.wait(b), "wait development");
+        float ms = 0.0f;
+        s.d.check(s.d.elapsed(&ms, a, b), "development timing");
+        dtimes.push_back(ms);
     }
     std::sort(dtimes.begin(), dtimes.end());
     double dev_ms = dtimes[dtimes.size() / 2];
 
-    const u32 FBATCH = load_path.empty() ? 32u : 128u;
+    constexpr u32 FBATCH = 32u;
     AblationFlags abl{};
     abl.challenge_tier = load_path.empty() ? 1u : 2u;
-    if (!load_path.empty()) {
-        // Warm up 256 ticks into steady-state reproduction + maturation!
-        for (u32 t = 0; t < 256u; ++t) {
-            gpu.step_world(t + 64u, 0u, abl.challenge_tier, 42u);
-            gpu.step_brains(t, abl);
-            gpu.step_bodies(t, 42u, abl);
-            if ((t & 15u) == 15u) gpu.step_develop(42u + t);
-        }
-    }
+
     std::vector<double> ftimes, w_sub_t, o_sub_t, b_sub_t, bw_sub_t, b6_sub_t, b12_sub_t, bd_sub_t, e_sub_t, d_sub_t;
     Event s1{}, s2{}, s2o{}, s2w{}, s26{}, s212{}, s2d{}, s3{}, s4{};
     s.d.check(s.d.event_new(&s1, 0), "ev s1");
@@ -1320,18 +1345,22 @@ int run_bench(Session &s, u32 pop_n, u32 substeps, u32 repeats, u32 world_size =
     s.d.check(s.d.event_new(&s2d, 0), "ev s2d");
     s.d.check(s.d.event_new(&s3, 0), "ev s3");
     s.d.check(s.d.event_new(&s4, 0), "ev s4");
-    for (u32 r = 0; r < repeats; ++r) {
+    // One separate profiling sample follows the requested number of timed samples.
+    // Restart each sample from the same live cohort and the same ocean.
+    for (u32 r = 0; r <= repeats; ++r) {
+        gpu.init_world(42u);
+        spawn(42u);
+        gpu.step_develop(42u);
         double wt = 0.0, ot = 0.0, bt = 0.0, bwt = 0.0, b6t = 0.0, b12t = 0.0, bdt = 0.0, et = 0.0, dt = 0.0;
-        u32 t_base = (load_path.empty() ? 0u : 256u) + r * FBATCH;
+        constexpr u32 t_base = 0u;
         s.d.check(s.d.record(a, nullptr), "rec fa");
         for (u32 k = 0; k < FBATCH; ++k) {
             u32 tk = t_base + k;
-            if (r + 1u == repeats) {
+            if (r == repeats) {
                 s.d.check(s.d.record(s1, nullptr), "k1");
                 gpu.step_world(tk + 64u, 0u, abl.challenge_tier, 42u, s2);
                 s.d.check(s.d.record(s2o, nullptr), "k2o");
-                void *wl_args[]{&gpu.d_creatures.ptr, &gpu.pool, &gpu.wb, &gpu.pop_n};
-                s.d.check(s.d.launch(gpu.fn_build_wl, 1, 1, 1, 256, 1, 1, 0, nullptr, wl_args, nullptr), "bwl");
+                gpu.prepare_worklist();
                 s.d.check(s.d.record(gpu.ev_wl_done, nullptr), "rec bwl");
                 s.d.check(s.d.stream_wait_event(gpu.stream_b128, gpu.ev_wl_done, 0u), "wb12");
                 s.d.check(s.d.stream_wait_event(gpu.stream_b64, gpu.ev_wl_done, 0u), "wb6");
@@ -1378,7 +1407,7 @@ int run_bench(Session &s, u32 pop_n, u32 substeps, u32 repeats, u32 world_size =
                 if ((tk & 15u) == 15u) gpu.step_develop(42u + tk);
             }
         }
-        if (r + 1u == repeats) {
+        if (r == repeats) {
             w_sub_t.push_back(wt * 1000.0 / FBATCH);
             o_sub_t.push_back(ot * 1000.0 / FBATCH);
             b_sub_t.push_back(bt * 1000.0 / FBATCH);
@@ -1409,6 +1438,10 @@ int run_bench(Session &s, u32 pop_n, u32 substeps, u32 repeats, u32 world_size =
     double prof_bd = bd_sub_t.empty() ? 0.0 : bd_sub_t[0];
     double prof_e = e_sub_t.empty() ? 0.0 : e_sub_t[0];
     double prof_d = d_sub_t.empty() ? 0.0 : d_sub_t[0];
+    gpu.prepare_worklist();
+    std::vector<CreatureState> end_states(pop_n);
+    s.d.check(s.d.download(end_states.data(), gpu.d_creatures.ptr, pop_n * sizeof(CreatureState)), "benchmark survivors");
+    auto end_alive = std::count_if(end_states.begin(), end_states.end(), [](const CreatureState &c) { return c.alive == 1u; });
     u32 work_layers = 0u, work_layers_128 = 0u, work_layers_64 = 0u, work_layers_warp = 0u;
     s.d.check(s.d.download(&work_layers, gpu.d_work_count.ptr, sizeof(u32)), "dl wl");
     s.d.check(s.d.download(&work_layers_128, gpu.d_work_count_128.ptr, sizeof(u32)), "dl wl128");
@@ -1420,9 +1453,10 @@ int run_bench(Session &s, u32 pop_n, u32 substeps, u32 repeats, u32 world_size =
 
     u32 bytes_per_layer = TISSUE_CELLS * (2u * sizeof(u64) + 2u * sizeof(u8)) + LAYER_SYN_QUADS * sizeof(SynQuad) + 256u;
     u32 bytes_per_creature = sizeof(GenesisDNA) + sizeof(BodyPhenotype) + sizeof(CreatureState) + bytes_per_layer;
-    u32 world_kib = (gpu.world_cells * (sizeof(float) + sizeof(u8) + 4u * sizeof(u32) + 5u * sizeof(u64) +
-                                        3u * sizeof(u16)) +
-                     gpu.max_objects * sizeof(WorldObject)) / 1024u;
+    u32 world_kib = (gpu.world_cells * (3u * sizeof(float) + sizeof(u8) + 6u * sizeof(u32) + 5u * sizeof(u64) +
+                                        5u * sizeof(u16)) +
+                     gpu.max_objects * (sizeof(WorldObject) + 2u * sizeof(float)) + sizeof(WorldSources) +
+                     (gpu.world_cells / 256u) * 5u * sizeof(u32)) / 1024u;
 
     std::cout << "genesis_bench=snn_inference  device=\"" << s.name << "\"  creatures=" << pop_n
               << "  neurons=" << TISSUE_CELLS << "  synapses_per_brain=" << (TISSUE_CELLS * SYN_PER_STRIPE)
@@ -1450,13 +1484,13 @@ int run_bench(Session &s, u32 pop_n, u32 substeps, u32 repeats, u32 world_size =
               << "  us_per_creature=" << std::setprecision(2) << (dev_ms * 1000.0 / double(pop_n))
               << "  regs=" << regs_dev << "  local_B=" << lmem_dev << "  shared_B=" << smem_dev << '\n';
 
-    std::cout << "genesis_bench=coupled_alife  creatures=" << pop_n
+    std::cout << "genesis_bench=coupled_alife  creatures=" << pop_n << "  live_end=" << end_alive
               << "  work_layers=" << (work_layers_warp + work_layers_64 + work_layers_128 + work_layers)
               << "  warp_layers=" << work_layers_warp << "  l64_layers=" << work_layers_64
               << "  l128_layers=" << work_layers_128 << "  dense_layers=" << work_layers
               << "  tick_us=" << std::setprecision(2) << full_us
               << "  ticks/s=" << std::setprecision(1) << (1e6 / full_us)
-              << "  Mcreature_ticks/s=" << std::setprecision(3) << mcreature_ticks_s
+              << "  Mslot_ticks/s=" << std::setprecision(3) << mcreature_ticks_s
               << "  world_us=" << std::setprecision(1) << prof_w
               << "  obj_us=" << prof_o
               << "  brain_us=" << prof_b << " (warp=" << prof_bw << ",b64=" << prof_b6 << ",b128=" << prof_b12 << ",dense=" << prof_bd << ")"
@@ -1480,7 +1514,7 @@ int run_bench(Session &s, u32 pop_n, u32 substeps, u32 repeats, u32 world_size =
 
 struct AssayResult {
     u32 alive = 0, births = 0, deaths = 0;
-    double total_energy = 0.0, mean_atp = 0.0, mean_layers = 1.0;
+    double total_energy = 0.0, mean_atp = 0.0, mean_layers = 0.0;
     u32 dug = 0, built = 0, synth = 0, vocal = 0, bites = 0, shared = 0, prey = 0, pods = 0, rewires = 0;
     u64 spikes = 0, edits = 0;
 };
@@ -1488,6 +1522,7 @@ struct AssayResult {
 AssayResult run_heldout_assay(Session &s, const std::vector<GenesisDNA> &seed_dnas, u32 pop_n, u32 max_layers,
                               u32 spawn_n, u32 ticks, u32 world_seed, AblationFlags abl,
                               u32 world_size = WORLD_W, u32 max_syn_slabs = 0u) {
+    if (seed_dnas.empty()) return {};
     GenesisGpu gpu(s, pop_n, max_layers, world_size, max_syn_slabs);
     gpu.init_world(world_seed, abl.shift_chemistry);
     for (u32 t = 0; t < 64u; ++t) gpu.step_world(t, abl.shift_chemistry, abl.challenge_tier, world_seed);
@@ -1523,10 +1558,10 @@ AssayResult run_heldout_assay(Session &s, const std::vector<GenesisDNA> &seed_dn
 
 int run_evolve(Session &s, u32 pop_n, u32 max_layers, u32 ticks, u32 seed, u32 challenge_tier, bool controls,
                const std::string &load_path, const std::string &save_path,
-               const std::string &video_path = "", const std::string &video_title = "AXION GENESIS V69",
-               u32 world_size = WORLD_W, u32 max_syn_slabs = 0u) {
+               const std::string &video_path = "", const std::string &video_title = "AXION GENESIS V70",
+               u32 world_size = WORLD_W, u32 max_syn_slabs = 0u, bool rescue = false) {
     std::vector<GenesisDNA> loaded_dnas;
-    u32 base_gen = 1u;
+    std::vector<CreatureState> ancestors;
     if (!load_path.empty()) {
         u32 lt = 0, ls = 0;
         std::vector<CreatureState> lcrs;
@@ -1534,18 +1569,29 @@ int run_evolve(Session &s, u32 pop_n, u32 max_layers, u32 ticks, u32 seed, u32 c
         load_checkpoint(load_path, lt, ls, loaded_dnas, lcrs, has_s);
         if (has_s && !lcrs.empty()) {
             std::vector<GenesisDNA> alive_only;
-            u32 mg = 1u;
             for (size_t i = 0; i < lcrs.size() && i < loaded_dnas.size(); ++i) {
                 if (lcrs[i].alive == 1u) {
                     alive_only.push_back(loaded_dnas[i]);
-                    if (lcrs[i].generation > mg) mg = lcrs[i].generation;
+                    ancestors.push_back(lcrs[i]);
                 }
             }
-            if (!alive_only.empty()) { loaded_dnas = std::move(alive_only); base_gen = mg; }
+            if (alive_only.empty()) throw std::runtime_error("checkpoint contains no living founders");
+            loaded_dnas = std::move(alive_only);
         }
     }
 
-    u32 initial_alive = std::min(pop_n, std::max(64u, pop_n / 2u));
+    u32 initial_alive = loaded_dnas.empty()
+                            ? std::min(pop_n, std::max(64u, pop_n / 2u))
+                            : std::min(pop_n, u32(loaded_dnas.size()));
+    if (loaded_dnas.size() > initial_alive) {
+        std::mt19937 rng(seed);
+        for (u32 i = 0; i < initial_alive; ++i) {
+            std::uniform_int_distribution<u32> index(i, u32(loaded_dnas.size()) - 1u);
+            u32 j = index(rng);
+            std::swap(loaded_dnas[i], loaded_dnas[j]);
+            if (!ancestors.empty()) std::swap(ancestors[i], ancestors[j]);
+        }
+    }
     u32 min_alive = std::max(32u, pop_n / 16u);
 
     auto run_eco = [&](const char *arm_name, bool drift_mode, bool emit_ticks,
@@ -1556,7 +1602,7 @@ int run_evolve(Session &s, u32 pop_n, u32 max_layers, u32 ticks, u32 seed, u32 c
         gpu.init_world(seed, 0u);
         for (u32 t = 0; t < 80u; ++t) gpu.step_world(t, 0u, challenge_tier, seed);
         if (!loaded_dnas.empty())
-            gpu.upload_dnas_and_spawn(loaded_dnas, initial_alive, seed, base_gen);
+            gpu.upload_dnas_and_spawn(loaded_dnas, initial_alive, seed, ancestors);
         else
             gpu.init_pop(initial_alive, seed);
         gpu.step_develop(seed);
@@ -1587,11 +1633,11 @@ int run_evolve(Session &s, u32 pop_n, u32 max_layers, u32 ticks, u32 seed, u32 c
             gpu.step_world(t + 80u, 0u, challenge_tier, seed);
             gpu.step_brains(t, abl);
             gpu.step_bodies(t, seed, abl);
-            if ((t & 63u) == 63u) gpu.rescue_extinct(min_alive, seed, t);
+            if (rescue && (t & 63u) == 63u) gpu.rescue_extinct(min_alive, seed, t);
 
             bool do_log = emit_ticks && (t == 0u || (t + 1u) % log_every == 0u || t + 1u == ticks);
             bool do_vid = vid.is_open() && (t == 0u || (t + 1u) % vid_every == 0u || t + 1u == ticks);
-            if ((t & 15u) == 15u || do_log || do_vid || t + 1u == ticks) gpu.step_develop(seed + t + 1u);
+            if ((t & 15u) == 15u || t + 1u == ticks) gpu.step_develop(seed + t + 1u);
             if (do_log || do_vid) {
                 out_dnas.resize(pop_n); out_crs.resize(pop_n); out_bps.resize(pop_n);
                 s.d.check(s.d.download(out_dnas.data(), gpu.d_dnas.ptr, pop_n * sizeof(GenesisDNA)), "dl dna");
@@ -1664,7 +1710,7 @@ int run_evolve(Session &s, u32 pop_n, u32 max_layers, u32 ticks, u32 seed, u32 c
         out_ps = summarize_pop(out_dnas, out_crs, out_bps);
         out_ctr = gpu.read_counters();
 
-        if (emit_visuals && out_ps.alive > 0)
+        if (emit_visuals)
             emit_visual_snapshot(gpu, out_dnas, out_crs, out_bps, out_ps.best_idx, seed);
     };
 
@@ -1681,7 +1727,7 @@ int run_evolve(Session &s, u32 pop_n, u32 max_layers, u32 ticks, u32 seed, u32 c
     double vocal_mi = compute_vocal_mi(sel_ctr);
     double mean_neural = sel_ps.mean_organs[TK_NEU_EXC] + sel_ps.mean_organs[TK_NEU_PV] +
                          sel_ps.mean_organs[TK_NEU_SST] + sel_ps.mean_organs[TK_NEU_MOD];
-    std::cout << "genesis_summary=complete  release=v69  device=\"" << s.name << "\"  world=" << world_size
+    std::cout << "genesis_summary=complete  release=v70  device=\"" << s.name << "\"  world=" << world_size
               << "  pop=" << pop_n << "  ticks=" << ticks
               << "  challenge=" << challenge_tier << "  wall_ms=" << std::fixed << std::setprecision(1) << sel_ms
               << "  ticks/s=" << std::setprecision(1) << ticks_s
@@ -1714,7 +1760,7 @@ int run_evolve(Session &s, u32 pop_n, u32 max_layers, u32 ticks, u32 seed, u32 c
               << "  tempered=" << sel_ctr.total_tempered_tools << "  cached=" << sel_ctr.total_cached_feasts
               << "  composites=" << sel_ctr.total_composites << "  traps=" << sel_ctr.total_traps_sprung
               << "  beacons=" << sel_ctr.total_beacons << "  caches=" << sel_ctr.total_caches
-              << "  kilns=" << sel_ctr.total_kiln_smelts << "  obs_im=" << sel_ctr.total_obs_imitations
+              << "  kilns=" << sel_ctr.total_kiln_smelts
               << "  prey=" << sel_ctr.total_prey_caught
               << "  matures=" << sel_ctr.total_maturations
               << "  dug=" << sel_ctr.total_dug << "  built=" << sel_ctr.total_built
@@ -1745,7 +1791,6 @@ int run_evolve(Session &s, u32 pop_n, u32 max_layers, u32 ticks, u32 seed, u32 c
         std::vector<GenesisDNA> alive_sel_dnas;
         for (u32 i = 0; i < pop_n; ++i)
             if (sel_crs[i].alive == 1u) alive_sel_dnas.push_back(sel_dnas[i]);
-        if (alive_sel_dnas.empty()) alive_sel_dnas = sel_dnas;
 
         std::vector<GenesisDNA> drf_dnas;
         std::vector<CreatureState> drf_crs;
@@ -1758,7 +1803,6 @@ int run_evolve(Session &s, u32 pop_n, u32 max_layers, u32 ticks, u32 seed, u32 c
         std::vector<GenesisDNA> alive_drf_dnas;
         for (u32 i = 0; i < pop_n; ++i)
             if (drf_crs[i].alive == 1u) alive_drf_dnas.push_back(drf_dnas[i]);
-        if (alive_drf_dnas.empty()) alive_drf_dnas = drf_dnas;
 
         u32 assay_ticks = std::min(600u, std::max(240u, ticks / 3u));
         u32 assay_seed1 = mix(seed ^ 0x55aa33ccu);
@@ -1770,7 +1814,8 @@ int run_evolve(Session &s, u32 pop_n, u32 max_layers, u32 ticks, u32 seed, u32 c
             abl.challenge_tier = challenge_tier;
             auto a1 = run_heldout_assay(s, cohort, pop_n, max_layers, spawn_n, assay_ticks, assay_seed1, abl, world_size, max_syn_slabs);
             auto a2 = run_heldout_assay(s, cohort, pop_n, max_layers, spawn_n, assay_ticks, assay_seed2, abl, world_size, max_syn_slabs);
-            std::cout << "genesis_control=" << name << "  ticks=" << (assay_ticks * 2u)
+            std::cout << "genesis_control=" << name << "  ticks=" << (cohort.empty() ? 0u : assay_ticks * 2u)
+                      << "  source_alive=" << cohort.size()
                       << "  alive=" << ((a1.alive + a2.alive) / 2u)
                       << "  births=" << (a1.births + a2.births) << "  deaths=" << (a1.deaths + a2.deaths)
                       << "  energy=" << std::fixed << std::setprecision(1) << (a1.total_energy + a2.total_energy)
@@ -1861,9 +1906,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
     std::vector<u32> alive_idx;
     for (size_t i = 0; i < dnas.size(); ++i)
         if (!has_s || i >= crs.size() || crs[i].alive == 1u) alive_idx.push_back(u32(i));
-    if (alive_idx.empty()) {
-        for (size_t i = 0; i < dnas.size(); ++i) alive_idx.push_back(u32(i));
-    }
+    if (alive_idx.empty()) throw std::runtime_error("checkpoint contains no living probe subjects");
     if (has_s && !crs.empty()) {
         std::sort(alive_idx.begin(), alive_idx.end(), [&](u32 a, u32 b) {
             double fa = (a < crs.size()) ? (double(crs[a].energy_gained) + 14.0 * double(crs[a].offspring) + 0.5 * double(crs[a].num_layers)) : 0.0;
@@ -1942,8 +1985,8 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
     double e_int = r_i1.total_energy + r_i2.total_energy;
     double e_frz = r_f1.total_energy + r_f2.total_energy;
     double e_noa = r_a1.total_energy + r_a2.total_energy;
-    double plast_gain_pct = (e_frz > 1.0) ? 100.0 * (e_int - e_frz) / e_frz : 0.0;
-    double apical_gain_pct = (e_noa > 1.0) ? 100.0 * (e_int - e_noa) / e_noa : 0.0;
+    double plast_gain_pct = (e_frz > 0.0) ? 100.0 * (e_int - e_frz) / e_frz : std::numeric_limits<double>::quiet_NaN();
+    double apical_gain_pct = (e_noa > 0.0) ? 100.0 * (e_int - e_noa) / e_noa : std::numeric_limits<double>::quiet_NaN();
     std::cout << "genesis_probe=reversal_learning  ticks=" << (rev_ticks * 2u)
               << "  intact_atp=" << std::fixed << std::setprecision(1) << e_int
               << "  frozen_atp=" << e_frz
@@ -2006,10 +2049,10 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
 
         // Cue OFF retention delay (60 ticks — pure pitch-black silence, ZERO optical or acoustic input!)
         gpu.upload_light(light_dark.data());
-        gpu.upload_acoust_band(1u, zero_f.data(), false);
-        gpu.upload_acoust_band(1u, zero_f.data(), true);
-        gpu.upload_acoust_band(0u, zero_f.data(), false);
-        gpu.upload_acoust_band(0u, zero_f.data(), true);
+        gpu.upload_acoust_band(1u, nullptr, false);
+        gpu.upload_acoust_band(1u, nullptr, true);
+        gpu.upload_acoust_band(0u, nullptr, false);
+        gpu.upload_acoust_band(0u, nullptr, true);
         std::vector<CreatureState> cs_mid(64u);
         s.d.check(s.d.download(cs_mid.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "wm dl mid");
         u64 spk_del0 = gpu.read_counters().total_spikes;
@@ -2033,7 +2076,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
         double base_rate = double(spk_base) / 15.0;
         double cue_rate = double(spk_cue) / 30.0;
         double delay_rate = double(spk_del) / 60.0;
-        double persist_ratio = delay_rate / std::max(1.0, base_rate);
+        double persist_ratio = base_rate > 0.0 ? delay_rate / base_rate : std::numeric_limits<double>::quiet_NaN();
         std::cout << "genesis_probe=working_memory  delay_ticks=60"
                   << "  base_spk/t=" << std::fixed << std::setprecision(1) << base_rate
                   << "  cue_spk/t=" << cue_rate
@@ -2136,7 +2179,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "ac tr0u");
             auto p0 = make_pulse(1.6f), pfood = make_pulse(1.4f);
             gpu.upload_acoust_band(1u, p0.data(), false);
-            gpu.upload_acoust_band(2u, zero_f.data(), false);
+            gpu.upload_acoust_band(2u, nullptr, false);
             gpu.upload_chem_cd(pfood.data(), nullptr);
             for (u32 k = 0; k < 10u; ++k, ++sim_t) {
                 if (k == 2u) {
@@ -2153,7 +2196,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             }
             s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "ac tr1u");
             auto p1 = make_pulse(1.6f), ptox = make_pulse(0.35f); // Non-lethal aversive bitter cue -> crisp -TD!
-            gpu.upload_acoust_band(1u, zero_f.data(), false);
+            gpu.upload_acoust_band(1u, nullptr, false);
             gpu.upload_acoust_band(2u, p1.data(), false);
             gpu.upload_chem_cd(nullptr, ptox.data());
             for (u32 k = 0; k < 8u; ++k, ++sim_t) {
@@ -2597,8 +2640,8 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "zs t0u");
             auto p0 = make_pulse(1.6f), pf = make_pulse(1.4f);
             gpu.upload_acoust_band(1u, p0.data(), false);
-            gpu.upload_acoust_band(2u, zero_f.data(), false);
-            gpu.upload_acoust_band(3u, zero_f.data(), false);
+            gpu.upload_acoust_band(2u, nullptr, false);
+            gpu.upload_acoust_band(3u, nullptr, false);
             gpu.upload_chem_cd(pf.data(), nullptr);
             for (u32 k = 0; k < 8u; ++k, ++sim_t) {
                 if (k == 2u) {
@@ -2611,7 +2654,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             // Atomic v1 -> Toxin (-DA)
             s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "zs t1");
             auto p1 = make_pulse(1.6f), pt = make_pulse(0.32f);
-            gpu.upload_acoust_band(1u, zero_f.data(), false);
+            gpu.upload_acoust_band(1u, nullptr, false);
             gpu.upload_acoust_band(2u, p1.data(), false);
             gpu.upload_chem_cd(nullptr, pt.data());
             for (u32 k = 0; k < 8u; ++k, ++sim_t) {
@@ -2625,7 +2668,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             // Atomic v2 -> Neutral Social Cue
             s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "zs t2");
             auto p2 = make_pulse(1.6f);
-            gpu.upload_acoust_band(2u, zero_f.data(), false);
+            gpu.upload_acoust_band(2u, nullptr, false);
             gpu.upload_acoust_band(3u, p2.data(), false);
             gpu.upload_chem_lane(3u, nullptr);
             for (u32 k = 0; k < 6u; ++k, ++sim_t) { gpu.step_brains(sim_t, abl); gpu.step_bodies(sim_t, seed, abl); }
@@ -2689,7 +2732,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
         std::vector<float> flat_l(WORLD_CELLS, 0.70f);
         std::vector<float> flat_ter(WORLD_CELLS, 1.1f), zero_f(WORLD_CELLS, 0.0f), flat_p(WORLD_CELLS, 1.6f);
         gpu.upload_wt_const(1.0f, 0.50f);
-        gpu.upload_light(flat_l.data());
+        gpu.upload_light_const(flat_l.front());
         s.d.check(s.d.upload(DevicePtr(gpu.wb.terrain), flat_ter.data(), WORLD_CELLS * sizeof(float)), "qa ter");
         gpu.zero_chem_mask(0x0eu);
 
@@ -2712,9 +2755,9 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "qa r ul");
             // Uniform anechoic acoustic room broadcast (zero undecayed self-echo pileup!)
             auto set_qa_aud = [&](int band) {
-                if (band == 0) gpu.upload_acoust_band(1u, flat_p.data(), false);
+                if (band == 0) gpu.upload_acoust_band_const(1u, flat_p.front(), false);
                 else gpu.upload_acoust_band(1u, nullptr, false);
-                if (band == 1) gpu.upload_acoust_band(2u, flat_p.data(), false);
+                if (band == 1) gpu.upload_acoust_band_const(2u, flat_p.front(), false);
                 else gpu.upload_acoust_band(2u, nullptr, false);
                 gpu.upload_acoust_band(3u, nullptr, false);
                 gpu.upload_acoust_band(0u, nullptr, false);
@@ -2821,7 +2864,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
         std::vector<float> flat_ter(WORLD_CELLS, 1.1f), zero_f(WORLD_CELLS, 0.0f), flat_p(WORLD_CELLS, 1.6f);
         std::vector<u8> flat_mat(WORLD_CELLS, MAT_LOAM);
         gpu.upload_wt_const(1.0f, 0.50f, true);
-        gpu.upload_light(flat_l.data());
+        gpu.upload_light_const(flat_l.front());
         s.d.check(s.d.upload(DevicePtr(gpu.wb.terrain), flat_ter.data(), WORLD_CELLS * sizeof(float)), "pt ter");
         s.d.check(s.d.upload(DevicePtr(gpu.wb.material), flat_mat.data(), WORLD_CELLS * sizeof(u8)), "pt mat");
         gpu.zero_chem_all();
@@ -2863,7 +2906,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             }
             s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "pt r ul");
             gpu.upload_temp_const(0.50f);
-            gpu.upload_light(flat_l.data());
+            gpu.upload_light_const(flat_l.front());
             auto set_pt_plane = [&](int band) {
                 const float *v0d = (band == 0) ? flat_p.data() : zero_f.data();
                 const float *v1d = (band == 1) ? flat_p.data() : zero_f.data();
@@ -2993,7 +3036,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
         std::vector<float> flat_l(WORLD_CELLS, 0.70f), dark_l(WORLD_CELLS, 0.04f);
         std::vector<float> flat_ter(WORLD_CELLS, 1.1f), zero_f(WORLD_CELLS, 0.0f), flat_p(WORLD_CELLS, 1.6f);
         gpu.upload_wt_const(1.0f, 0.50f);
-        gpu.upload_light(flat_l.data());
+        gpu.upload_light_const(flat_l.front());
         s.d.check(s.d.upload(DevicePtr(gpu.wb.terrain), flat_ter.data(), WORLD_CELLS * sizeof(float)), "dm ter");
         gpu.zero_chem_mask(0x0eu);
 
@@ -3008,9 +3051,9 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
 
         u32 sim_t = 0u;
         auto set_dm_aud = [&](int band) {
-            if (band == 0) gpu.upload_acoust_band(1u, flat_p.data(), false);
+            if (band == 0) gpu.upload_acoust_band_const(1u, flat_p.front(), false);
             else gpu.upload_acoust_band(1u, nullptr, false);
-            if (band == 1) gpu.upload_acoust_band(2u, flat_p.data(), false);
+            if (band == 1) gpu.upload_acoust_band_const(2u, flat_p.front(), false);
             else gpu.upload_acoust_band(2u, nullptr, false);
             gpu.upload_acoust_band(3u, nullptr, false);
             gpu.upload_acoust_band(0u, nullptr, false);
@@ -3249,13 +3292,13 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             }
             s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "cx r ul");
             auto set_cx_aud = [&](int band, bool with_p) {
-                if (band == 0) gpu.upload_acoust_band(1u, flat_p.data(), false);
+                if (band == 0) gpu.upload_acoust_band_const(1u, flat_p.front(), false);
                 else gpu.upload_acoust_band(1u, nullptr, false);
-                if (band == 1) gpu.upload_acoust_band(2u, flat_p.data(), false);
+                if (band == 1) gpu.upload_acoust_band_const(2u, flat_p.front(), false);
                 else gpu.upload_acoust_band(2u, nullptr, false);
-                if (band == 2) gpu.upload_acoust_band(3u, flat_p.data(), false);
+                if (band == 2) gpu.upload_acoust_band_const(3u, flat_p.front(), false);
                 else gpu.upload_acoust_band(3u, nullptr, false);
-                if (with_p) gpu.upload_acoust_band(0u, flat_p.data(), false);
+                if (with_p) gpu.upload_acoust_band_const(0u, flat_p.front(), false);
                 else gpu.upload_acoust_band(0u, nullptr, false);
             };
             // Turn 1: Context A (sunlit bright + v0) vs Context B (dark + predator rumble acoust_p + v2) for 5 ticks!
@@ -3388,13 +3431,13 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             }
             s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "nm r ul");
             auto set_nm_aud = [&](int band, bool with_p) {
-                if (band == 0) gpu.upload_acoust_band(1u, flat_p.data(), false);
+                if (band == 0) gpu.upload_acoust_band_const(1u, flat_p.front(), false);
                 else gpu.upload_acoust_band(1u, nullptr, false);
-                if (band == 1) gpu.upload_acoust_band(2u, flat_p.data(), false);
+                if (band == 1) gpu.upload_acoust_band_const(2u, flat_p.front(), false);
                 else gpu.upload_acoust_band(2u, nullptr, false);
-                if (band == 2) gpu.upload_acoust_band(3u, flat_p.data(), false);
+                if (band == 2) gpu.upload_acoust_band_const(3u, flat_p.front(), false);
                 else gpu.upload_acoust_band(3u, nullptr, false);
-                if (with_p) gpu.upload_acoust_band(0u, flat_p.data(), false);
+                if (with_p) gpu.upload_acoust_band_const(0u, flat_p.front(), false);
                 else gpu.upload_acoust_band(0u, nullptr, false);
             };
             gpu.upload_light((cid_c == 0u ? l_hi : (cid_c == 1u ? l_dark : l_mid)).data());
@@ -3521,13 +3564,13 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             std::vector<int> w1_v(64u, -1), w2_v(64u, -1);
 
             auto set_p2_aud = [&](int band, bool with_p) {
-                if (band == 0) gpu.upload_acoust_band(1u, flat_p.data(), false);
+                if (band == 0) gpu.upload_acoust_band_const(1u, flat_p.front(), false);
                 else gpu.upload_acoust_band(1u, nullptr, false);
-                if (band == 1) gpu.upload_acoust_band(2u, flat_p.data(), false);
+                if (band == 1) gpu.upload_acoust_band_const(2u, flat_p.front(), false);
                 else gpu.upload_acoust_band(2u, nullptr, false);
-                if (band == 2) gpu.upload_acoust_band(3u, flat_p.data(), false);
+                if (band == 2) gpu.upload_acoust_band_const(3u, flat_p.front(), false);
                 else gpu.upload_acoust_band(3u, nullptr, false);
-                if (with_p) gpu.upload_acoust_band(0u, flat_p.data(), false);
+                if (with_p) gpu.upload_acoust_band_const(0u, flat_p.front(), false);
                 else gpu.upload_acoust_band(0u, nullptr, false);
             };
             // Window 1 (ticks 0..4): Grounded Concept Context (A = Sunlit Food + v0, B = Dark Rumble + v2) -> produce Syl 1!
@@ -3661,7 +3704,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
         std::vector<float> flat_l(WORLD_CELLS, 1.65f), zero_f(WORLD_CELLS, 0.0f), flat_p(WORLD_CELLS, 1.6f);
         gpu.upload_wt_const(1.0f, 0.50f);
         s.d.check(s.d.upload(DevicePtr(gpu.wb.terrain), flat_ter.data(), WORLD_CELLS * sizeof(float)), "ic ter");
-        gpu.upload_light(flat_l.data());
+        gpu.upload_light_const(flat_l.front());
         gpu.zero_chem_mask(0x0eu);
         gpu.upload_acoust_band(0u, nullptr, false);
         gpu.upload_acoust_band(2u, nullptr, false);
@@ -3692,11 +3735,11 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "ic r ul");
 
             auto set_ic_aud = [&](int band) {
-                if (band == 0) gpu.upload_acoust_band(1u, flat_p.data(), false);
+                if (band == 0) gpu.upload_acoust_band_const(1u, flat_p.front(), false);
                 else gpu.upload_acoust_band(1u, nullptr, false);
-                if (band == 1) gpu.upload_acoust_band(2u, flat_p.data(), false);
+                if (band == 1) gpu.upload_acoust_band_const(2u, flat_p.front(), false);
                 else gpu.upload_acoust_band(2u, nullptr, false);
-                if (band == 2) gpu.upload_acoust_band(3u, flat_p.data(), false);
+                if (band == 2) gpu.upload_acoust_band_const(3u, flat_p.front(), false);
                 else gpu.upload_acoust_band(3u, nullptr, false);
                 gpu.upload_acoust_band(0u, nullptr, false);
             };
@@ -3832,13 +3875,13 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                 for (u32 i = 0; i < 64u; ++i) wv[wi][i] = -1;
 
             auto set_p3_aud = [&](int band, float p_amp) {
-                if (band == 0) gpu.upload_acoust_band(1u, flat_p.data(), false);
+                if (band == 0) gpu.upload_acoust_band_const(1u, flat_p.front(), false);
                 else gpu.upload_acoust_band(1u, nullptr, false);
-                if (band == 1) gpu.upload_acoust_band(2u, flat_p.data(), false);
+                if (band == 1) gpu.upload_acoust_band_const(2u, flat_p.front(), false);
                 else gpu.upload_acoust_band(2u, nullptr, false);
-                if (band == 2) gpu.upload_acoust_band(3u, flat_p.data(), false);
+                if (band == 2) gpu.upload_acoust_band_const(3u, flat_p.front(), false);
                 else gpu.upload_acoust_band(3u, nullptr, false);
-                if (p_amp > 1.2f) gpu.upload_acoust_band(0u, flat_p.data(), false);
+                if (p_amp > 1.2f) gpu.upload_acoust_band_const(0u, flat_p.front(), false);
                 else if (p_amp > 0.2f) gpu.upload_acoust_band(0u, flat_p_soft.data(), false);
                 else gpu.upload_acoust_band(0u, nullptr, false);
             };
@@ -3979,13 +4022,13 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
         u32 sim_t = 0u;
         std::vector<double> base_act(64u, 0.14);
         auto set_g18_aud = [&](int band, bool with_p) {
-            if (band == 0) gpu.upload_acoust_band(1u, flat_p.data(), false);
+            if (band == 0) gpu.upload_acoust_band_const(1u, flat_p.front(), false);
             else gpu.upload_acoust_band(1u, nullptr, false);
-            if (band == 1) gpu.upload_acoust_band(2u, flat_p.data(), false);
+            if (band == 1) gpu.upload_acoust_band_const(2u, flat_p.front(), false);
             else gpu.upload_acoust_band(2u, nullptr, false);
-            if (band == 2) gpu.upload_acoust_band(3u, flat_p.data(), false);
+            if (band == 2) gpu.upload_acoust_band_const(3u, flat_p.front(), false);
             else gpu.upload_acoust_band(3u, nullptr, false);
-            if (with_p) gpu.upload_acoust_band(0u, flat_p.data(), false);
+            if (with_p) gpu.upload_acoust_band_const(0u, flat_p.front(), false);
             else gpu.upload_acoust_band(0u, nullptr, false);
         };
 
@@ -4146,13 +4189,13 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
         u32 sim_t = 0u;
         std::vector<u8> all_rings(size_t(gpu.max_layers) * TISSUE_CELLS);
         auto set_e19_aud = [&](int band, float p_amp) {
-            if (band == 0) gpu.upload_acoust_band(1u, flat_p.data(), false);
+            if (band == 0) gpu.upload_acoust_band_const(1u, flat_p.front(), false);
             else gpu.upload_acoust_band(1u, nullptr, false);
-            if (band == 1) gpu.upload_acoust_band(2u, flat_p.data(), false);
+            if (band == 1) gpu.upload_acoust_band_const(2u, flat_p.front(), false);
             else gpu.upload_acoust_band(2u, nullptr, false);
-            if (band == 2) gpu.upload_acoust_band(3u, flat_p.data(), false);
+            if (band == 2) gpu.upload_acoust_band_const(3u, flat_p.front(), false);
             else gpu.upload_acoust_band(3u, nullptr, false);
-            if (p_amp > 1.2f) gpu.upload_acoust_band(0u, flat_p.data(), false);
+            if (p_amp > 1.2f) gpu.upload_acoust_band_const(0u, flat_p.front(), false);
             else if (p_amp > 0.2f) gpu.upload_acoust_band(0u, dist_p.data(), false);
             else gpu.upload_acoust_band(0u, nullptr, false);
         };
@@ -4330,13 +4373,13 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             gpu.upload_light((item == 0 ? l_hi : (item == 1 ? l_mid : l_dark)).data());
             gpu.upload_chem_lane(2u, item == 0 ? c_hi.data() : nullptr);
             gpu.upload_chem_lane(0u, item == 1 ? a_hi.data() : nullptr);
-            if (item == 0) gpu.upload_acoust_band(1u, flat_p.data(), false);
+            if (item == 0) gpu.upload_acoust_band_const(1u, flat_p.front(), false);
             else gpu.upload_acoust_band(1u, nullptr, false);
-            if (item == 1) gpu.upload_acoust_band(2u, flat_p.data(), false);
+            if (item == 1) gpu.upload_acoust_band_const(2u, flat_p.front(), false);
             else gpu.upload_acoust_band(2u, nullptr, false);
             if (item == 2) {
-                gpu.upload_acoust_band(3u, flat_p.data(), false);
-                gpu.upload_acoust_band(0u, flat_p.data(), false);
+                gpu.upload_acoust_band_const(3u, flat_p.front(), false);
+                gpu.upload_acoust_band_const(0u, flat_p.front(), false);
             } else {
                 gpu.upload_acoust_band(3u, nullptr, false);
                 gpu.upload_acoust_band(0u, nullptr, false);
@@ -4418,16 +4461,13 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
     }
 
     // -------------------------------------------------------------------------
-    // Assay 21: Ventral-Striatal TD Critic & Multi-Step Delayed Subgoal Planning
-    // Tests Pillar 3: Cue A (0 food) -> 6t Neutral Corridor -> Cue B (+ATP) vs
-    // Distractor Cue X (-ATP). Measures learned internal state value V(Cue A)
-    // BEFORE Cue B or reward arrives, vs neuromodulation-ablated control!
-    // -------------------------------------------------------------------------
+    // Assay 21 compares the four-dimensional internal signal after two different cues.
+    // A difference measures cue discrimination in this readout.
     {
-        auto run_td_arm = [&](bool silence_mod) -> std::tuple<double, double, double, u32, u64> {
+        auto run_signal_arm = [&](bool silence_mod) -> std::tuple<double, double, u32, u64> {
             GenesisGpu gpu(s, 64u, 64u * 24u);
             gpu.init_world(seed ^ 0x5521u, 0u);
-            gpu.upload_dnas_and_spawn(dnas, std::min<u32>(u32(dnas.size()), 64u), seed ^ 0x5521u);
+            gpu.upload_dnas_and_spawn(cohort, 64u, seed ^ 0x5521u);
             gpu.step_develop(seed ^ 0x5521u);
             std::vector<BodyPhenotype> bps(64u);
             s.d.check(s.d.download(bps.data(), gpu.d_bodies.ptr, 64u * sizeof(BodyPhenotype)), "t21 bp");
@@ -4437,6 +4477,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                 if (bps[i].counts[TK_NEU_MOD] >= 1u && bps[i].surface_counts[TK_EYE] >= 1u) { ok_m[i] = 1u; ++n_ok; }
             }
             if (n_ok < 8u) {
+                std::fill(ok_m.begin(), ok_m.end(), 0u);
                 n_ok = 0u;
                 for (u32 i = 0; i < 64u; ++i) if (bps[i].active_neurons >= 16u) { ok_m[i] = 1u; ++n_ok; }
             }
@@ -4472,7 +4513,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                 gpu.upload_acoust_band(3u, (kind == 3 ? v_hi : zero_f).data(), false);
             };
 
-            auto eval_cue_v = [&](int cue_kind) -> double {
+            auto eval_cue = [&](int cue_kind) {
                 s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "t21 edl");
                 for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u) {
                     cs[i].atp = 22.0f; cs[i].prev_atp = 22.0f; cs[i].hp = 100.0f; cs[i].prev_hp = 100.0f;
@@ -4482,13 +4523,25 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                 s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "t21 eul");
                 for (u32 k = 0; k < 5u; ++k, ++sim_t) { set_cue(cue_kind); gpu.step_brains(sim_t, abl); gpu.step_bodies(sim_t, seed, abl); }
                 s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "t21 epost");
-                double sv = 0.0; u32 sn = 0u;
-                for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u && ok_m[i]) { sv += double(cs[i].chem_sig[0]); ++sn; }
+                std::array<double, 4> signal{};
+                u32 subjects = 0u;
+                for (u32 i = 0; i < 64u; ++i) if (cs[i].alive == 1u && ok_m[i]) {
+                    for (u32 c = 0; c < signal.size(); ++c) signal[c] += cs[i].chem_sig[c];
+                    ++subjects;
+                }
+                if (subjects) for (double &v : signal) v /= subjects;
                 for (u32 k = 0; k < 3u; ++k, ++sim_t) { set_cue(0); gpu.step_brains(sim_t, abl); gpu.step_bodies(sim_t, seed, abl); }
-                return sn ? (sv / double(sn)) : 0.0;
+                return signal;
             };
 
-            double pre_vA = eval_cue_v(1);
+            auto cue_distance = [&]() {
+                auto signal_a = eval_cue(1);
+                auto signal_x = eval_cue(3);
+                double sum = 0;
+                for (size_t c = 0; c < signal_a.size(); ++c) sum += std::pow(signal_a[c] - signal_x[c], 2);
+                return std::sqrt(sum / signal_a.size());
+            };
+            double pre = cue_distance();
             for (u32 tr = 0; tr < 16u; ++tr) {
                 // Rewarded 2-step chain: Cue A (4t, 0 reward) -> Corridor (6t) -> Cue B (4t, +ATP at end)
                 s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "t21 rdl");
@@ -4524,38 +4577,26 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                 }
                 for (u32 k = 0; k < 4u; ++k, ++sim_t) { set_cue(0); gpu.step_brains(sim_t, abl); gpu.step_bodies(sim_t, seed, abl); }
             }
-            double post_vA = eval_cue_v(1);
-            double post_vX = eval_cue_v(3);
-            u64 ed = gpu.read_counters().total_edits;
-            return {pre_vA, post_vA, post_vX, n_ok, ed};
+            double post = cue_distance();
+            return {pre, post, n_ok, gpu.read_counters().total_edits};
         };
 
-        auto [pre_vA, post_vA, post_vX, n_t21, t21_ed] = run_td_arm(false);
-        auto [nm_pre, nm_vA, nm_vX, nm_n, nm_ed] = run_td_arm(true);
-        (void)nm_pre; (void)nm_n; (void)nm_ed;
-        double td_sep = post_vA - post_vX;
-        double nomod_sep = nm_vA - nm_vX;
-        std::cout << "genesis_probe=td_multistep_planning  trials=16  agents=" << n_t21
-                  << "  pre_vA=" << std::fixed << std::setprecision(3) << pre_vA
-                  << "  post_vA=" << post_vA
-                  << "  post_vX=" << post_vX
-                  << "  td_sep=" << td_sep
-                  << "  nomod_sep=" << nomod_sep
-                  << "  stdp_edits=" << t21_ed << '\n';
+        auto [pre, post, agents, edits] = run_signal_arm(false);
+        auto silenced = run_signal_arm(true);
+        std::cout << "genesis_probe=cue_signal_separation  trials=16  agents=" << agents
+                  << "  pre_rms=" << std::fixed << std::setprecision(4) << pre
+                  << "  post_rms=" << post << "  silenced_rms=" << std::get<1>(silenced)
+                  << "  stdp_edits=" << edits << '\n';
     }
 
     // -------------------------------------------------------------------------
-    // Assay 22: Mirror-Neuron Observational Motor Imitation (ZERO Food Reward!)
-    // Tests Pillar 4: Sighted juvenile observers watch adjacent tutors executing
-    // Dig (action=1) vs Build (action=2) in daylight with ZERO external ATP
-    // reward. Measures whether pure visual mirror-neuron comparison drives
-    // imitation above baseline & above blind observer control!
-    // -------------------------------------------------------------------------
+    // Assay 22 presents physical digging and building demonstrations, then
+    // scores relative motor output in sighted and blinded observer cohorts.
     {
         auto run_obs_arm = [&](bool blind_ctrl) -> std::tuple<double, double, double, double, u32, u32, u64> {
             GenesisGpu gpu(s, 64u, 64u * 24u);
             gpu.init_world(seed ^ 0x5522u, 0u);
-            gpu.upload_dnas_and_spawn(dnas, std::min<u32>(u32(dnas.size()), 64u), seed ^ 0x5522u);
+            gpu.upload_dnas_and_spawn(cohort, 64u, seed ^ 0x5522u);
             gpu.step_develop(seed ^ 0x5522u);
             std::vector<BodyPhenotype> bps(64u);
             s.d.check(s.d.download(bps.data(), gpu.d_bodies.ptr, 64u * sizeof(BodyPhenotype)), "t22 bp");
@@ -4576,11 +4617,12 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             std::vector<float> flat_l(WORLD_CELLS, 1.65f), zero_f(WORLD_CELLS, 0.0f), a_hi(WORLD_CELLS, 1.15f), c_hi(WORLD_CELLS, 1.15f);
             gpu.upload_wt_const(1.0f, 0.50f);
             s.d.check(s.d.upload(DevicePtr(gpu.wb.terrain), flat_ter.data(), WORLD_CELLS * sizeof(float)), "t22 ter");
-            gpu.upload_light(flat_l.data());
+            gpu.upload_light_const(flat_l.front());
             gpu.zero_chem_mask(0x0au);
 
             std::vector<CreatureState> cs(64u);
             u32 sim_t = 0u;
+            u32 demonstrated = 0u;
             auto run_demo = [&](u8 tutor_act, bool train_phase) -> double {
                 s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "t22 rdl");
                 for (u32 i = 0; i < 32u; ++i) {
@@ -4594,7 +4636,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                     u32 tj = 32u + i;
                     cs[tj].x = bx + 2.0f; cs[tj].y = by; cs[tj].theta = 3.14159f; cs[tj].vx = 0.0f; cs[tj].vy = 0.0f;
                     cs[tj].atp = 22.0f; cs[tj].prev_atp = 22.0f; cs[tj].hp = 100.0f; cs[tj].body_temp = 0.50f;
-                    cs[tj].energy_gained = 120.0f; cs[tj].last_action_code = tutor_act;
+                    cs[tj].energy_gained = 120.0f; cs[tj].carry_soil = tutor_act == 2u ? 0.65f : 0.0f;
                     cs[tj].carry_soil = 0.80f; cs[tj].carried_obj = INVALID_OBJ;
                 }
                 s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "t22 rul");
@@ -4605,19 +4647,28 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
 
                 u32 n_steps = train_phase ? 6u : 5u;
                 double dig_acc[32]{}, bld_acc[32]{};
+                std::array<u32, 32> prior_actions{};
+                for (u32 i = 0; i < 32; ++i)
+                    prior_actions[i] = tutor_act == 1u ? cs[32+i].tiles_dug : cs[32+i].tiles_built;
                 for (u32 k = 0; k < n_steps; ++k, ++sim_t) {
                     // Keep tutor visibly performing `tutor_act` right in front of observer!
                     s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "t22 kdl");
                     for (u32 i = 0; i < 32u; ++i) {
                         u32 tj = 32u + i;
                         cs[tj].x = cs[i].x + 2.0f; cs[tj].y = cs[i].y;
-                        cs[tj].last_action_code = tutor_act;
+                        cs[tj].carry_soil = tutor_act == 2u ? 0.65f : 0.0f;
                         cs[i].carry_soil = 0.65f;
                         // ZERO external food reward: keep observer ATP steady!
                         cs[i].atp = 20.0f; cs[i].prev_atp = 20.0f;
                     }
                     s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "t22 kul");
                     gpu.step_brains(sim_t, abl);
+                    s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "tutor motor state");
+                    for (u32 i = 32; i < 64; ++i) {
+                        cs[i].mot_dig = tutor_act == 1u ? 1.0f : 0.0f;
+                        cs[i].mot_build = tutor_act == 2u ? 1.0f : 0.0f;
+                    }
+                    s.d.check(s.d.upload(gpu.d_creatures.ptr, cs.data(), 64u * sizeof(CreatureState)), "tutor demonstration");
                     gpu.step_bodies(sim_t, seed, abl);
                     if (k >= 1u) {
                         s.d.check(s.d.download(cs.data(), gpu.d_creatures.ptr, 64u * sizeof(CreatureState)), "t22 md");
@@ -4629,6 +4680,9 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                 }
                 u32 sn = 0u, hits = 0u;
                 for (u32 i = 0; i < 32u; ++i) if (cs[i].alive == 1u && ok_o[i]) {
+                    u32 actions = tutor_act == 1u ? cs[32+i].tiles_dug : cs[32+i].tiles_built;
+                    if (actions <= prior_actions[i]) continue;
+                    ++demonstrated;
                     ++sn;
                     if (tutor_act == 1u && dig_acc[i] > bld_acc[i] + 0.01) ++hits;
                     else if (tutor_act == 2u && bld_acc[i] > dig_acc[i] + 0.01) ++hits;
@@ -4647,7 +4701,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
             double post_b = run_demo(2u, false);
             double post_hit = 0.5 * (post_d + post_b);
             SimCounters c22 = gpu.read_counters();
-            return {pre_hit, post_hit, post_d, post_b, n_ok, c22.total_obs_imitations, c22.total_edits};
+            return {pre_hit, post_hit, post_d, post_b, n_ok, demonstrated, c22.total_edits};
         };
 
         auto [pre_o, post_o, dig_h, bld_h, n_t22, n_im, ed_o] = run_obs_arm(false);
@@ -4659,7 +4713,7 @@ int run_probe(Session &s, const std::string &load_path, u32 ticks, u32 seed) {
                   << "  dig_hit=" << std::setprecision(2) << dig_h
                   << "  bld_hit=" << bld_h
                   << "  blind_hit=" << std::setprecision(3) << bpost_o
-                  << "  imitations=" << n_im
+                  << "  observed_demonstrations=" << n_im
                   << "  stdp_edits=" << ed_o << '\n';
     }
     return 0;
@@ -4685,7 +4739,7 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
     std::vector<u32> cand_idx;
     for (size_t i = 0; i < dnas.size(); ++i)
         if (!has_s || i >= crs.size() || crs[i].alive == 1u) cand_idx.push_back(u32(i));
-    if (cand_idx.empty()) cand_idx.push_back(0u);
+    if (cand_idx.empty()) throw std::runtime_error("checkpoint contains no living conversation subjects");
     std::sort(cand_idx.begin(), cand_idx.end(), [&](u32 a, u32 b) {
         double sa = (has_s && a < crs.size()) ? (double(crs[a].energy_gained) + 14.0 * double(crs[a].offspring)) : 0.0;
         double sb = (has_s && b < crs.size()) ? (double(crs[b].energy_gained) + 14.0 * double(crs[b].offspring)) : 0.0;
@@ -4789,7 +4843,7 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
         s.d.check(s.d.upload(DevicePtr(gpu.wb.terrain), flat_ter.data(), WORLD_CELLS * sizeof(float)), "conv ter");
         s.d.check(s.d.upload(DevicePtr(gpu.wb.material), flat_m.data(), WORLD_CELLS * sizeof(u8)), "conv mat");
         gpu.upload_wt_const(1.0f, 0.50f, true);
-        gpu.upload_light(flat_l.data());
+        gpu.upload_light_const(flat_l.front());
         gpu.zero_chem_mask(0x0eu);
         // Keep the dialogue chamber free of stray wild predators until the user explicitly spawns `apex`/`prey`!
         s.d.check(s.d.zero(DevicePtr(gpu.wb.objects), 0, MAX_OBJECTS * sizeof(WorldObject)), "conv obj z");
@@ -5327,13 +5381,16 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
 
 int command(int argc, char **argv) {
     if (argc < 3 || std::string_view(argv[2]) == "--help") {
-        std::cout << R"(Axion Genesis v69  |  Blackwell SM 12.0 Pure-Emergence Embodied Artificial Life
+        std::cout << R"(Axion Genesis v70  |  Blackwell SM 12.0 Pure-Emergence Embodied Artificial Life
 
   ./axion genesis bench    [--pop N] [--substeps S] [--repeats R] [--world 256|512|1024]
-  ./axion genesis evolve   [--pop N] [--max-areas L] [--max-syn-slabs S] [--world 256|512|1024] [--ticks T] [--seed S] [--challenge 0|1|2] [--controls] [--load FILE] [--save FILE] [--video FILE] [--video-title TITLE]
+  ./axion genesis evolve   [--pop N] [--max-areas L] [--max-syn-slabs S] [--world 256|512|1024] [--ticks T] [--seed S] [--challenge 0|1|2] [--controls] [--rescue] [--load FILE] [--save FILE] [--video FILE] [--video-title TITLE]
   ./axion genesis inspect  --load FILE
   ./axion genesis probe    --load FILE [--ticks N] [--seed S]
   ./axion genesis converse --load FILE [--group 1..4] [--script "teach_qa_01_v2,teach_qa_10_v0,ask_01,ask_10,ctx_food,distract,teach_ctx_v0,ctx_danger,distract,teach_ctx_v2,ctx_food,distract,ask_ctx,teach_rel_ab,teach_rel_bc,ask_rel_ac"]
+
+Use --metrics-only for headless metrics without a journal snapshot.
+Select --rescue to enable the experimental population floor.
 
 Every organism grows from ONE zygote stem cell via an expandable discrete CA-GRN rulebook
 (1..64 uniform tissue layers / up to 16,384 neurons / 192 syn/cell, identical biophysical laws
@@ -5358,7 +5415,10 @@ objects on zero-spill 4 B/synapse Blackwell v4.u32 slabs) in a 256x256 / 512x512
             if (f == "--pop") pop_n = parse_u32(argv[i], 32, MAX_POP * 2u, f);
             else if (f == "--substeps") substeps = parse_u32(argv[i], 4, 2048, f);
             else if (f == "--repeats") repeats = parse_u32(argv[i], 1, 51, f);
-            else if (f == "--world") world_size = parse_u32(argv[i], 256, 1024, f);
+            else if (f == "--world") {
+                world_size = parse_u32(argv[i], 256, 1024, f);
+                if (GenesisGpu::snap_world(world_size) != world_size) throw std::invalid_argument("--world must be 256, 512 or 1024");
+            }
             else if (f == "--load") load_path = argv[i];
             else throw std::invalid_argument("unknown genesis bench option " + std::string(f));
         }
@@ -5367,17 +5427,21 @@ objects on zero-spill 4 B/synapse Blackwell v4.u32 slabs) in a 256x256 / 512x512
 
     if (sub == "evolve") {
         u32 pop_n = 512, max_layers = 0, max_syn_slabs = 0, world_size = WORLD_W, ticks = 2000, seed = 42, challenge = 1;
-        bool controls = false;
-        std::string load_path, save_path, video_path, video_title = "AXION GENESIS V69";
+        bool controls = false, rescue = false;
+        std::string load_path, save_path, video_path, video_title = "AXION GENESIS V70";
         for (int i = 3; i < argc; ++i) {
             std::string_view f = argv[i];
             if (f == "--controls") { controls = true; continue; }
+            if (f == "--rescue") { rescue = true; continue; }
             if (++i >= argc) throw std::invalid_argument("missing value for " + std::string(f));
             if (f == "--pop") pop_n = parse_u32(argv[i], 64, MAX_POP, f);
             else if (f == "--max-areas" || f == "--max-layers") max_layers = parse_u32(argv[i], 64, 131072, f);
             else if (f == "--max-syn-slabs") max_syn_slabs = parse_u32(argv[i], 256, 262144, f);
-            else if (f == "--world") world_size = parse_u32(argv[i], 256, 1024, f);
-            else if (f == "--ticks") ticks = parse_u32(argv[i], 32, 500000, f);
+            else if (f == "--world") {
+                world_size = parse_u32(argv[i], 256, 1024, f);
+                if (GenesisGpu::snap_world(world_size) != world_size) throw std::invalid_argument("--world must be 256, 512 or 1024");
+            }
+            else if (f == "--ticks") ticks = parse_u32(argv[i], 32, 10000000, f);
             else if (f == "--seed") seed = parse_u32(argv[i], 1, 0xfffffffeu, f);
             else if (f == "--challenge") challenge = parse_u32(argv[i], 0, 2, f);
             else if (f == "--load") load_path = argv[i];
@@ -5386,8 +5450,15 @@ objects on zero-spill 4 B/synapse Blackwell v4.u32 slabs) in a 256x256 / 512x512
             else if (f == "--video-title") video_title = argv[i];
             else throw std::invalid_argument("unknown genesis evolve option " + std::string(f));
         }
+        if (!video_path.empty()) {
+            auto output = std::filesystem::weakly_canonical(std::filesystem::absolute(video_path));
+            for (const auto &checkpoint : {load_path, save_path}) {
+                if (!checkpoint.empty() && std::filesystem::weakly_canonical(std::filesystem::absolute(checkpoint)) == output)
+                    throw std::invalid_argument("video and checkpoint need distinct paths");
+            }
+        }
         if (max_layers == 0) max_layers = pop_n * 20u;
-        return run_evolve(s, pop_n, max_layers, ticks, seed, challenge, controls, load_path, save_path, video_path, video_title, world_size, max_syn_slabs);
+        return run_evolve(s, pop_n, max_layers, ticks, seed, challenge, controls, load_path, save_path, video_path, video_title, world_size, max_syn_slabs, rescue);
     }
 
     if (sub == "inspect") {

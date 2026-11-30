@@ -395,12 +395,7 @@ AX_FN void brain_step_warp(const GenesisDNA *dnas, const BodyPhenotype *bodies, 
     bool do_bio_tick = ((tick & 3u) == 0u);
     bool do_ltp = !abl.freeze_plasticity;
 
-    while (true) {
-        u32 wi = 0u;
-        if (lane == 0u) wi = atomic_add_u32(pool.work_count_warp + 1, 1u);
-        wi = warp_shfl_u32(wi, 0u);
-        if (wi >= total_work) break;
-
+    for (u32 wi = cta_x(); wi < total_work; wi += ncta_x()) {
         u32 item = ld_nc_u32(pool.work_list_warp + wi);
         u32 cid = item >> 16;
         u32 layer_idx = item & 0xffffu;
@@ -483,7 +478,7 @@ AX_FN void brain_step_warp(const GenesisDNA *dnas, const BodyPhenotype *bodies, 
                     u32 ss = s_lss[st];
                     if (ss == INVALID_SLAB || ss >= pool.max_syn_slabs) { my_stripes = st; break; }
                     u32 raw_sl = meta_get_st(meta0, meta1, meta2, st);
-                    u32 sl_i = decode_src_layer(layer_idx, raw_sl & 0x1fu, num_layers);
+                    u32 sl_i = stripe_source(raw_sl);
                     my_src_mask |= (1ull << sl_i);
                 }
             }
@@ -594,7 +589,7 @@ AX_FN void brain_step_warp(const GenesisDNA *dnas, const BodyPhenotype *bodies, 
                 u32 rest_stp = (fp_v && !pre_inh) ? 2u : 7u;
                 u32 dep_f = ((nw >> 29) != rest_stp) ? 0x40u : 0u;
                 i32 el = i32((nw >> 16) & 0x7fu) - 64;
-                u32 el_f = (el > 6 || el < -6) ? 0x20u : ((el != 0) ? 0x80u : 0u);
+                u32 el_f = (el != 0) ? 0x80u : 0u;
                 return el_f | dep_f;
             };
 
@@ -604,15 +599,13 @@ AX_FN void brain_step_warp(const GenesisDNA *dnas, const BodyPhenotype *bodies, 
                 if (is_excitable && !is_sens) {
                     for (u32 st = 0u; st < my_stripes; ++st) {
                         u32 raw_sl = meta_get_st(meta0, meta1, meta2, st);
-                        u32 src_code = raw_sl & 0x1fu;
-                        u32 src_l = decode_src_layer(layer_idx, src_code, num_layers);
+                        u32 src_l = stripe_source(raw_sl);
                         if (src_l == layer_idx) {
                             lm_eb |= (1u << st);
                         } else if (s_cr_slabs[src_l] != INVALID_SLAB) {
-                            bool has_hot = (raw_sl & 0x20u) != 0u;
                             bool has_d = (raw_sl & 0x40u) != 0u;
-                            bool has_tail = (raw_sl & 0x80u) != 0u;
-                            bool want_bio = do_bio_tick && (has_d || (do_ltp && (has_hot || has_tail)));
+                            bool has_elig = (raw_sl & 0x80u) != 0u;
+                            bool want_bio = do_bio_tick && (has_d || (do_ltp && has_elig));
                             if ((l_spk_mask & (1ull << src_l)) == 0ull) {
                                 if (want_bio) lm_eb |= (1u << (st + 16u));
                                 continue;
@@ -622,7 +615,7 @@ AX_FN void brain_step_warp(const GenesisDNA *dnas, const BodyPhenotype *bodies, 
                             const u8 *src_rp = s_ext_rings[src_slot];
                             u64 sbase = u64(s_lss[st]) * LAYER_SYN_QUADS;
                             bool do_bio_st = want_bio;
-                            u32 st_new_f = do_bio_st ? 0u : (raw_sl & 0xe0u);
+                            u32 st_new_f = do_bio_st ? 0u : (raw_sl & 0xc0u);
                             #pragma nounroll
                             for (u32 g = 0u; g < QUADS_PER_STRIPE; ++g) {
                                 u32 q0, q1, q2, q3;
@@ -699,7 +692,7 @@ AX_FN void brain_step_warp(const GenesisDNA *dnas, const BodyPhenotype *bodies, 
                                 if (q3 == 0u) break;
                             }
                             es_lp |= (1u << st);
-                            u32 cur_b = (src_code & 0x1fu) | st_new_f;
+                            u32 cur_b = src_l | st_new_f;
                             if (cur_b != raw_sl) { meta_set_st(meta0, meta1, meta2, st, cur_b); meta_dirty = true; }
                         }
                     }
@@ -872,12 +865,10 @@ AX_FN void brain_step_warp(const GenesisDNA *dnas, const BodyPhenotype *bodies, 
 
                 for (u32 st = 0u; st < my_stripes; ++st) {
                     u32 raw_sl = meta_get_st(meta0, meta1, meta2, st);
-                    u32 src_code = raw_sl & 0x1fu;
-                    u32 src_l = decode_src_layer(layer_idx, src_code, num_layers);
+                    u32 src_l = stripe_source(raw_sl);
                     bool is_ext_st = (src_l != layer_idx && s_cr_slabs[src_l] != INVALID_SLAB);
-                    bool has_hot = (raw_sl & 0x20u) != 0u;
                     bool has_d = (raw_sl & 0x40u) != 0u;
-                    bool has_tail = (raw_sl & 0x80u) != 0u;
+                    bool has_elig = (raw_sl & 0x80u) != 0u;
                     u32 mode = 0u; // 1=ext STDP-only, 2=silent ext bio-only, 3=local full
                     u32 ext_qm = 0u;
                     bool loc_bio = false;
@@ -893,7 +884,7 @@ AX_FN void brain_step_warp(const GenesisDNA *dnas, const BodyPhenotype *bodies, 
                         }
                     } else {
                         bool loc_hit = ((es_lp & (1u << (st + 16u))) != 0u) || (post4 != 0u && any_loc_spk != 0u);
-                        loc_bio = do_bio_tick && (has_d || (do_ltp && (has_hot || has_tail)));
+                        loc_bio = do_bio_tick && (has_d || (do_ltp && has_elig));
                         if (!loc_hit && !loc_bio) continue;
                         mode = 3u;
                     }
@@ -907,7 +898,7 @@ AX_FN void brain_step_warp(const GenesisDNA *dnas, const BodyPhenotype *bodies, 
                     } else if (mode == 3u) {
                         rp = s_ring;
                     }
-                    u32 new_f = (mode == 1u || (mode == 3u && !loc_bio)) ? (raw_sl & 0xe0u) : 0u;
+                    u32 new_f = (mode == 1u || (mode == 3u && !loc_bio)) ? (raw_sl & 0xc0u) : 0u;
 
                     if (mode == 1u) {
                         while (ext_qm != 0u) {
@@ -927,8 +918,7 @@ AX_FN void brain_step_warp(const GenesisDNA *dnas, const BodyPhenotype *bodies, 
                                     i32 elig = clamp_i32(i32((q >> 16) & 0x7fu) - 64 + delta, -63, 63);
                                     q = (q & 0xff80ffffu) | ((u32(elig + 64) & 0x7fu) << 16);
                                     q_dirty = 1u;
-                                    if (elig > 6 || elig < -6) new_f |= 0x20u;
-                                    else if (elig != 0) new_f |= 0x80u;
+                                    if (elig != 0) new_f |= 0x80u;
                                 }
                             };
                             stdp_bump(q0); stdp_bump(q1); stdp_bump(q2); stdp_bump(q3);
@@ -969,8 +959,7 @@ AX_FN void brain_step_warp(const GenesisDNA *dnas, const BodyPhenotype *bodies, 
                                                 i32 elig = clamp_i32(i32((nxt >> 16) & 0x7fu) - 64 + delta, -63, 63);
                                                 nxt = (nxt & 0xff80ffffu) | ((u32(elig + 64) & 0x7fu) << 16);
                                                 if (!loc_bio) {
-                                                    if (elig > 6 || elig < -6) new_f |= 0x20u;
-                                                    else if (elig != 0) new_f |= 0x80u;
+                                                    if (elig != 0) new_f |= 0x80u;
                                                 }
                                             }
                                         }
@@ -984,7 +973,7 @@ AX_FN void brain_step_warp(const GenesisDNA *dnas, const BodyPhenotype *bodies, 
                             if (q3 == 0u) break;
                         }
                     }
-                    u32 cur_b = (src_code & 0x1fu) | new_f;
+                    u32 cur_b = src_l | new_f;
                     if (cur_b != raw_sl) { meta_set_st(meta0, meta1, meta2, st, cur_b); meta_dirty = true; }
                 }
 
@@ -1087,13 +1076,13 @@ AX_FN void brain_step_warp(const GenesisDNA *dnas, const BodyPhenotype *bodies, 
                 #pragma unroll
                 for (u32 c = 0u; c < 4u; ++c) {
                     if (s_mod_ch[c] != 0)
-                        atomic_add_f32(&cr.chem_sig[c], clampf(float(s_mod_ch[c]) * 0.06f, -0.35f, 0.35f));
+                        atomic_add_f32(pool.release + cid * 5u + c, clampf(float(s_mod_ch[c]) * 0.06f, -0.35f, 0.35f));
                 }
             }
             if (tot_spk) {
                 u32 healthy_cap = max_u32(32u, (tot_exc_l * 5u) >> 1);
                 float seizure_pen = (tot_spk > healthy_cap) ? (0.0010f * float(tot_spk - healthy_cap)) : 0.0f;
-                atomic_add_f32(&cr.atp, -(0.000007f * float(tot_spk) + seizure_pen));
+                atomic_add_f32(pool.release + cid * 5u + 4u, 0.000007f * float(tot_spk) + seizure_pen);
             }
             if (layer_idx == 0u) {
                 float inv_nm = fast_rcp(float(max_u32(1u, u32(bp.surface_counts[TK_MUSCLE]))));
@@ -1174,19 +1163,13 @@ AX_FN void brain_step_block(const GenesisDNA *dnas, const BodyPhenotype *bodies,
     __attribute__((shared)) u32 s_layer_active;
     __attribute__((shared)) u32 s_next_active;
     __attribute__((shared)) u32 s_loc_spk_any;
-    __attribute__((shared)) u32 s_wi;
     __attribute__((shared)) u32 s_gacc[4];
 
     if (tid < 4u) s_gacc[tid] = 0u;
     bool do_bio_tick = ((tick & 3u) == 0u);
     bool do_ltp = !abl.freeze_plasticity;
 
-    while (true) {
-        if (tid == 0u) s_wi = atomic_add_u32(get_wc() + 1, 1u);
-        sync_block();
-        u32 wi = s_wi;
-        if (wi >= total_work) break;
-
+    for (u32 wi = cta_x(); wi < total_work; wi += ncta_x()) {
         u32 item = ld_nc_u32(get_wl() + wi);
         u32 cid = item >> 16;
         u32 layer_idx = item & 0xffffu;
@@ -1284,7 +1267,7 @@ AX_FN void brain_step_block(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                     u32 ss = s_lss[st];
                     if (ss == INVALID_SLAB || ss >= pool.max_syn_slabs) { my_stripes = st; break; }
                     u32 raw_sl = meta_get_st(meta0, meta1, meta2, st);
-                    u32 sl_i = decode_src_layer(layer_idx, raw_sl & 0x1fu, num_layers);
+                    u32 sl_i = stripe_source(raw_sl);
                     my_src_mask |= (1ull << sl_i);
                 }
             }
@@ -1392,7 +1375,7 @@ AX_FN void brain_step_block(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                 u32 rest_stp = (fp_v && !pre_inh) ? 2u : 7u;
                 u32 dep_f = ((nw >> 29) != rest_stp) ? 0x40u : 0u;
                 i32 el = i32((nw >> 16) & 0x7fu) - 64;
-                u32 el_f = (el > 6 || el < -6) ? 0x20u : ((el != 0) ? 0x80u : 0u);
+                u32 el_f = (el != 0) ? 0x80u : 0u;
                 return el_f | dep_f;
             };
 
@@ -1402,15 +1385,13 @@ AX_FN void brain_step_block(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                 if (is_excitable && !is_sens) {
                     for (u32 st = 0u; st < my_stripes; ++st) {
                         u32 raw_sl = meta_get_st(meta0, meta1, meta2, st);
-                        u32 src_code = raw_sl & 0x1fu;
-                        u32 src_l = decode_src_layer(layer_idx, src_code, num_layers);
+                        u32 src_l = stripe_source(raw_sl);
                         if (src_l == layer_idx) {
                             lm_eb |= (1u << st);
                         } else if (s_cr_slabs[src_l] != INVALID_SLAB) {
-                            bool has_hot = (raw_sl & 0x20u) != 0u;
                             bool has_d = (raw_sl & 0x40u) != 0u;
-                            bool has_tail = (raw_sl & 0x80u) != 0u;
-                            bool want_bio = do_bio_tick && (has_d || (do_ltp && (has_hot || has_tail)));
+                            bool has_elig = (raw_sl & 0x80u) != 0u;
+                            bool want_bio = do_bio_tick && (has_d || (do_ltp && has_elig));
                             if ((l_spk_mask & (1ull << src_l)) == 0ull) {
                                 if (want_bio) lm_eb |= (1u << (st + 16u));
                                 continue;
@@ -1420,7 +1401,7 @@ AX_FN void brain_step_block(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                             const u8 *src_rp = s_src_rings[src_slot];
                             u64 sbase = u64(s_lss[st]) * LAYER_SYN_QUADS;
                             bool do_bio_st = want_bio;
-                            u32 st_new_f = do_bio_st ? 0u : (raw_sl & 0xe0u);
+                            u32 st_new_f = do_bio_st ? 0u : (raw_sl & 0xc0u);
                             #pragma nounroll
                             for (u32 g = 0u; g < QUADS_PER_STRIPE; ++g) {
                                 u32 q0, q1, q2, q3;
@@ -1497,7 +1478,7 @@ AX_FN void brain_step_block(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                                 if (q3 == 0u) break;
                             }
                             es_lp |= (1u << st);
-                            u32 cur_b = (src_code & 0x1fu) | st_new_f;
+                            u32 cur_b = src_l | st_new_f;
                             if (cur_b != raw_sl) { meta_set_st(meta0, meta1, meta2, st, cur_b); meta_dirty = true; }
                         }
                     }
@@ -1679,12 +1660,10 @@ AX_FN void brain_step_block(const GenesisDNA *dnas, const BodyPhenotype *bodies,
 
                 for (u32 st = 0u; st < my_stripes; ++st) {
                     u32 raw_sl = meta_get_st(meta0, meta1, meta2, st);
-                    u32 src_code = raw_sl & 0x1fu;
-                    u32 src_l = decode_src_layer(layer_idx, src_code, num_layers);
+                    u32 src_l = stripe_source(raw_sl);
                     bool is_ext_st = (src_l != layer_idx && s_cr_slabs[src_l] != INVALID_SLAB);
-                    bool has_hot = (raw_sl & 0x20u) != 0u;
                     bool has_d = (raw_sl & 0x40u) != 0u;
-                    bool has_tail = (raw_sl & 0x80u) != 0u;
+                    bool has_elig = (raw_sl & 0x80u) != 0u;
                     u32 mode = 0u;
                     u32 ext_qm = 0u;
                     bool loc_bio = false;
@@ -1700,7 +1679,7 @@ AX_FN void brain_step_block(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                         }
                     } else {
                         bool loc_hit = ((es_lp & (1u << (st + 16u))) != 0u) || (post4 != 0u && any_loc_spk != 0u);
-                        loc_bio = do_bio_tick && (has_d || (do_ltp && (has_hot || has_tail)));
+                        loc_bio = do_bio_tick && (has_d || (do_ltp && has_elig));
                         if (!loc_hit && !loc_bio) continue;
                         mode = 3u;
                     }
@@ -1714,7 +1693,7 @@ AX_FN void brain_step_block(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                     } else if (mode == 3u) {
                         rp = s_ring;
                     }
-                    u32 new_f = (mode == 1u || (mode == 3u && !loc_bio)) ? (raw_sl & 0xe0u) : 0u;
+                    u32 new_f = (mode == 1u || (mode == 3u && !loc_bio)) ? (raw_sl & 0xc0u) : 0u;
 
                     if (mode == 1u) {
                         while (ext_qm != 0u) {
@@ -1734,8 +1713,7 @@ AX_FN void brain_step_block(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                                     i32 elig = clamp_i32(i32((q >> 16) & 0x7fu) - 64 + delta, -63, 63);
                                     q = (q & 0xff80ffffu) | ((u32(elig + 64) & 0x7fu) << 16);
                                     q_dirty = 1u;
-                                    if (elig > 6 || elig < -6) new_f |= 0x20u;
-                                    else if (elig != 0) new_f |= 0x80u;
+                                    if (elig != 0) new_f |= 0x80u;
                                 }
                             };
                             stdp_bump(q0); stdp_bump(q1); stdp_bump(q2); stdp_bump(q3);
@@ -1776,8 +1754,7 @@ AX_FN void brain_step_block(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                                                 i32 elig = clamp_i32(i32((nxt >> 16) & 0x7fu) - 64 + delta, -63, 63);
                                                 nxt = (nxt & 0xff80ffffu) | ((u32(elig + 64) & 0x7fu) << 16);
                                                 if (!loc_bio) {
-                                                    if (elig > 6 || elig < -6) new_f |= 0x20u;
-                                                    else if (elig != 0) new_f |= 0x80u;
+                                                    if (elig != 0) new_f |= 0x80u;
                                                 }
                                             }
                                         }
@@ -1791,7 +1768,7 @@ AX_FN void brain_step_block(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                             if (q3 == 0u) break;
                         }
                     }
-                    u32 cur_b = (src_code & 0x1fu) | new_f;
+                    u32 cur_b = src_l | new_f;
                     if (cur_b != raw_sl) { meta_set_st(meta0, meta1, meta2, st, cur_b); meta_dirty = true; }
                 }
 
@@ -1914,7 +1891,7 @@ AX_FN void brain_step_block(const GenesisDNA *dnas, const BodyPhenotype *bodies,
                 #pragma unroll
                 for (u32 c = 0u; c < 4u; ++c) {
                     if (s_mod_ch[c] != 0) {
-                        atomic_add_f32(&cr.chem_sig[c], clampf(float(s_mod_ch[c]) * 0.06f, -0.35f, 0.35f));
+                        atomic_add_f32(pool.release + cid * 5u + c, clampf(float(s_mod_ch[c]) * 0.06f, -0.35f, 0.35f));
                     }
                 }
             }
@@ -1923,7 +1900,7 @@ AX_FN void brain_step_block(const GenesisDNA *dnas, const BodyPhenotype *bodies,
             if (tot_spk) {
                 u32 healthy_cap = max_u32(32u, (tot_exc_l * 5u) >> 1);
                 float seizure_pen = (tot_spk > healthy_cap) ? (0.0010f * float(tot_spk - healthy_cap)) : 0.0f;
-                atomic_add_f32(&cr.atp, -(0.000007f * float(tot_spk) + seizure_pen));
+                atomic_add_f32(pool.release + cid * 5u + 4u, 0.000007f * float(tot_spk) + seizure_pen);
             }
 
             if (layer_idx == 0u) {
@@ -1965,6 +1942,74 @@ AX_FN void brain_step_block(const GenesisDNA *dnas, const BodyPhenotype *bodies,
 // neurotransmitters. Survival, hunting, crafting, shelter, predation, and
 // reproduction emerge strictly from physical mass, energy, forces & chemistry!
 // ---------------------------------------------------------------------------
+struct ContactReach { u32 near_tile, far_tile; bool extended; };
+AX_FN ContactReach contact_reach(const CreatureState &cr, const WorldBuffers &wb, float ct, float st) {
+    u32 MX = wb.mask_x, MY = wb.mask_y, SY = wb.shift_y;
+    float WF = float(wb.w), HF = float(wb.h);
+    u32 fidx = (u32(i32(cr.y + st * 1.5f + HF * 2.0f) & i32(MY)) << SY) |
+               u32(i32(cr.x + ct * 1.5f + WF * 2.0f) & i32(MX));
+    bool has_spear_reach = (wb.objects && cr.carried_obj != INVALID_OBJ && cr.carried_obj < wb.max_objects &&
+                            (wb.objects[cr.carried_obj].kind == OBJ_SHARD ||
+                             wb.objects[cr.carried_obj].kind == OBJ_COMPOSITE) &&
+                            wb.objects[cr.carried_obj].sharpness >= 90u &&
+                            !(wb.terrain[fidx] > 3.5f || wb.material[fidx] == MAT_POLYMER));
+    u32 fidx2 = has_spear_reach
+                    ? ((u32(i32(cr.y + st * 2.5f + HF * 2.0f) & i32(MY)) << SY) |
+                       u32(i32(cr.x + ct * 2.5f + WF * 2.0f) & i32(MX)))
+                    : fidx;
+    return {fidx, fidx2, has_spear_reach};
+}
+
+AX_FN void contact_step(const BodyPhenotype *bodies, CreatureState *creatures, WorldBuffers wb,
+                        SimCounters *ctr, u32 pop_n) {
+    u32 cid = cta_x() * ntid_x() + tid_x();
+    if (cid >= pop_n || creatures[cid].alive != 1u) return;
+    CreatureState &cr = creatures[cid];
+    const BodyPhenotype &bp = bodies[cid];
+    auto reach = contact_reach(cr, wb, fast_cos(cr.theta), fast_sin(cr.theta));
+    float cur_spd = fast_sqrt(cr.vx * cr.vx + cr.vy * cr.vy + 0.01f);
+    u32 combat_idx = wb.tile_occ_id[reach.near_tile] ? reach.near_tile : reach.far_tile;
+    u32 occ_f = wb.tile_occ_id[combat_idx];
+    if (occ_f != 0u) {
+        u32 other = occ_f - 1u;
+        if (other < pop_n && other != cid && creatures[other].alive == 1u) {
+            const BodyPhenotype &obp = bodies[other];
+            if (bp.grasp_power > 0.18f && (cr.mot_dig > 0.30f || cr.mot_eat > 0.40f)) {
+                atomic_add_f32(&cr.atp, -0.05f);
+                float victim_atp = creatures[other].atp;
+                if (victim_atp > 1.5f) {
+                    float crowd_div = 1.0f / float(wb.cell_occ[combat_idx] > 1u ? wb.cell_occ[combat_idx] : 1u);
+                    float weap_m = 1.0f;
+                    if (cr.carried_obj != INVALID_OBJ && cr.carried_obj < wb.max_objects) {
+                        const WorldObject &wt = wb.objects[cr.carried_obj];
+                        if (wt.kind == OBJ_STONE || wt.kind == OBJ_SHARD || wt.kind == OBJ_COMPOSITE)
+                            weap_m += float(wt.sharpness) * (1.0f / 128.0f) + float(wt.hardness) * (1.0f / 255.0f);
+                    }
+                    float kinetic_m = 0.40f + 0.60f * clampf(cur_spd, 0.0f, 1.5f);
+                    float bite = bp.grasp_power * kinetic_m * weap_m * (1.0f - 0.72f * obp.armor_factor);
+                    float raw_steal = clampf(bite * 2.0f, 0.10f, 4.0f) * crowd_div;
+                    float avail = take_stock(&creatures[other].atp, clampf(raw_steal, 0.0f, victim_atp * 0.35f));
+                    if (avail > 0.0f) {
+                        atomic_add_f32(&creatures[other].hp, -bite * 11.0f * crowd_div);
+                        // Strictly energy-conserving carnivory (gain <= 0.65 * stolen!)
+                        float gain = avail * 0.65f * 0.65f;
+                        atomic_add_f32(&cr.atp, gain); cr.energy_gained += gain;
+                        ++cr.bites_landed;
+                        atomic_add_acoust(wb.acoust, combat_idx, 0u, 0.45f);
+                        if (ctr) atomic_add_u32(&ctr->total_bites, 1u);
+                    }
+                }
+            } else if (cr.mot_secrete > 0.30f && cr.atp > 17.0f && creatures[other].atp < 15.0f) {
+                float gift = take_stock(&cr.atp, 2.0f, 15.0f);
+                if (gift == 0.0f) return;
+                atomic_add_f32(&creatures[other].atp, gift * 0.95f); // Strictly energy-conserving transfer!
+                ++cr.energy_shared;
+                if (ctr) atomic_add_u32(&ctr->total_shared, 1u);
+            }
+        }
+    }
+}
+
 AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, CreatureState *creatures,
                              u8 *needs_dev, WorldBuffers wb, TissuePool pool, SimCounters *ctr,
                              u32 pop_n, u32 tick, u32 seed, AblationFlags abl) {
@@ -2074,8 +2119,8 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
         }
     }
 
-    atomic_add_u32(&wb.cell_occ[idx], 1u);
-    wb.tile_occ_id[idx] = u16(cid + 1u);
+    atomic_add_u32(&wb.cell_occ_next[idx], 1u);
+    wb.tile_occ_id_next[idx] = u16(cid + 1u);
     if (cr.mot_thrust > 0.30f) {
         // Turbulent swimming wake scales with speed: reckless sprinting scares 360° prey & alerts predators; stalking is quiet!
         atomic_add_acoust(wb.acoust, idx, 0u, 0.12f * cr.mot_thrust * cur_spd * clampf(bp.mass * 0.06f, 0.4f, 1.8f));
@@ -2104,77 +2149,86 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
 
     float act_work = 0.010f * cr.mot_eat + 0.010f * cr.mot_dig + 0.010f * cr.mot_build + 0.018f * m_overlap;
     float work_cost = 0.0095f * cr.mot_thrust * bp.thrust_cap + 0.0020f * fabsf_dev(cr.mot_turn) * bp.torque_cap + act_work;
-    float total_burn = bp.basal_cost + work_cost + therm_cost + tox_cost;
+    float total_burn = bp.basal_cost + work_cost + therm_cost + tox_cost + pool.release[cid * 5u + 4u];
+    pool.release[cid * 5u + 4u] = 0.0f;
     cr.atp -= total_burn;
-    // Closed-mass cellular respiration: metabolized ATP returns inorganic carbon/mineral chem_a back to the water!
-    if (ca_here < 1.85f) {
-        atomic_add_chem(wb.chem, idx, 0u, clampf(total_burn * 0.18f, 0.0f, 0.08f));
+
+    // Dissolved nutrient crosses exposed tissue down its concentration gradient.
+    // Stored nutrient can also meet current metabolic work, including in darkness.
+    float surface = float(bp.surface_cells);
+    float gradient = cb_here - cr.carry_b * 0.5f;
+    if (gradient > 0.0f && surface > 0.0f) {
+        float uptake = clampf(gradient * surface * 0.00065f, 0.0f, 2.0f - cr.carry_b);
+        cr.carry_b += take_chem(wb.chem, idx, 1u, uptake);
     }
+    float soft_mass = clampf(bp.mass - 1.80f * float(bp.counts[TK_STRUCT]), 1.0f, 34.0f);
+    float max_atp = 26.0f + 1.15f * soft_mass;
+    // First-order oxidation also replenishes depleted ATP reserves when food is available.
+    float atp_room = max_atp > cr.atp ? max_atp - cr.atp : 0.0f;
+    float oxidized = clampf(0.08f * cr.carry_b, 0.0f, atp_room / 7.6f);
+    cr.carry_b -= oxidized;
+    float mineral_return = oxidized;
+    float metabolic_gain = oxidized * 7.6f;
+    cr.atp += metabolic_gain;
+    cr.energy_gained += metabolic_gain;
+    if (ctr && metabolic_gain >= 0.01f)
+        atomic_add_u64(&ctr->total_energy_x100, u64(metabolic_gain * 100.0f));
 
     // 3. Mass-Conserving Chemical Ingestion & Enzymatic Catalysis (ZERO Organ-Count or Vocal Cheats!)
-    float digest_mul = 0.65f + 0.35f * clampf(bp.gland_power, 0.0f, 1.0f);
     float eat_rate = (0.06f + 0.42f * bp.grasp_power) * motor_eff;
     if (cr.mot_eat > 0.15f) {
-        float take_b = clampf(cb_here, 0.0f, eat_rate * 0.45f);
-        float take_c = clampf(cc_here, 0.0f, eat_rate * 0.45f);
-        float take_a = clampf(ca_here, 0.0f, eat_rate * 0.30f);
         float take_d = clampf(cd_here, 0.0f, eat_rate * 0.40f);
         bool got_food = false;
-        if (take_b > 0.005f) {
-            atomic_add_chem(wb.chem, idx, 1u, -take_b);
-            float gain = take_b * 7.6f * digest_mul;
+        if (cb_here > 0.005f) {
+            float take_b = take_chem(wb.chem, idx, 1u, eat_rate * 0.45f);
+            float stored = clampf(take_b * 0.40f, 0.0f, 2.0f - cr.carry_b);
+            float gain = (take_b - stored) * 7.6f * 0.65f;
             cr.atp += gain; cr.energy_gained += gain;
             if (ctr) atomic_add_u64(&ctr->total_energy_x100, u64(gain * 100.0f));
-            cr.carry_b = clampf(cr.carry_b + take_b * 0.40f, 0.0f, 2.0f);
-            ++cr.food_events; got_food = true;
+            cr.carry_b += stored;
+            mineral_return += take_b - stored;
+            if (take_b > 0.0f) { ++cr.food_events; got_food = true; }
         }
-        if (take_c > 0.005f) {
-            atomic_add_chem(wb.chem, idx, 2u, -take_c);
-            float gain = take_c * 16.5f * digest_mul;
+        if (cc_here > 0.005f) {
+            float take_c = take_chem(wb.chem, idx, 2u, eat_rate * 0.45f);
+            float stored = clampf(take_c * 0.35f, 0.0f, 2.0f - cr.carry_c);
+            float gain = (take_c - stored) * 16.5f * 0.65f;
             cr.atp += gain; cr.energy_gained += gain;
             if (ctr) atomic_add_u64(&ctr->total_energy_x100, u64(gain * 100.0f));
-            cr.carry_c = clampf(cr.carry_c + take_c * 0.35f, 0.0f, 2.0f);
-            ++cr.food_events; got_food = true;
+            cr.carry_c += stored;
+            mineral_return += take_c - stored;
+            if (take_c > 0.0f) { ++cr.food_events; got_food = true; }
         }
         if (!got_food) cr.atp -= 0.020f;
         if (take_d > 0.012f) {
             float dmg = take_d * 34.0f * (1.0f - 0.35f * bp.armor_factor);
             cr.atp -= dmg; cr.hp -= dmg * 1.55f;
         }
-        if (take_a > 0.004f && bp.grasp_power > 0.05f) {
-            atomic_add_chem(wb.chem, idx, 0u, -take_a);
-            cr.carry_a = clampf(cr.carry_a + take_a, 0.0f, 2.0f);
+        if (ca_here > 0.004f && bp.grasp_power > 0.05f) {
+            cr.carry_a += take_chem(wb.chem, idx, 0u, clampf(eat_rate * 0.30f, 0.0f, 2.0f - cr.carry_a));
         }
     }
 
     if (bp.gland_power > 0.1f && cr.mot_catalyze > 0.22f && cr.carry_a > 0.05f && cr.carry_b > 0.05f) {
         // Real anabolic thermodynamics: synthesizing structural/catalytic polymer C from A + B yields
         // precious carry_c (for polymer walls, composite tool bonding & food caches), NOT free microbe ATP!
+        constexpr float polymer_cost = 1.35f * 16.5f - 7.6f;
         float react_amt = clampf(bp.gland_power * 0.16f * (0.6f + env_temp) * motor_eff, 0.0f,
                                  cr.carry_a < cr.carry_b ? cr.carry_a : cr.carry_b);
+        react_amt = clampf(react_amt, 0.0f, (2.0f - cr.carry_c) / 1.35f);
+        react_amt = cr.atp > 0.0f ? clampf(react_amt, 0.0f, cr.atp / polymer_cost) : 0.0f;
         cr.carry_a -= react_amt; cr.carry_b -= react_amt;
-        cr.carry_c = clampf(cr.carry_c + react_amt * 1.35f, 0.0f, 2.0f);
-        float synth_atp = react_amt * 0.8f;
-        cr.atp += synth_atp; cr.energy_gained += synth_atp;
-        if (ctr) {
-            atomic_add_u64(&ctr->total_energy_x100, u64(synth_atp * 100.0f));
-            atomic_add_u32(&ctr->total_synth, 1u);
-        }
-        ++cr.chem_synth;
+        cr.carry_c += react_amt * 1.35f;
+        cr.atp -= react_amt * polymer_cost;
+        mineral_return += 0.65f * react_amt;
+        if (ctr && react_amt > 0.0f) atomic_add_u32(&ctr->total_synth, 1u);
+        if (react_amt > 0.0f) ++cr.chem_synth;
     }
 
     // 4. Physical Object Manipulation, Hunting, Compositional Tools & Structures (100% Real Physics!)
-    u32 fidx = (u32(i32(cr.y + st * 1.5f + HF * 2.0f) & i32(MY)) << SY) |
-               u32(i32(cr.x + ct * 1.5f + WF * 2.0f) & i32(MX));
-    bool has_spear_reach = (wb.objects && cr.carried_obj != INVALID_OBJ && cr.carried_obj < wb.max_objects &&
-                            (wb.objects[cr.carried_obj].kind == OBJ_SHARD ||
-                             wb.objects[cr.carried_obj].kind == OBJ_COMPOSITE) &&
-                            wb.objects[cr.carried_obj].sharpness >= 90u &&
-                            !(wb.terrain[fidx] > 3.5f || wb.material[fidx] == MAT_POLYMER));
-    u32 fidx2 = has_spear_reach
-                    ? ((u32(i32(cr.y + st * 2.5f + HF * 2.0f) & i32(MY)) << SY) |
-                       u32(i32(cr.x + ct * 2.5f + WF * 2.0f) & i32(MX)))
-                    : fidx;
+    auto reach = contact_reach(cr, wb, ct, st);
+    u32 fidx = reach.near_tile, fidx2 = reach.far_tile;
+    bool has_spear_reach = reach.extended;
     if (wb.objects && wb.max_objects > 0u) {
         u32 oid_here = wb.tile_obj_id[idx] ? wb.tile_obj_id[idx] : wb.tile_obj_id[fidx];
         bool from_spear = false;
@@ -2201,7 +2255,8 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                         bool prey_is_warm = ((ob.flags & 8u) == 0u);
                         bool prey_edible = (wb.challenge_tier == 0u) || (prey_is_warm == (bloom_phase == 0u));
                         if (prey_edible) {
-                            float gain = ob.energy * digest_mul;
+                            mineral_return += ob.energy / 7.6f;
+                            float gain = ob.energy * 0.65f;
                             cr.atp += gain; cr.energy_gained += gain;
                             ++cr.food_events;
                             if (ctr) {
@@ -2213,21 +2268,22 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                             float dmg = 34.0f * (1.0f - 0.25f * bp.armor_factor);
                             cr.hp -= dmg;
                             cr.atp -= 10.0f;
-                            atomic_add_chem(wb.chem, idx, 3u, 0.22f); // Neurotoxic prey rupture releases corrosive toxin plume!
+                            atomic_add_chem(wb.chem, idx, 3u, ob.energy / 7.6f);
                         }
                     }
                 } else if (!from_spear && (ob.kind == OBJ_FUEL || ob.kind == OBJ_CACHE) && cr.mot_eat > 0.15f && ob.energy > 0.5f) {
                     float bite_e = clampf(ob.energy, 0.0f, 10.0f);
-                    float old_e = atomic_add_f32(&ob.energy, -bite_e);
-                    if (old_e > 0.5f) {
-                        float gain = ((old_e < bite_e) ? old_e : bite_e) * digest_mul;
+                    float consumed = take_stock(&ob.energy, bite_e);
+                    if (consumed > 0.0f) {
+                        mineral_return += consumed / 7.6f;
+                        float gain = consumed * 0.65f;
                         cr.atp += gain; cr.energy_gained += gain;
                         if (ctr) {
                             atomic_add_u64(&ctr->total_energy_x100, u64(gain * 100.0f));
                             if ((ob.flags & 4u) || ob.kind == OBJ_CACHE) atomic_add_u32(&ctr->total_cached_feasts, 1u);
                         }
                         ++cr.food_events;
-                        if (old_e - bite_e <= 0.5f) ob.kind = OBJ_NONE;
+                        if (ob.energy == 0.0f) ob.kind = OBJ_NONE;
                     }
                 } else if ((ob.kind == OBJ_MEGAPOD || (ob.kind == OBJ_POD && cr.carried_obj != INVALID_OBJ)) &&
                            bp.grasp_power > 0.16f && (cr.mot_build > 0.26f || cr.mot_dig > 0.26f)) {
@@ -2242,7 +2298,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                         const WorldObject &tl = wb.objects[cr.carried_obj];
                         tool_lev = 0.95f + (float(tl.hardness) + float(tl.sharpness)) * (1.0f / 150.0f) + float(tl.bond_count) * 0.65f;
                     }
-                    bool coop_allies = (wb.cell_occ[idx] + wb.cell_occ[fidx] >= 2u);
+                    bool coop_allies = (wb.cell_occ[idx] + (fidx == idx ? 0u : wb.cell_occ[fidx]) >= 2u);
                     // Pure Newtonian counter-force leverage: giant monolithic megapods shear 2.0x faster when braced by >=2 allies!
                     float mega_m = (ob.kind == OBJ_MEGAPOD) ? (coop_allies ? 1.85f : 0.60f) : (coop_allies ? 1.35f : 1.0f);
                     float dmg = has_tool ? ((tool_lev + 0.35f * bp.grasp_power) * mega_m)
@@ -2267,7 +2323,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                         const WorldObject &tl = wb.objects[cr.carried_obj];
                         weap_lev = 0.70f + (float(tl.hardness) * 0.45f + float(tl.sharpness) * 1.15f) * (1.0f / 160.0f) + float(tl.bond_count) * 0.60f;
                     }
-                    u32 mob_n = wb.cell_occ[idx] + wb.cell_occ[fidx];
+                    u32 mob_n = wb.cell_occ[idx] + (fidx == idx ? 0u : wb.cell_occ[fidx]);
                     if ((has_tool || mob_n >= 3u) && bp.grasp_power > 0.16f && (cr.mot_build > 0.24f || cr.mot_dig > 0.24f)) {
                         float dmg = has_tool ? (weap_lev + 0.35f * bp.grasp_power) : (0.65f + 0.25f * bp.grasp_power);
                         atomic_add_f32(&ob.integrity, -dmg);
@@ -2279,6 +2335,9 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                         float dmg_hp = 28.0f * (1.0f - 0.48f * bp.armor_factor) * wall_cov;
                         cr.hp -= dmg_hp;
                         cr.atp -= 7.5f * wall_cov;
+                        float food = clampf(0.15f * wall_cov, 0.0f, cr.carry_b);
+                        cr.carry_b -= food;
+                        atomic_add_f32(&ob.energy, food * 7.6f);
                         atomic_add_acoust(wb.acoust, idx, 0u, 1.45f); // Physical predator strike shockwave audible across SOFAR water!
                         if (cr.hp <= 0.0f && ctr) atomic_add_u32(&ctr->total_apex_deaths, 1u);
                     }
@@ -2303,7 +2362,8 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
             } else if (ob.kind == OBJ_FUEL && cr.mot_eat > 0.15f) {
                 float take = clampf(ob.energy, 0.0f, 10.0f);
                 ob.energy -= take;
-                float gain = take * digest_mul;
+                mineral_return += take / 7.6f;
+                float gain = take * 0.65f;
                 cr.atp += gain; cr.energy_gained += gain;
                 if (ctr) atomic_add_u64(&ctr->total_energy_x100, u64(gain * 100.0f));
                 ++cr.food_events;
@@ -2324,7 +2384,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                 if (is_tool_obj && on_pod_target) {
                     WorldObject &tpod = wb.objects[f_oid - 1u];
                     tpod.flags |= 1u;
-                    bool coop_t = (wb.cell_occ[idx] + wb.cell_occ[fidx] >= 2u);
+                    bool coop_t = (wb.cell_occ[idx] + (fidx == idx ? 0u : wb.cell_occ[fidx]) >= 2u);
                     float mega_tm = (tpod.kind == OBJ_MEGAPOD) ? (coop_t ? 1.85f : 0.60f) : (coop_t ? 1.35f : 1.0f);
                     float dmg = (t_lev + 0.40f * bp.grasp_power) * motor_eff * mega_tm;
                     float old_int = atomic_add_f32(&tpod.integrity, -dmg);
@@ -2395,8 +2455,9 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                     ob.kind = OBJ_CACHE;
                     ob.trigger_mode = 3u;
                     ob.buoyancy = 20u;
-                    ob.energy = clampf(ob.energy + 12.0f * clampf(cr.carry_c, 0.0f, 1.0f), 10.0f, 120.0f);
-                    cr.carry_c *= 0.65f;
+                    float deposit = clampf((120.0f - ob.energy) / 7.6f, 0.0f, cr.carry_b);
+                    ob.energy += deposit * 7.6f;
+                    cr.carry_b -= deposit;
                     ob.creator_lin = cr.lineage_id;
                     ob.age = 0u;
                     ob.flags |= (1u | 4u);
@@ -2408,7 +2469,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                 } else {
                     if (ob.kind == OBJ_POD && (fm == MAT_ORE || fm == MAT_POLYMER || fm == MAT_CATALYST || on_stone_anvil)) {
                         ob.flags |= 1u;
-                        bool coop = (wb.cell_occ[idx] + wb.cell_occ[fidx] >= 2u);
+                        bool coop = (wb.cell_occ[idx] + (fidx == idx ? 0u : wb.cell_occ[fidx]) >= 2u);
                         float dmg = (0.38f + 0.30f * bp.grasp_power) * (coop ? 2.0f : 1.0f) * (on_stone_anvil ? 1.8f : 1.0f);
                         float old_int = ob.integrity;
                         ob.integrity -= dmg;
@@ -2430,49 +2491,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
         }
     }
 
-    // 5. Real Kinetic + Sharp-Tool Inter-Creature Predation & Strictly Energy-Conserving Kin Sharing!
-    u32 combat_idx = wb.tile_occ_id[fidx] ? fidx : (has_spear_reach ? fidx2 : fidx);
-    u32 occ_f = wb.tile_occ_id[combat_idx];
-    if (occ_f != 0u) {
-        u32 other = occ_f - 1u;
-        if (other < pop_n && other != cid && creatures[other].alive == 1u) {
-            const BodyPhenotype &obp = bodies[other];
-            bool is_kin = (creatures[other].lineage_id == cr.lineage_id) && (obp.body_hash == bp.body_hash);
-            if (!is_kin && bp.grasp_power > 0.18f && (cr.mot_dig > 0.30f || cr.mot_eat > 0.40f)) {
-                cr.atp -= 0.05f;
-                float victim_atp = creatures[other].atp;
-                if (victim_atp > 1.5f) {
-                    float crowd_div = 1.0f / float(wb.cell_occ[combat_idx] > 1u ? wb.cell_occ[combat_idx] : 1u);
-                    float weap_m = 1.0f;
-                    if (cr.carried_obj != INVALID_OBJ && cr.carried_obj < wb.max_objects) {
-                        const WorldObject &wt = wb.objects[cr.carried_obj];
-                        if (wt.kind == OBJ_STONE || wt.kind == OBJ_SHARD || wt.kind == OBJ_COMPOSITE)
-                            weap_m += float(wt.sharpness) * (1.0f / 128.0f) + float(wt.hardness) * (1.0f / 255.0f);
-                    }
-                    float kinetic_m = 0.40f + 0.60f * clampf(cur_spd, 0.0f, 1.5f);
-                    float bite = bp.grasp_power * kinetic_m * weap_m * (1.0f - 0.72f * obp.armor_factor);
-                    float raw_steal = clampf(bite * 2.0f, 0.10f, 4.0f) * crowd_div;
-                    float avail = clampf(raw_steal, 0.0f, victim_atp * 0.35f);
-                    if (avail > 0.10f) {
-                        atomic_add_f32(&creatures[other].hp, -bite * 11.0f * crowd_div);
-                        atomic_add_f32(&creatures[other].atp, -avail);
-                        // Strictly energy-conserving carnivory (gain <= 0.65 * stolen!)
-                        float gain = avail * 0.65f * digest_mul;
-                        cr.atp += gain; cr.energy_gained += gain;
-                        ++cr.bites_landed;
-                        atomic_add_acoust(wb.acoust, fidx, 0u, 0.45f);
-                        if (ctr) atomic_add_u32(&ctr->total_bites, 1u);
-                    }
-                }
-            } else if (is_kin && cr.mot_secrete > 0.30f && cr.atp > 17.0f && creatures[other].atp < 15.0f) {
-                float gift = 2.0f;
-                cr.atp -= gift;
-                atomic_add_f32(&creatures[other].atp, gift * 0.95f); // Strictly energy-conserving transfer!
-                ++cr.energy_shared;
-                if (ctr) atomic_add_u32(&ctr->total_shared, 1u);
-            }
-        }
-    }
+    if (mineral_return > 0.0f) atomic_add_chem(wb.chem, idx, 0u, mineral_return);
 
     // 6. Terrain Engineering: Quarrying Ore, Chipping Tools & Building Polymer Dams/Kilns/Shelters!
     if (bp.grasp_power > 0.1f && cr.mot_dig > 0.38f && cr.carry_soil < 1.5f) {
@@ -2484,8 +2503,8 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                 if (dt.kind == OBJ_STONE || dt.kind == OBJ_SHARD || dt.kind == OBJ_COMPOSITE)
                     dig_tool_m = 1.0f + float(dt.hardness) * (0.85f / 255.0f) + float(dt.bond_count) * 0.35f;
             }
-            float dig_amt = 0.06f * bp.grasp_power * motor_eff * dig_tool_m;
-            atomic_add_f32(&wb.terrain[fidx], -dig_amt);
+            float capacity = 1.5f - cr.carry_soil;
+            float dig_amt = take_stock(&wb.terrain[fidx], clampf(0.06f * bp.grasp_power * motor_eff * dig_tool_m, 0.0f, capacity), 0.35f);
             cr.carry_soil += dig_amt;
             if (fmat == MAT_ORE) {
                 cr.carry_a = clampf(cr.carry_a + dig_amt * 1.9f, 0.0f, 2.0f);
@@ -2576,7 +2595,11 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
     if (bp.gland_power > 0.1f && cr.mot_secrete > 0.72f) {
         u32 bidx = (u32(i32(cr.y - st * 2.0f + HF * 2.0f) & i32(MY)) << SY) |
                    u32(i32(cr.x - ct * 2.0f + WF * 2.0f) & i32(MX));
-        if ((dna.bio_params[8] & 1) == 0) atomic_add_chem(wb.chem, bidx, 3u, 0.14f * bp.gland_power);
+        if ((dna.bio_params[8] & 1) == 0) {
+            float secreted = clampf(0.14f * bp.gland_power, 0.0f, cr.carry_a);
+            cr.carry_a -= secreted;
+            atomic_add_chem(wb.chem, bidx, 3u, secreted);
+        }
         else atomic_add_f16(&wb.light[bidx], 0.55f * bp.gland_power);
         cr.atp -= 0.005f;
     }
@@ -2593,8 +2616,6 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
     cr.last_action_code = act_now;
 
     // 8. Raw Physical Interoception & Anonymous Internal Chemical Channel Decay!
-    float soft_mass = clampf(bp.mass - 1.80f * float(bp.counts[TK_STRUCT]), 1.0f, 34.0f);
-    float max_atp = 26.0f + 1.15f * soft_mass;
     if (cr.atp > max_atp) cr.atp = max_atp;
     cr.last_d_atp = cr.atp - cr.prev_atp;
     cr.last_d_hp = cr.hp - cr.prev_hp;
@@ -2602,7 +2623,8 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
     cr.prev_hp = cr.hp;
     #pragma unroll
     for (u32 c = 0; c < 4u; ++c) {
-        cr.chem_sig[c] = abl.silence_neuromod ? 0.0f : clampf(cr.chem_sig[c] * 0.86f, -1.0f, 1.0f);
+        cr.chem_sig[c] = abl.silence_neuromod ? 0.0f : clampf((cr.chem_sig[c] + pool.release[cid * 5u + c]) * 0.86f, -1.0f, 1.0f);
+        pool.release[cid * 5u + c] = 0.0f;
     }
 
     ++cr.age;
@@ -2644,14 +2666,12 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
         }
         cr.num_layers = 0u;
 
-        // 100% Strictly Mass- & Energy-Conserving Biomass Recycling (First Law of Thermodynamics — ZERO corpse perpetual motion!)
-        // Returned dissolved organic energy + carcass is strictly bounded by real conserved ATP & physical body mass!
-        float rem_atp = clampf(cr.atp, 0.0f, 30.0f);
-        float body_m = clampf(bp.mass, 1.0f, 40.0f);
-        atomic_add_chem(wb.chem, idx, 0u, clampf(0.16f + 0.015f * body_m, 0.16f, 0.80f));
-        atomic_add_chem(wb.chem, idx, 1u, clampf(0.12f + 0.016f * rem_atp + 0.010f * body_m, 0.12f, 0.65f));
-        atomic_add_chem(wb.chem, idx, 2u, clampf(0.04f + 0.008f * rem_atp, 0.04f, 0.25f));
-        if (wb.objects && wb.max_objects > 0u && cr.age >= 120u && bp.mass >= 4.0f) {
+        // Stored food can become a carcass or return to the water. ATP is energy.
+        float carcass_food = cr.carry_b;
+        atomic_add_chem(wb.chem, idx, 0u, cr.carry_a);
+        atomic_add_chem(wb.chem, idx, 2u, cr.carry_c);
+        atomic_add_f32(&wb.terrain[idx], cr.carry_soil);
+        if (carcass_food > 0.0f && wb.objects && wb.max_objects > 0u && cr.age >= 120u && bp.mass >= 4.0f) {
             u32 s_pod = (wb.max_objects * 7u) >> 5;
             if (s_pod > 0u) {
                 u32 sr = mix(seed ^ tick ^ (cid * 4099u));
@@ -2662,7 +2682,8 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                     WorldObject &carc = wb.objects[oi];
                     carc.x = cr.x; carc.y = cr.y;
                     carc.vx = 0.0f; carc.vy = 0.0f;
-                    carc.energy = clampf(4.0f + 0.35f * rem_atp + 0.25f * body_m, 5.0f, 22.0f);
+                    carc.energy = carcass_food * 7.6f;
+                    carcass_food = 0.0f;
                     carc.integrity = 0.0f;
                     carc.age = 0u;
                     carc.flags = 1u;
@@ -2671,6 +2692,7 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                 }
             }
         }
+        atomic_add_chem(wb.chem, idx, 1u, carcass_food);
         if (ctr) atomic_add_u32(&ctr->deaths, 1u);
         membar_gl();
         atomic_exch_u32(&cr.alive, 0u);
@@ -2719,7 +2741,10 @@ AX_FN void body_ecology_step(GenesisDNA *dnas, const BodyPhenotype *bodies, Crea
                 child.vx = 0.0f; child.vy = 0.0f;
                 child.theta = off_ang; child.omega = 0.0f;
                 child.atp = share; child.hp = 100.0f; child.body_temp = env_temp;
-                child.carry_soil = 0.0f; child.carry_a = 0.0f; child.carry_b = 0.0f; child.carry_c = 0.0f;
+                child.carry_soil = 0.0f;
+                child.carry_a = 0.45f * cr.carry_a; cr.carry_a -= child.carry_a;
+                child.carry_b = 0.45f * cr.carry_b; cr.carry_b -= child.carry_b;
+                child.carry_c = 0.45f * cr.carry_c; cr.carry_c -= child.carry_c;
                 child.prev_atp = share; child.prev_hp = 100.0f;
                 child.last_d_atp = 0.0f; child.last_d_hp = 0.0f;
                 child.chem_sig[0] = 0.0f; child.chem_sig[1] = 0.0f; child.chem_sig[2] = 0.0f; child.chem_sig[3] = 0.0f;

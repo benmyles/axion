@@ -7,7 +7,7 @@
 
 Every organism begins as ONE undifferentiated stem cell carrying a compact, expandable cellular-automata genome (`GenesisDNA`). Through uniform local morphogen diffusion, asymmetric mitosis, cell differentiation, and 3D crawling axon growth cones, each embryo grows its own body, sensory organs (`EYE`, `EAR`, `CHEM`), effectors (`MUSCLE`, `GRASP`, `GLAND`), and 1–64 layered spiking neural tissue — then lives, hunts, avoids predators, builds polymer shelters, crafts tools, learns online through evolvable local synaptic plasticity LUTs, emits physical acoustic waves, and reproduces under open-ended natural selection.
 
-![Genesis v69 same-founder run, with 62 survivors and zero neurons at the endpoint](journal/runs/00000012-genesis/infographic.webp)
+![Genesis v70 ocean, developed organisms, tissue layers and held-out assays](journal/runs/00000013-genesis/infographic.webp)
 
 ---
 
@@ -21,9 +21,17 @@ Every organism begins as ONE undifferentiated stem cell carrying a compact, expa
 3. **Zero Semantic or Organ-Count Cheats in the World:** Sound is purely 4 physical 2D damped SOFAR-channel acoustic wavefields (`acoust_p`, `v0`, `v1`, `v2`) with shallow-water benthic friction damping (`w < 0.85`). There are zero vocal-band reward multipliers and zero organ-count foraging/evasion dice rolls. Vision, hearing, muscles, brains, and technology earn fitness strictly through **real physics & chemistry**:
    - **True Closed-Mass Planetary Cycle:** Dissolved inorganic mineral `chem_a` upwells onto sunlit oligotrophic shelves & nomadic reef oases, photosynthesizes into `chem_b`, catalyzes at vents/kilns into `chem_c`, remineralizes 100% on decay, returns via organism respiration (`ATP burn → chem_a`), and recycles 100% on death (chemical plumes + physical edible `OBJ_FUEL` carcasses).
    - **Compositional Physics & Multi-Biome Geography:** Shallow-water hydrodynamics with quadratic drag and turbulent swimming wakes, tidal gyres, thermal conduction & polymer wall insulation, hydrodynamic fish-weirs, thermal kilns, shallow sunlit acoustic-damped shoals vs. deep SOFAR canyons & pitch-dark Midnight-Zone abyssal trenches, aperiodic 3-sun Trisolaran climate eras, barometric `acoust_p` storms, scale-invariant (`1/64`-tile) 360° 8-directional shy evasive `OBJ_PREY` and silent-day / loud-night `OBJ_APEX` predators, Newtonian collision & shell-fracture acoustic shockwaves, kinetic + sharp-tool inter-creature predation, and property-driven craftable objects (`hardness`, `thermal_cond`, `buoyancy`, `sharpness`, `bond_count`: `OBJ_STONE`, `OBJ_SHARD`, `OBJ_COMPOSITE`, `OBJ_TRAP`, `OBJ_BEACON`, `OBJ_CACHE`).
-4. **Maximum Blackwell (`sm_120`) GPU Throughput:** Native Blackwell PTX/CUBIN kernels (`make NATIVE=1`) with **TRUE `0 B` local memory spill (`CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES == 0`) verified across ALL 17 GPU kernels**, packed `fp16` world buffers (`chem[4]` + `wt[2]` + `acoust[4]` + `flow[2]` + `light`), `4 B/synapse`, `8 B/neuron`, 32-cell warp-tiled `v4.u32` (128-bit) synaptic slabs, concurrent 3-stream 3-tier dynamic work-stealing brain engine (`1-warp/CTA <=32, src<=128, occ=24`, `2-warp <=64, src<=256`, `dense <=256`), and layer-parallel split morphogenesis (`dev_grow` → `dev_wire` → `dev_finish`) delivering **`694.9 ticks/s` at `1024×1024` (`1,385.4 ticks/s` at `512×512`, `7,830.7 ticks/s` in `tests/genesis.py`)** on a single 30W laptop GPU.
+4. **GPU execution.** Active tissue layers run on four CUDA execution widths (32, 64, 128 and 256 threads). Synapses occupy four bytes and neuron state eight bytes. The physics regression enumerates the loaded kernels and checks their local memory on the actual GPU.
 
 ---
+
+## Audited v70 run
+
+The selected population finished 100,000 ticks on a 1024×1024 ocean with **1,023 survivors and 344,852 natural births**, without population rescue. It began with 512 organisms from the first surviving checkpoint in a repeat of three 512×512 scouts. The deepest surviving lineage reached generation 332. Brain size fell from 113.7 to 41.8 neurons on average.
+
+In two held-out worlds, disabling vision reduced harvested energy by 20.8%, silencing apical input by 6.9% and freezing weights by 2.8%. The random-reproduction population went extinct before the assay. The vocal question-and-answer probe found zero eligible vocalists in its cohort. The run demonstrates sustained reproduction in this environment. Conversational intelligence remains an open goal.
+
+[Audit and performance measurements](docs/genesis-audit.md) · [Founder genomes](examples/genesis-v70-founder.gen) · [Endpoint checkpoint](examples/genesis-v70.gen) · [Run evidence](journal/runs/00000013-genesis/observations.json.gz) · [AV1 video](journal/genesis-v70.mp4)
 
 ## Same-founder milestone, v68 and v69
 
@@ -52,7 +60,7 @@ Requires Linux with an NVIDIA Blackwell (`sm_120`) GPU (or update `SM` in `Makef
 make NATIVE=1 -j
 
 # Run fast GPU unit, 0B-spill & pure-emergence regression suite
-python3 tests/genesis.py
+make test
 
 # Run fast 512x512 multi-seed A/B science harness from a fresh minimal seed
 python3 tools/genesis_ab.py --load fresh --seeds 901,902 --ticks 8000 --challenge 1
@@ -60,13 +68,12 @@ python3 tools/genesis_ab.py --load fresh --seeds 901,902 --ticks 8000 --challeng
 # Run Blackwell SM 12.0 hardware roofline benchmark (verified 0 B spill)
 ./axion genesis bench --pop 1024 --substeps 256 --repeats 7
 
-# Inspect the archived v69 endpoint and run its held-out probes
-./axion genesis probe --load examples/genesis-v69.gen
-./axion genesis inspect --load examples/genesis-v69.gen
+# Inspect the v70 endpoint and run its held-out probes
+./axion genesis probe --load examples/genesis-v70.gen
+./axion genesis inspect --load examples/genesis-v70.gen
 
-# Evolve a fresh 1024x1024 500,000-tick (~2,300-generation) pure-emergence population from 1 minimal seed cell
-./axion genesis evolve --pop 1024 --world 1024 --max-areas 32768 --max-syn-slabs 262144 --ticks 30000 --seed 6713 --challenge 1 --save e1.gen
-./axion genesis evolve --pop 1024 --world 1024 --max-areas 32768 --max-syn-slabs 262144 --ticks 470000 --seed 6720 --challenge 2 --load e1.gen --controls --save evolved.gen
+# Repeat the second era from the archived v70 founders
+./axion genesis evolve --pop 1024 --world 1024 --max-areas 32768 --max-syn-slabs 262144 --ticks 100000 --seed 704 --challenge 1 --load examples/genesis-v70-founder.gen --controls --save evolved.gen
 ```
 
 ---
@@ -78,5 +85,5 @@ python3 tools/genesis_ab.py --load fresh --seeds 901,902 --ticks 8000 --challeng
 - `src/main.cpp`, `src/journal.cpp`, `src/cuda_driver.hpp`, `src/life_runtime.hpp`, `tools/assemble.cpp` — Minimal CLI, zero-dependency CUDA driver loader, native cubin assembler, and embedded journal launcher.
 - `tools/genesis_journal.py`, `tools/journal.py`, `tools/genesis_ab.py` — Unified `2400×1480` plain-English visual infographic renderer (`runs/<run>/infographic.webp`), `JOURNAL.md` publisher, and fast `512×512` multi-seed A/B harness.
 - `tests/genesis.py` — Automated GPU verification, `0 B` spill checks, single-infographic assertions, and regression tests.
-- `examples/genesis-v69.gen` (plus the v68 founder and v58–v68 checkpoints) — Official pure-emergence checkpoints (`AXGEN016`, tracked via Git LFS).
+- `examples/genesis-v70.gen` (plus the archived founders and v58–v69 checkpoints) — Official pure-emergence checkpoints (`AXGEN016`, tracked via Git LFS).
 - `docs/genesis.md` — Detailed technical architecture, biophysics, world laws, and future environmental research roadmap.

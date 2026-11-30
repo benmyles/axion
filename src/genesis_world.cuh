@@ -59,7 +59,7 @@ AX_FN void world_init_cell(WorldBuffers wb, u32 x, u32 y, u32 seed, u32 shift_ch
     u32 wt0 = pack_h2(water, temp);
     wb.wt[idx] = wt0;
     wb.wt_next[idx] = wt0;
-    wb.flow[idx] = 0u;
+    wb.flow[idx] = wb.flow_next[idx] = 0u;
     u64 ch0 = pack_h4(ca, cb, cc, 0.0f);
     wb.chem[idx] = ch0;
     wb.chem_next[idx] = ch0;
@@ -70,62 +70,44 @@ AX_FN void world_init_cell(WorldBuffers wb, u32 x, u32 y, u32 seed, u32 shift_ch
     wb.cell_occ[idx] = 0u;
     wb.tile_occ_id[idx] = 0u;
     wb.tile_obj_id[idx] = 0u;
+    wb.cell_occ_next[idx] = 0u;
+    wb.tile_occ_id_next[idx] = 0u;
+    wb.tile_obj_id_next[idx] = 0u;
+    wb.sediment[idx] = h;
+    wb.vapor[idx] = 0.0f;
 }
 
-// ---------------------------------------------------------------------------
-// Fused Tiled Shared-Memory 18x18 Halo Physics + Chemistry + 3-Band Acoustics!
-// ---------------------------------------------------------------------------
-AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 seed) {
-    u32 W = wb.w, H = wb.h, MX = wb.mask_x, MY = wb.mask_y, SY = wb.shift_y;
-    u32 challenge_tier = wb.challenge_tier;
-    i32 HW = i32(W >> 1), HH = i32(H >> 1);
-    u32 lx = tid_x();
-    u32 ly = tid_y();
-    u32 gx = (cta_x() * 16u + lx) & MX;
-    u32 gy = (cta_y() * 16u + ly) & MY;
-
-    __attribute__((shared)) u32 s_wt[18][18];  // Packed 2x fp16 [water, temp]
-    __attribute__((shared)) u64 s_ch[18][18];  // Packed 4x fp16 [chem_a, chem_b, chem_c, chem_d]
-    __attribute__((shared)) u64 s_ac[18][18];  // Packed 4x fp16 [p, v0, v1, v2]
-    __attribute__((shared)) float s_ter[18][18];
-    __attribute__((shared)) u8 s_mat[18][18];
-    __attribute__((shared)) u32 s_reef[128]; // Compact tile-overlapping nomadic reefs (CTA-culled from 128 -> ~0-1 per tile!)
-    __attribute__((shared)) u32 s_storm[24]; // Compact tile-overlapping barometric storms (CTA-culled from 24 -> ~0-1 per tile!)
-    __attribute__((shared)) u32 s_n_tile_reefs;
-    __attribute__((shared)) u32 s_n_tile_storms;
-    __attribute__((shared)) float s_pp_scale; // Closed-mass planetary dissolved-nutrient primary productivity factor!
-
-    u32 flat = ly * 16u + lx;
-    if (flat == 0u) {
-        float pp = (challenge_tier >= 1u && wb.eco_state) ? wb.eco_state[2] : 1.0f;
-        s_pp_scale = (pp > 0.05f && pp <= 2.0f) ? pp : 1.0f;
-        s_n_tile_reefs = 0u;
-        s_n_tile_storms = 0u;
-    }
-    sync_block();
-    i32 tile_cx = i32((cta_x() * 16u + 8u) & MX);
-    i32 tile_cy = i32((cta_y() * 16u + 8u) & MY);
-    u32 bloom_phase = bloom_phase_at(wb, gx, gy);
+// Weather and source locations are common to every ocean tile in this tick.
+AX_FN void world_sources(WorldBuffers wb, u32 tick, u32 shift_chem, u32 seed) {
+    u32 flat = tid_x(), challenge_tier = wb.challenge_tier;
+    u32 MX = wb.mask_x, MY = wb.mask_y;
     u32 n_reefs = (challenge_tier == 0u && wb.num_reefs == 0u) ? 0u : min_u32(wb.num_reefs ? wb.num_reefs : 16u, 128u);
     u32 n_storms = (challenge_tier == 0u) ? 0u : min_u32(wb.num_storms ? wb.num_storms : 3u, 24u);
+    const u32 tiles = wb.w >> 4;
+    for (u32 i = flat; i < tiles * tiles * 5u; i += ntid_x()) wb.source_masks[i] = 0u;
+    sync_block();
+    auto mark_tiles = [&](u32 x, u32 y, i32 radius, u32 word, u32 bit) {
+        for (i32 ty = (i32(y) - radius) >> 4; ty <= (i32(y) + radius) >> 4; ++ty) {
+            for (i32 tx = (i32(x) - radius) >> 4; tx <= (i32(x) + radius) >> 4; ++tx) {
+                u32 tile = (u32(ty) & (tiles - 1u)) * tiles + (u32(tx) & (tiles - 1u));
+                atomic_or_u32(wb.source_masks + tile * 5u + word, 1u << bit);
+            }
+        }
+    };
     if (flat < n_reefs) {
         u32 rf = flat;
         u32 reef_epoch = (tick + rf * 59u) / 300u; // Nomadic upwelling blooms migrate every 300t -> defeats reef camping!
         u32 rx = mix(seed + reef_epoch * 1993u + rf * 4099u + (shift_chem ? 7717u : 0u)) & MX;
         u32 ry = mix(seed + reef_epoch * 3571u + rf * 7919u + (shift_chem ? 2203u : 0u)) & MY;
-        i32 dx_c = i32(rx) - tile_cx; if (dx_c > HW) dx_c -= i32(W); if (dx_c < -HW) dx_c += i32(W);
-        i32 dy_c = i32(ry) - tile_cy; if (dy_c > HH) dy_c -= i32(H); if (dy_c < -HH) dy_c += i32(H);
-        // 100% bit-exact CTA bounding-box cull (max reef radius sqrt(210)=14.5 + tile half-width 8 = 22.5 < 24):
-        if (dx_c >= -24 && dx_c <= 24 && dy_c >= -24 && dy_c <= 24) {
-            u32 r_phase = bloom_phase_at(wb, rx, ry);
-            u32 r_cyc = (tick + rf * 59u) % 150u;
-            u32 r_flags = (r_cyc < 36u ? 1u : 0u) | ((r_cyc >= 60u && r_cyc < 138u) ? 2u : 0u) |
-                          (((rf & 1u) == 0u) ? 4u : 0u) | ((((rf & 1u) == 0u) == (r_phase == 0u)) ? 8u : 0u);
-            u32 sl = atomic_add_gen_u32(&s_n_tile_reefs, 1u);
-            if (sl < 128u) s_reef[sl] = (rx & 1023u) | ((ry & 1023u) << 10) | (r_flags << 20);
-        }
+        u32 r_phase = bloom_phase_at(wb, rx, ry);
+        u32 r_cyc = (tick + rf * 59u) % 150u;
+        u32 r_flags = (r_cyc < 36u ? 1u : 0u) | ((r_cyc >= 60u && r_cyc < 138u) ? 2u : 0u) |
+                      (((rf & 1u) == 0u) ? 4u : 0u) | ((((rf & 1u) == 0u) == (r_phase == 0u)) ? 8u : 0u);
+        wb.sources->reefs[flat] = rx | (ry << 10) | (r_flags << 20);
+        mark_tiles(rx, ry, 15, rf >> 5, rf & 31u);
     }
-    if (flat < n_storms && challenge_tier >= 1u) {
+    if (flat < n_storms) {
+        wb.sources->storms[flat] = 0u;
         u32 sc = flat;
         u32 storm_period = (challenge_tier >= 2u) ? 155u : 210u;
         u32 t_off = tick + sc * (storm_period / max_u32(1u, n_storms));
@@ -136,27 +118,115 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 seed) 
             if (mode) {
                 u32 sx_e = mix(seed + storm_id * 7919u + sc * 5113u + (shift_chem ? 13107u : 0u)) & MX;
                 u32 sy_e = mix(seed + storm_id * 104729u + sc * 9127u + 313u + (shift_chem ? 2999u : 0u)) & MY;
-                i32 dx_c = i32(sx_e) - tile_cx; if (dx_c > HW) dx_c -= i32(W); if (dx_c < -HW) dx_c += i32(W);
-                i32 dy_c = i32(sy_e) - tile_cy; if (dy_c > HH) dy_c -= i32(H); if (dy_c < -HH) dy_c += i32(H);
-                // 100% bit-exact CTA bounding-box cull (max storm radius sqrt(1220)=34.9 + tile half-width 8 = 42.9 < 45):
-                if (dx_c >= -45 && dx_c <= 45 && dy_c >= -45 && dy_c <= 45) {
-                    u32 sl = atomic_add_gen_u32(&s_n_tile_storms, 1u);
-                    if (sl < 24u) s_storm[sl] = (sx_e & 1023u) | ((sy_e & 1023u) << 10) | (mode << 20);
-                }
+                wb.sources->storms[sc] = sx_e | (sy_e << 10) | (mode << 20);
+                mark_tiles(sx_e, sy_e, 35, 4u, sc);
             }
         }
     }
-    for (u32 i = flat; i < 324u; i += 256u) {
-        u32 sy = (i * 3641u) >> 16; // Exact i / 18 for 0 <= i < 324 (zero INT32 division!)
-        u32 sx = i - sy * 18u;
-        u32 wx = (cta_x() * 16u + sx + W - 1u) & MX;
-        u32 wy = (cta_y() * 16u + sy + H - 1u) & MY;
-        u32 widx = (wy << SY) | wx;
+    if (flat != 0u) return;
+    bool polar_winter = false;
+    bool chaot_heat = false;
+    bool chaot_cold = false;
+    float sun_phase = 0.62f;
+    float tri_precursor_p = 0.0f;
+    if (challenge_tier >= 2u) {
+        float t_f = float(tick);
+        float s3_now = 0.50f * fast_sin(t_f * 0.01570796f) +
+                       0.30f * fast_sin(t_f * 0.00971430f + 1.1f) +
+                       0.20f * fast_sin(t_f * 0.00599870f + 2.3f);
+        float t_n = t_f + 24.0f;
+        float s3_next = 0.50f * fast_sin(t_n * 0.01570796f) +
+                        0.30f * fast_sin(t_n * 0.00971430f + 1.1f) +
+                        0.20f * fast_sin(t_n * 0.00599870f + 2.3f);
+        chaot_heat = (s3_now > 0.78f);
+        chaot_cold = (s3_now < -0.78f);
+        polar_winter = chaot_cold;
+        bool pre_heat = (!chaot_heat && s3_next > 0.78f);
+        bool pre_cold = (!chaot_cold && s3_next < -0.78f);
+        if (chaot_heat) sun_phase = 1.34f;
+        else if (chaot_cold) sun_phase = 0.02f;
+        else sun_phase = clampf(0.28f + 0.84f * s3_now + (pre_heat ? 0.14f : (pre_cold ? -0.10f : 0.0f)), 0.02f, 1.24f);
+        if ((pre_heat || pre_cold) && ((tick & 3u) == 0u)) {
+            tri_precursor_p = pre_heat ? 1.20f : 0.95f; // Distinct Syzygy solar-crack vs Cryo-Eclipse glacial barometric precursor!
+        }
+    } else {
+        polar_winter = (challenge_tier >= 1u) && ((tick % 720u) >= 584u);
+        float sun_wave = fast_sin(float(tick) * 0.01570796f);
+        sun_phase = polar_winter ? 0.02f
+                                 : ((challenge_tier >= 1u) ? clampf(0.40f + 0.72f * sun_wave, 0.02f, 1.14f)
+                                                           : (0.62f + 0.36f * sun_wave));
+    }
+    wb.sources->sunlight = sun_phase;
+    wb.sources->winter = polar_winter;
+    wb.sources->heat = chaot_heat;
+    wb.sources->cold = chaot_cold;
+    wb.sources->precursor = tri_precursor_p;
+    wb.sources->tidal_scale = 0.018f * (0.65f + 0.35f * fast_cos(float(tick) * 0.0045f));
+}
+
+// ---------------------------------------------------------------------------
+// Each warp reads an aligned row segment. Four edge strips complete the five-point stencil.
+// ---------------------------------------------------------------------------
+AX_FN void world_step_tile(WorldBuffers wb, u32 tick) {
+    u32 W = wb.w, H = wb.h, MX = wb.mask_x, MY = wb.mask_y, SY = wb.shift_y;
+    u32 challenge_tier = wb.challenge_tier;
+    i32 HW = i32(W >> 1), HH = i32(H >> 1);
+    u32 lx = tid_x();
+    u32 ly = tid_y();
+    u32 gx = (cta_x() * OCEAN_TILE_W + lx) & MX;
+    u32 gy = (cta_y() * OCEAN_TILE_H + ly) & MY;
+
+    __attribute__((shared)) u32 s_wt[OCEAN_TILE_H + 2][OCEAN_TILE_W + 2];  // Packed 2x fp16 [water, temp]
+    __attribute__((shared)) u32 s_flow[OCEAN_TILE_H + 2][OCEAN_TILE_W + 2];
+    __attribute__((shared)) u64 s_ch[OCEAN_TILE_H + 2][OCEAN_TILE_W + 2];  // Packed 4x fp16 [chem_a, chem_b, chem_c, chem_d]
+    __attribute__((shared)) u64 s_ac[OCEAN_TILE_H + 2][OCEAN_TILE_W + 2];  // Packed 4x fp16 [p, v0, v1, v2]
+    __attribute__((shared)) float s_ter[OCEAN_TILE_H + 2][OCEAN_TILE_W + 2];
+    __attribute__((shared)) u8 s_mat[OCEAN_TILE_H + 2][OCEAN_TILE_W + 2];
+    __attribute__((shared)) u32 s_reef[128]; // Compact tile-overlapping nomadic reefs (CTA-culled from 128 -> ~0-1 per tile!)
+    __attribute__((shared)) u32 s_storm[24]; // Compact tile-overlapping barometric storms (CTA-culled from 24 -> ~0-1 per tile!)
+    __attribute__((shared)) u32 s_n_tile_reefs;
+    __attribute__((shared)) u32 s_n_tile_storms;
+
+    u32 flat = ly * OCEAN_TILE_W + lx;
+    if (flat == 0u) {
+        s_n_tile_reefs = 0u;
+        s_n_tile_storms = 0u;
+    }
+    sync_block();
+    u32 bloom_phase = bloom_phase_at(wb, gx, gy);
+    if (flat < 5u) {
+        u32 tile = ((cta_y() * OCEAN_TILE_H) >> 4) * (W >> 4) + ((cta_x() * OCEAN_TILE_W) >> 4);
+        u32 mask = 0u;
+        for (u32 i = 0; i < (OCEAN_TILE_W + 15u) / 16u; ++i)
+            mask |= wb.source_masks[(tile + i) * 5u + flat];
+        while (mask) {
+            u32 bit = u32(__builtin_ctz(mask));
+            mask &= mask - 1u;
+            if (flat < 4u) s_reef[atomic_add_gen_u32(&s_n_tile_reefs, 1u)] = wb.sources->reefs[flat * 32u + bit];
+            else s_storm[atomic_add_gen_u32(&s_n_tile_storms, 1u)] = wb.sources->storms[bit];
+        }
+    }
+    auto load_cell = [&](u32 sx, u32 sy, u32 wx, u32 wy) __attribute__((always_inline)) {
+        u32 widx = ((wy & MY) << SY) | (wx & MX);
         s_ter[sy][sx] = ld_nc_f32(wb.terrain + widx);
         s_wt[sy][sx] = ld_nc_u32(wb.wt + widx);
+        s_flow[sy][sx] = ld_nc_u32(wb.flow + widx);
         s_ch[sy][sx] = ld_nc_u64(wb.chem + widx);
         s_ac[sy][sx] = ld_nc_u64(wb.acoust + widx);
         s_mat[sy][sx] = ld_nc_u8(wb.material + widx);
+    };
+    load_cell(lx + 1u, ly + 1u, gx, gy);
+    if (flat < 2u * OCEAN_TILE_W) {
+        bool bottom = flat >= OCEAN_TILE_W;
+        u32 col = flat % OCEAN_TILE_W;
+        load_cell(col + 1u, bottom ? OCEAN_TILE_H + 1u : 0u, cta_x() * OCEAN_TILE_W + col,
+                  bottom ? (cta_y() + 1u) * OCEAN_TILE_H : cta_y() * OCEAN_TILE_H - 1u);
+    }
+    if (flat < 2u * OCEAN_TILE_H) {
+        bool right = flat >= OCEAN_TILE_H;
+        u32 row = flat % OCEAN_TILE_H;
+        load_cell(right ? OCEAN_TILE_W + 1u : 0u, row + 1u,
+                  right ? (cta_x() + 1u) * OCEAN_TILE_W : cta_x() * OCEAN_TILE_W - 1u, cta_y() * OCEAN_TILE_H + row);
     }
     sync_block();
 
@@ -191,62 +261,42 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 seed) 
     float dHdy = 0.5f * (HD - HU);
     float gx_rad = float(gx) * (6.2831853f / float(W));
     float gy_rad = float(gy) * (6.2831853f / float(H));
-    float tidal_p = fast_cos(float(tick) * 0.0045f);
-    float gyre_x = (w > 0.55f && !is_wall) ? (0.018f * fast_sin(gy_rad * 2.0f) * (0.65f + 0.35f * tidal_p)) : 0.0f;
-    float gyre_y = (w > 0.55f && !is_wall) ? (0.018f * fast_cos(gx_rad * 2.0f) * (0.65f + 0.35f * tidal_p)) : 0.0f;
+    float gyre_x = (w > 0.55f && !is_wall) ? (fast_sin(gy_rad * 2.0f) * wb.sources->tidal_scale) : 0.0f;
+    float gyre_y = (w > 0.55f && !is_wall) ? (fast_cos(gx_rad * 2.0f) * wb.sources->tidal_scale) : 0.0f;
     float vx_old = 0.0f, vy_old = 0.0f;
-    ld_flow(wb.flow, idx, vx_old, vy_old);
+    unpack_h2(s_flow[sy][sx], vx_old, vy_old);
     float vx = vx_old * 0.88f - 0.16f * dHdx + gyre_x;
     float vy = vy_old * 0.88f - 0.16f * dHdy + gyre_y;
     if (is_wall) { vx *= 0.12f; vy *= 0.12f; }
     vx = clampf(vx, -0.65f, 0.65f);
     vy = clampf(vy, -0.65f, 0.65f);
-    wb.flow[idx] = pack_h2(vx, vy);
+    wb.flow_next[idx] = pack_h2(vx, vy);
 
-    float lap_H = (HL + HR + HU + HD - 4.0f * h_surf);
-    float w_new = w + 0.12f * lap_H;
-    if (mat == MAT_VENT) w_new += 0.015f;
-    else if (ter < 0.8f) w_new += 0.002f;
-    w_new -= 0.0012f * w_new;
-    w_new = clampf(w_new, 0.02f, 4.0f);
+    // Equal and opposite face fluxes cannot drain a dry neighbor. Evaporation
+    // enters a finite vapor reservoir that condenses back onto the surface.
+    auto water_flux = [&](float head, float available, u8 neighbor) {
+        if (mat == MAT_POLYMER || neighbor == MAT_POLYMER) return 0.0f;
+        return clampf(0.12f * (head - h_surf), -0.24f * w, 0.24f * available);
+    };
+    float w_new = w + water_flux(HL, wL_h, s_mat[sy][sx - 1u]) + water_flux(HR, wR_h, s_mat[sy][sx + 1u])
+                    + water_flux(HU, wU_h, s_mat[sy - 1u][sx]) + water_flux(HD, wD_h, s_mat[sy + 1u][sx]);
+    float vapor = wb.vapor[idx];
+    float evaporation = 0.0012f * w_new * clampf(tc, 0.0f, 1.25f);
+    float rain = vapor * clampf(0.012f * (1.25f - tc), 0.0f, 1.0f);
+    w_new += rain - evaporation;
+    vapor += evaporation - rain;
 
     // 2. Real Planetary Circadian Cycles + Three-Body (Trisolaran) Aperiodic Stable vs Chaotic Eras!
     // - Challenge 0/1: Smooth circadian day/night + periodic polar winters for early sensory-motor evolution.
     // - Challenge >= 2: 3 incommensurate solar orbital frequencies (Trisolaris!) produce genuinely aperiodic
     //   Stable Eras (~85%) punctuated by unpredictable Scorching Syzygies & Cryo-Eclipses (~15%), each preceded
     //   by a real 24-tick optical + barometric acoustic precursor -> selects predictive memory, shelters & torpor over brawn!
-    bool polar_winter = false;
-    bool chaot_heat = false;
-    bool chaot_cold = false;
-    float sun_phase = 0.62f;
-    float tri_precursor_p = 0.0f;
-    if (challenge_tier >= 2u) {
-        float t_f = float(tick);
-        float s3_now = 0.50f * fast_sin(t_f * 0.01570796f) +
-                       0.30f * fast_sin(t_f * 0.00971430f + 1.1f) +
-                       0.20f * fast_sin(t_f * 0.00599870f + 2.3f);
-        float t_n = t_f + 24.0f;
-        float s3_next = 0.50f * fast_sin(t_n * 0.01570796f) +
-                        0.30f * fast_sin(t_n * 0.00971430f + 1.1f) +
-                        0.20f * fast_sin(t_n * 0.00599870f + 2.3f);
-        chaot_heat = (s3_now > 0.78f);
-        chaot_cold = (s3_now < -0.78f);
-        polar_winter = chaot_cold;
-        bool pre_heat = (!chaot_heat && s3_next > 0.78f);
-        bool pre_cold = (!chaot_cold && s3_next < -0.78f);
-        if (chaot_heat) sun_phase = 1.34f;
-        else if (chaot_cold) sun_phase = 0.02f;
-        else sun_phase = clampf(0.28f + 0.84f * s3_now + (pre_heat ? 0.14f : (pre_cold ? -0.10f : 0.0f)), 0.02f, 1.24f);
-        if ((pre_heat || pre_cold) && ((tick & 3u) == 0u) && ((gx & 7u) == 4u) && ((gy & 7u) == 4u)) {
-            tri_precursor_p = pre_heat ? 1.20f : 0.95f; // Distinct Syzygy solar-crack vs Cryo-Eclipse glacial barometric precursor!
-        }
-    } else {
-        polar_winter = (challenge_tier >= 1u) && ((tick % 720u) >= 584u);
-        float sun_wave = fast_sin(float(tick) * 0.01570796f);
-        sun_phase = polar_winter ? 0.02f
-                                 : ((challenge_tier >= 1u) ? clampf(0.40f + 0.72f * sun_wave, 0.02f, 1.14f)
-                                                           : (0.62f + 0.36f * sun_wave));
-    }
+    const auto &forcing = *wb.sources;
+    bool polar_winter = forcing.winter != 0u;
+    bool chaot_heat = forcing.heat != 0u, chaot_cold = forcing.cold != 0u;
+    float sun_phase = forcing.sunlight;
+    float tri_precursor_p = ((gx & 7u) == 4u && (gy & 7u) == 4u) ? forcing.precursor : 0.0f;
+
     // Deep abyssal trenches (Midnight Zone: ter < 0.85, w > 1.35) absorb sunlight to permanent pitch darkness!
     bool abyss_tile = (ter < 0.85f && w > 1.35f && mat == MAT_LOAM);
     float east_h = s_ter[sy][sx + 1u];
@@ -271,7 +321,8 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 seed) 
     float solar_col = (mat == MAT_CATALYST && w < 1.2f) ? (0.010f * light_val) : 0.0f;
     float kiln_heat = (in_kiln && (wall_nbrs >= 2u || mat == MAT_CATALYST || mat == MAT_ORE)) ? 0.014f : 0.0f;
     float cool_k = (chaot_heat ? 0.013f : 0.009f) * (1.0f - 0.65f * shelter_f) * (in_kiln ? 0.35f : 1.0f);
-    float t_new = tc + cond_k * lap_t + 0.005f * (light_val - 0.40f) + solar_col + kiln_heat - cool_k * (tc - night_amb);
+    float heat_flux = cond_k * lap_t + 0.005f * (light_val - 0.40f) + solar_col + kiln_heat - cool_k * (tc - night_amb);
+    float t_new = tc + heat_flux / (1.0f + 4.0f * w);
     if (mat == MAT_VENT) t_new = 0.94f;
     float t_out = clampf(t_new, 0.05f, 1.25f);
 
@@ -285,16 +336,21 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 seed) 
     bool pR = (s_mat[sy][sx + 1u] == MAT_POLYMER);
     bool pU = (s_mat[sy - 1u][sx] == MAT_POLYMER);
     bool pD = (s_mat[sy + 1u][sx] == MAT_POLYMER);
-    auto advect_diff = [&](u32 lane, float diff_k, bool blocked_by_polymer) __attribute__((always_inline)) -> float {
+    // Both tiles use the same previous velocity and the same upwind stock at
+    // their common face. The outgoing coefficient stays below one even for D.
+    float face_l = 0.05f * (vx_old + f16_to_f32(u16(s_flow[sy][sx - 1u])));
+    float face_r = 0.05f * (vx_old + f16_to_f32(u16(s_flow[sy][sx + 1u])));
+    float face_u = 0.05f * (vy_old + f16_to_f32(u16(s_flow[sy - 1u][sx] >> 16)));
+    float face_d = 0.05f * (vy_old + f16_to_f32(u16(s_flow[sy + 1u][sx] >> 16)));
+    auto advect_diff = [&](u32 lane, float diff_k, bool blocked) __attribute__((always_inline)) -> float {
         float c0 = h4_lane(ch_c, lane);
-        float cL = (blocked_by_polymer && pL) ? c0 : h4_lane(ch_L, lane);
-        float cR = (blocked_by_polymer && pR) ? c0 : h4_lane(ch_R, lane);
-        float cU = (blocked_by_polymer && pU) ? c0 : h4_lane(ch_U, lane);
-        float cD = (blocked_by_polymer && pD) ? c0 : h4_lane(ch_D, lane);
-        float lap = cL + cR + cU + cD - 4.0f * c0;
-        float adv_x = (vx >= 0.0f) ? (c0 - cL) : (cR - c0);
-        float adv_y = (vy >= 0.0f) ? (c0 - cU) : (cD - c0);
-        return c0 + diff_k * lap - 0.25f * (vx * adv_x + vy * adv_y);
+        if (blocked && mat == MAT_POLYMER) return c0;
+        auto flux = [&](u64 neighbor, float inward, bool wall) __attribute__((always_inline)) -> float {
+            float cn = h4_lane(neighbor, lane);
+            return blocked && wall ? 0.0f : diff_k * (cn - c0) + inward * (inward >= 0.0f ? cn : c0);
+        };
+        return c0 + flux(ch_L, face_l, pL) + flux(ch_R, -face_r, pR)
+                  + flux(ch_U, face_u, pU) + flux(ch_D, -face_d, pD);
     };
 
     float ca = advect_diff(0u, 0.08f, false);
@@ -303,8 +359,7 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 seed) 
     float cd = advect_diff(3u, 0.18f, true); // Built polymer shelters physically shield from acid plumes!
 
     // 256x256..1024x1024 Multi-Biome Archipelago Ecology (True Closed-Mass Mineral -> Nutrient Cycle!):
-    if (mat == MAT_ORE && ca < 1.35f) ca += 0.032f;
-    else if (mat == MAT_VENT && ca < 1.10f) ca += 0.015f;
+    float weathering = mat == MAT_ORE && ca < 1.35f ? 0.032f : (mat == MAT_VENT && ca < 1.10f ? 0.015f : 0.0f);
 
     bool in_reef = false;
     bool in_decoy = false;
@@ -337,7 +392,7 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 seed) 
             t_out = clampf(t_out + 0.075f, 0.05f, 1.25f);
         }
         if (in_cool_reef && reef_beacon) {
-            ca += 0.065f; // Strong cool mineral sheen visual/chemical beacon
+            light_val += 0.065f; // Light scattered by the mineral plume
             t_out = clampf(t_out - 0.055f, 0.05f, 1.25f);
         }
     } else {
@@ -351,34 +406,36 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 seed) 
     // - Passive coastal shelves stay truly oligotrophic (0.0105 in C2) so blind/deaf chem grazers CANNOT saturate pop slots!
     // - Fast-shifting nomadic alternating Warm/Cool reef oases stay lush (pp_reef >= 0.60x) -> rewards long-range sight, sonar & learning!
     // - Polar winter / Cryo-Eclipse drops shelf plankton to 0.30x -> rewards prey hunting, tools, caches & shelters!
-    float pp_s = s_pp_scale;
-    float pp_reef = (pp_s < 0.60f) ? 0.60f : pp_s;
     float win_shelf = polar_winter ? 0.30f : 1.0f;
     float win_reef = polar_winter ? 0.62f : 1.0f;
     bool is_shelf = (!in_decoy && !abyss_tile && w > 0.25f && ter > 1.18f && ter < 2.12f);
-    if (in_reef && ca < 1.35f) ca += 0.095f * pp_reef * win_reef;
-    else if (is_shelf && ca < 0.72f) ca += 0.0125f * pp_s * win_shelf;
+    float sediment = wb.sediment[idx];
+    float dissolving = in_reef && ca < 1.35f ? 0.095f * win_reef : (is_shelf && ca < 0.72f ? 0.0125f * win_shelf : 0.0f);
+    float released = clampf(dissolving + weathering, 0.0f, sediment);
+    sediment -= released;
+    ca += released;
     float reef_base = (challenge_tier >= 2u) ? (reef_ripe ? 0.60f : 0.26f) : (reef_ripe ? 0.56f : 0.24f);
-    float reef_pk = reef_base * win_reef * pp_reef;
+    float reef_pk = reef_base * win_reef;
     float shelf_base = (challenge_tier >= 2u) ? 0.0105f : 0.0205f;
-    float shelf_pk = is_shelf ? (shelf_base * win_shelf * pp_s) : 0.0f;
+    float shelf_pk = is_shelf ? (shelf_base * win_shelf) : 0.0f;
     float photo_k = (in_reef ? reef_pk : shelf_pk) * (polar_winter ? 0.55f : light_val) * clampf(w, 0.0f, 1.5f);
-    float d_ab = photo_k * ca * (1.0f - clampf(cb, 0.0f, 1.0f));
+    float d_ab = ca * clampf(photo_k * (1.0f - clampf(cb, 0.0f, 1.0f)), 0.0f, 1.0f);
     ca -= d_ab;
     cb += d_ab;
 
     float cat_boost = (mat == MAT_CATALYST || mat == MAT_VENT)
                           ? (bloom_phase == 1u ? 0.14f : 0.09f)
-                          : (in_reef && reef_ripe ? 0.105f * pp_reef : 0.0004f);
+                          : (in_reef && reef_ripe ? 0.105f : 0.0004f);
     float therm_gate = (t_new > 0.42f) ? (t_new - 0.32f) : 0.06f;
-    float d_abc = cat_boost * therm_gate * ca * cb * (1.0f - clampf(cc, 0.0f, 1.0f));
+    float d_abc = clampf(cat_boost * therm_gate * ca * cb * (1.0f - clampf(cc, 0.0f, 1.0f)),
+                         0.0f, 2.0f * (ca < cb ? ca : cb));
     ca -= d_abc * 0.5f;
     cb -= d_abc * 0.5f;
     cc += d_abc;
 
     // Corrosive mimic reef: blind/frozen foraging into the wrong seasonal/hemispheric reef causes severe toxic burn!
-    if (in_decoy && (reef_ripe || reef_beacon)) cd += (reef_ripe ? 0.420f : 0.175f);
-    if (bloom_phase == 0u && mat == MAT_VENT) cd += 0.024f;
+    float acid_demand = in_decoy && (reef_ripe || reef_beacon) ? (reef_ripe ? 0.420f : 0.175f) : 0.0f;
+    if (bloom_phase == 0u && mat == MAT_VENT) acid_demand += 0.024f;
 
     // 5. Multi-Cell Barometric Acoustic-Precursor Storms (CTA-culled s_storm[0..s_n_tile_storms-1]!)
     float storm_acoust = 0.0f;
@@ -394,7 +451,7 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 seed) 
             storm_acoust = 3.80f;
         } else if (smode == 2u && d2 <= 1220 && !is_wall) {
             float atten = 1.0f - shelter_f * 0.85f;
-            cd += (challenge_tier >= 2u ? 0.235f : 0.195f) * atten;
+            acid_demand += (challenge_tier >= 2u ? 0.235f : 0.195f) * atten;
             t_out = clampf(t_out - 0.110f * atten, 0.05f, 1.25f);
         }
     }
@@ -405,16 +462,29 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 seed) 
     float b_dec = in_weir ? 0.9988f : 0.9956f;
     float c_dec = in_weir ? 0.9990f : 0.9964f;
     float d_dec = 0.9580f;
-    float loss_b = cb * (1.0f - b_dec);
-    float loss_c = cc * (1.0f - c_dec);
-    float loss_d = cd * (1.0f - d_dec);
-    cb = clampf(cb - loss_b, 0.0f, 2.0f);
-    cc = clampf(cc - loss_c, 0.0f, 2.0f);
-    cd = clampf(cd - loss_d, 0.0f, 2.0f);
-    ca = clampf(ca + loss_b + loss_c + 0.50f * loss_d, 0.0f, 2.0f);
+    float acid = clampf(acid_demand, 0.0f, ca);
+    ca -= acid;
+    cd += acid;
+    float loss_b = cb * (1.0f - b_dec), loss_c = cc * (1.0f - c_dec), loss_d = cd * (1.0f - d_dec);
+    cb -= loss_b; cc -= loss_c; cd -= loss_d;
+    ca += loss_b + loss_c + loss_d;
 
-    wb.wt_next[idx] = pack_h2(w_new, t_out);
-    wb.chem_next[idx] = pack_h4(ca, cb, cc, cd);
+    // Precipitate overflow and return fp16 quantization residuals to the bed.
+    // Positive concentrations round down so every tile's bed stays nonnegative.
+    auto dissolved = [&](float amount) __attribute__((always_inline)) -> u16 {
+        u16 bits;
+        float capped = clampf(amount, 0.0f, 2.0f);
+        asm("cvt.rz.f16.f32 %0, %1;" : "=h"(bits) : "f"(capped));
+        sediment += amount - f16_to_f32(bits);
+        return bits;
+    };
+    u16 ha = dissolved(ca), hb = dissolved(cb), hc = dissolved(cc), hd = dissolved(cd);
+    u16 liquid;
+    asm("cvt.rz.f16.f32 %0, %1;" : "=h"(liquid) : "f"(w_new));
+    wb.vapor[idx] = vapor + (w_new - f16_to_f32(liquid));
+    wb.wt_next[idx] = u32(liquid) | (u32(f32_to_f16(t_out)) << 16);
+    wb.chem_next[idx] = u64(ha) | (u64(hb) << 16) | (u64(hc) << 32) | (u64(hd) << 48);
+    wb.sediment[idx] = sediment;
 
     // 6. Pure Physical 2D Damped Acoustic Wave Equations (4 Packed fp16 Wavefields: p, v0, v1, v2 — ZERO Semantic Scripts!)
     u64 ac_next = 0ull;
@@ -462,9 +532,9 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick, u32 shift_chem, u32 seed) 
         wb.material[idx] = MAT_LOAM;
     }
 
-    wb.cell_occ[idx] = 0u;
-    wb.tile_occ_id[idx] = 0u;
-    wb.tile_obj_id[idx] = 0u;
+    wb.cell_occ_next[idx] = 0u;
+    wb.tile_occ_id_next[idx] = 0u;
+    wb.tile_obj_id_next[idx] = 0u;
 }
 
 // ---------------------------------------------------------------------------
@@ -487,6 +557,16 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
     u32 s_apex = (wb.max_objects * 21u) >> 5; // 672 @ 1024, 2688 @ 4096 (50% stronger predator presence; rest = OBJ_STONE!)
     WorldObject &ob = wb.objects[oid];
 
+    float impact = wb.object_impulse[oid];
+    wb.object_impulse[oid] = 0.0f;
+    if (impact > 0.0f && ob.carrier_id == INVALID_OBJ && (ob.kind == OBJ_PREY || ob.kind == OBJ_APEX)) {
+        ob.vx = ob.vy = 0.0f;
+        ob.integrity -= impact;
+        if (ob.kind == OBJ_PREY && ob.integrity <= 0.25f) {
+            ob.kind = OBJ_FUEL; ob.age = 0u; ob.flags |= 1u;
+        }
+    }
+
     if (ob.kind == OBJ_NONE) {
         if (ob.carrier_id != INVALID_OBJ) ob.carrier_id = INVALID_OBJ; // Ensure freshly zeroed slots match CAS!
         if (oid < s_pod && ((tick + oid * 17u) & 63u) == 0u) {
@@ -502,8 +582,9 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
             if (ld_temp(wb.wt, pidx) < 0.56f && wb.material[pidx] != MAT_VENT && wb.material[pidx] != MAT_CATALYST) {
                 ob.x = float(px) + 0.5f; ob.y = float(py) + 0.5f;
                 ob.vx = 0.0f; ob.vy = 0.0f;
+                ob.energy = 7.6f * take_chem(wb.chem, pidx, 1u, 0.25f);
+                if (ob.energy <= 0.0f) return;
                 ob.kind = OBJ_POD;
-                ob.energy = 55.0f;
                 ob.integrity = 1.65f;
                 ob.carrier_id = INVALID_OBJ;
                 ob.age = 0u;
@@ -535,8 +616,9 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
             if (biome_ok && pt_m < 0.56f && wb.material[pidx] != MAT_VENT && wb.material[pidx] != MAT_CATALYST) {
                 ob.x = float(px) + 0.5f; ob.y = float(py) + 0.5f;
                 ob.vx = 0.0f; ob.vy = 0.0f;
+                ob.energy = 7.6f * take_chem(wb.chem, pidx, 1u, 0.25f);
+                if (ob.energy <= 0.0f) return;
                 ob.kind = OBJ_MEGAPOD;
-                ob.energy = (wb.terrain[pidx] < 0.90f) ? 400.0f : 300.0f; // Rich calcified monolithic vaults reward tools, kilns & cooperative counter-force!
                 ob.integrity = 3.60f;
                 ob.carrier_id = INVALID_OBJ;
                 ob.age = 0u;
@@ -552,8 +634,9 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
             if (ld_water(wb.wt, pidx) > 0.30f && ld_chem_lane(wb.chem, pidx, 3u) < 0.15f && wb.terrain[pidx] < 2.6f) {
                 ob.x = float(px) + 0.5f; ob.y = float(py) + 0.5f;
                 ob.vx = 0.0f; ob.vy = 0.0f;
+                ob.energy = 7.6f * take_chem(wb.chem, pidx, 1u, 0.25f);
+                if (ob.energy <= 0.0f) return;
                 ob.kind = OBJ_PREY;
-                ob.energy = 72.0f;
                 ob.integrity = 1.0f;
                 ob.carrier_id = INVALID_OBJ;
                 ob.age = 0u;
@@ -569,8 +652,9 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
             if (ld_water(wb.wt, pidx) > 0.25f && wb.terrain[pidx] < 2.5f && wb.material[pidx] != MAT_POLYMER) {
                 ob.x = float(px) + 0.5f; ob.y = float(py) + 0.5f;
                 ob.vx = 0.0f; ob.vy = 0.0f;
+                ob.energy = 7.6f * take_chem(wb.chem, pidx, 1u, 0.25f);
+                if (ob.energy <= 0.0f) return;
                 ob.kind = OBJ_APEX;
-                ob.energy = 88.0f;
                 ob.integrity = 2.20f;
                 ob.carrier_id = INVALID_OBJ;
                 ob.age = 0u;
@@ -603,7 +687,7 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
     ++ob.age;
     // If carried by a living creature, follow carrier position; mark handled (flags |= 1)!
     if (ob.carrier_id != INVALID_OBJ) {
-        if (ob.carrier_id < pop_n && creatures[ob.carrier_id].alive == 1u) {
+        if (ob.carrier_id < pop_n && creatures[ob.carrier_id].alive == 1u && creatures[ob.carrier_id].carried_obj == oid) {
             ob.x = creatures[ob.carrier_id].x;
             ob.y = creatures[ob.carrier_id].y;
             ob.vx = creatures[ob.carrier_id].vx;
@@ -779,13 +863,8 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
                     if (tid_o != 0u && (tid_o - 1u) != oid && (tid_o - 1u) < wb.max_objects) {
                         WorldObject &tgt = wb.objects[tid_o - 1u];
                         if ((tgt.kind == OBJ_PREY || tgt.kind == OBJ_APEX) && tgt.carrier_id == INVALID_OBJ) {
-                            tgt.vx = 0.0f; tgt.vy = 0.0f;
-                            float tdmg = 0.70f + float(ob.hardness) * 0.006f + float(ob.sharpness) * 0.005f;
-                            atomic_add_f32(&tgt.integrity, -tdmg);
-                            if (tgt.kind == OBJ_PREY && tgt.integrity <= 0.25f) {
-                                // Snared & disabled prey converts into harvestable cooked/stunned OBJ_FUEL!
-                                tgt.kind = OBJ_FUEL; tgt.energy = 68.0f; tgt.age = 0u; tgt.flags |= 1u;
-                            }
+                            float damage = 0.70f + float(ob.hardness) * 0.006f + float(ob.sharpness) * 0.005f;
+                            atomic_add_f32(wb.object_impulse_next + tid_o - 1u, damage);
                             ob.flags &= u16(~128u);
                             ob.integrity -= 0.45f;
                             atomic_add_acoust(wb.acoust, idx, 0u, 1.45f); // Crisp audible trap-snap ping alerting trapper!
@@ -809,6 +888,23 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
     i32 iy = i32(ob.y + HF * 2.0f) & i32(MY);
     u32 idx = (u32(iy) << SY) | u32(ix);
 
+    // Biomass accumulates from dissolved food. The staggered feeding interval
+    // limits atomic contention while the per-object energy capacity stays fixed.
+    if (((tick + oid) & 15u) == 0u && ob.carrier_id == INVALID_OBJ &&
+        (ob.kind == OBJ_PREY || ob.kind == OBJ_POD || ob.kind == OBJ_MEGAPOD || ob.kind == OBJ_APEX)) {
+        float capacity = ob.kind == OBJ_MEGAPOD ? 400.0f : (ob.kind == OBJ_POD ? 55.0f : (ob.kind == OBJ_PREY ? 72.0f : 88.0f));
+        float portion = clampf((capacity - ob.energy) / 7.6f, 0.0f, 0.12f);
+        ob.energy += 7.6f * take_chem(wb.chem, idx, 1u, portion);
+    }
+
+    if (ob.kind == OBJ_PREY || ob.kind == OBJ_APEX) {
+        float work = 0.003f + 0.004f * (ob.vx * ob.vx + ob.vy * ob.vy);
+        float burned = clampf(work, 0.0f, ob.energy);
+        ob.energy -= burned;
+        atomic_add_chem(wb.chem, idx, 0u, burned / 7.6f);
+        if (ob.energy <= 0.0f) { ob.kind = OBJ_NONE; ob.flags = 0u; return; }
+    }
+
     // Physical Cooking & Cracking: heat at geothermal vent softens/cracks OBJ_POD & OBJ_MEGAPOD -> OBJ_FUEL!
     // STRICT HONESTY: ONLY count pods_cracked when a creature ACTUALLY handled/transported/struck the pod (flags & 1)!
     if (ob.kind == OBJ_POD || ob.kind == OBJ_MEGAPOD) {
@@ -820,7 +916,11 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
             ob.age = 0u;
             atomic_add_f16(&wb.light[idx], 0.90f);
             atomic_add_acoust(wb.acoust, idx, 0u, was_mega ? 1.60f : 0.65f);
-            if (was_mega) atomic_add_chem(wb.chem, idx, 2u, 0.95f); // Rich cracked-vault communal nutrient burst for cooperating allies!
+            if (was_mega) {
+                float released = clampf(ob.energy / 7.6f, 0.0f, 0.95f);
+                ob.energy -= released * 7.6f;
+                atomic_add_chem(wb.chem, idx, 1u, released);
+            }
             if (ctr && (ob.flags & 1u)) atomic_add_u32(&ctr->total_pods_cracked, 1u);
         }
     }
@@ -879,7 +979,7 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
         ((ob.kind == OBJ_STONE || ob.kind == OBJ_SHARD || ob.kind == OBJ_COMPOSITE) && ob.age > 4200u) ||
         (ob.kind == OBJ_BEACON && ob.age > 4800u) ||
         (ob.kind == OBJ_TRAP && ob.age > 2400u)) {
-        if (ob.kind == OBJ_FUEL || ob.kind == OBJ_PREY || ob.kind == OBJ_CACHE) atomic_add_chem(wb.chem, idx, 2u, 0.30f);
+        if (ob.energy > 0.0f) atomic_add_chem(wb.chem, idx, 1u, ob.energy / 7.6f);
         ob.kind = OBJ_NONE;
         ob.carrier_id = INVALID_OBJ;
         ob.flags = 0u;
@@ -887,7 +987,7 @@ AX_FN void world_step_objects(WorldBuffers wb, const CreatureState *creatures, S
     }
 
     if (ob.carrier_id == INVALID_OBJ) {
-        wb.tile_obj_id[idx] = u16(oid + 1u);
+        wb.tile_obj_id_next[idx] = u16(oid + 1u);
         // Real Physical Object Echolocation: high-freq v1 sonar chirps reflect crisply off solid objects & nocturnal wildlife!
         // Translucent sunlit pelagic prey & daytime reef sharks have water-matched acoustic impedance (visual-only by day, sonar by night!)
         float l_obj = ld_nc_f16(wb.light + idx);

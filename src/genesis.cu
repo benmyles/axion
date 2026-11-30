@@ -7,6 +7,23 @@ using namespace axion::genesis::gpu;
 #define KERNEL extern "C" __attribute__((global))
 #define KERNEL_LB(TPB, MINB) extern "C" __attribute__((global)) __attribute__((launch_bounds(TPB, MINB)))
 
+// Export only live stripes. Unassigned cells in a pooled slab have no synaptic data.
+KERNEL void genesis_snapshot_stripes(TissuePool pool, u32 slab, u32 count, SynQuad *out) {
+    u32 stripe = cta_x(), cell = tid_x();
+    u32 storage = pool.layer_syn_slabs[u64(slab) * MAX_STRIPES_PER_LAYER + stripe];
+    bool present = cell < count && storage < pool.max_syn_slabs &&
+                   stripe < (pool.cell_stripe_meta[u64(slab) * TISSUE_CELLS + cell].w & 15u);
+    for (u32 g = 0; g < QUADS_PER_STRIPE; ++g) {
+        u32 i = syn_quad_idx(cell, g);
+        out[stripe * LAYER_SYN_QUADS + i] = present ? pool.syn_slabs[u64(storage) * LAYER_SYN_QUADS + i] : SynQuad{};
+    }
+}
+
+KERNEL void genesis_write_lane(u16 *dst, u32 stride, u32 count, const float *src, float value) {
+    u32 i = cta_x() * ntid_x() + tid_x();
+    if (i < count) dst[i * stride] = f32_to_f16(src ? src[i] : value);
+}
+
 // 1. Initialize Runtime-Scalable (256x256 / 512x512 / 1024x1024) Continental Geophysical-Chemical-Acoustic World
 KERNEL void genesis_world_init(WorldBuffers wb, u32 seed, u32 shift_chem) {
     u32 x = cta_x() * ntid_x() + tid_x();
@@ -16,8 +33,12 @@ KERNEL void genesis_world_init(WorldBuffers wb, u32 seed, u32 shift_chem) {
 }
 
 // 2. Step World Physics + Hydrodynamics + Thermal + 4-Chem + 3-Band Acoustics + Day/Night + Storms
-KERNEL_LB(256, 4) void genesis_world_step(WorldBuffers wb, u32 tick, u32 shift_chem, u32 seed) {
-    world_step_tile(wb, tick, shift_chem, seed);
+KERNEL void genesis_world_sources(WorldBuffers wb, u32 tick, u32 shift_chem, u32 seed) {
+    world_sources(wb, tick, shift_chem, seed);
+}
+
+KERNEL_LB(256, 4) void genesis_world_step(WorldBuffers wb, u32 tick) {
+    world_step_tile(wb, tick);
 }
 
 // 2b. Step Persistent Physical World Objects & Shy Evasive Prey
@@ -191,22 +212,18 @@ KERNEL_LB(256, 2) void genesis_develop_trace(const GenesisDNA *dna, BodyPhenotyp
 }
 
 // 6. Single-CTA Heavy-First Compact Active Tissue-Layer Worklist (Exact Per-Layer 4-Tier + Dynamic Cursors!)
-KERNEL_LB(256, 1) void genesis_build_worklist(const CreatureState *creatures, TissuePool pool, WorldBuffers wb, u32 pop_n) {
+KERNEL_LB(256, 1) void genesis_build_worklist(const CreatureState *creatures, TissuePool pool, u32 pop_n) {
     u32 tid = tid_x();
     __attribute__((shared)) u32 s_total;
     __attribute__((shared)) u32 s_total_128;
     __attribute__((shared)) u32 s_total_64;
     __attribute__((shared)) u32 s_total_warp;
-    __attribute__((shared)) u32 s_alive;
-    __attribute__((shared)) u32 s_atp_x100;
-    if (tid == 0u) { s_total = 0u; s_total_128 = 0u; s_total_64 = 0u; s_total_warp = 0u; s_alive = 0u; s_atp_x100 = 0u; }
+    if (tid == 0u) { s_total = 0u; s_total_128 = 0u; s_total_64 = 0u; s_total_warp = 0u; }
     sync_block();
 
     // Pass 1: Enqueue Layer 0 (outer body surface: sensors + effectors + highest fan-in) FIRST for LPT work-stealing!
     for (u32 cid = tid; cid < pop_n; cid += 256u) {
         if (creatures[cid].alive != 1u || creatures[cid].num_layers == 0u) continue;
-        atomic_add_gen_u32(&s_alive, 1u);
-        atomic_add_gen_u32(&s_atp_x100, u32(clampf(creatures[cid].atp, 0.0f, 100.0f) * 100.0f));
         u32 sl0 = creatures[cid].layer_slabs[0];
         if (sl0 != INVALID_SLAB && sl0 < pool.max_layers) {
             u32 tier = layer_nact_tier(ld_nc_u16(pool.layer_n_act + sl0));
@@ -294,19 +311,7 @@ KERNEL_LB(256, 1) void genesis_build_worklist(const CreatureState *creatures, Ti
         pool.work_count_64[1] = 0u;
         pool.work_count_warp[0] = min_u32(s_total_warp, pool.max_layers);
         pool.work_count_warp[1] = 0u;
-        if (wb.eco_state) {
-            float alive_f = float(s_alive);
-            float sum_atp = float(s_atp_x100) * 0.01f;
-            float cap_atp = float(pop_n) * 20.0f;
-            if (cap_atp < 1.0f) cap_atp = 1.0f;
-            float occ_frac = sum_atp / cap_atp;
-            float over = (occ_frac > 0.38f) ? (occ_frac - 0.38f) : 0.0f;
-            float pp_scale = clampf(1.00f - 1.10f * over, 0.16f, 1.00f);
-            wb.eco_state[0] = alive_f;
-            wb.eco_state[1] = sum_atp;
-            wb.eco_state[2] = pp_scale;
-            wb.eco_state[3] = occ_frac;
-        }
+
     }
 }
 
@@ -335,6 +340,11 @@ KERNEL_LB(256, 2) void genesis_brain_step(const GenesisDNA *dnas, const BodyPhen
 }
 
 // 8. Embodied 256x256 Physics, Prey Hunting, Pod Cracking, Maturation & Natural Selection!
+KERNEL void genesis_contacts(const BodyPhenotype *bodies, CreatureState *creatures, WorldBuffers wb,
+                             SimCounters *ctr, u32 pop_n) {
+    contact_step(bodies, creatures, wb, ctr, pop_n);
+}
+
 KERNEL void genesis_body_ecology(GenesisDNA *dnas, const BodyPhenotype *bodies, CreatureState *creatures,
                                  u8 *needs_dev, WorldBuffers wb, TissuePool pool, SimCounters *ctr,
                                  u32 pop_n, u32 tick, u32 seed, AblationFlags abl) {

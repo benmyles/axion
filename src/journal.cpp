@@ -21,6 +21,7 @@ extern "C" const char axion_journal_script[];
 namespace axion::journal {
 namespace {
 thread_local Report *active = nullptr;
+thread_local bool metrics = false;
 namespace fs = std::filesystem;
 
 void quoted(std::ostream &out, std::string_view s) {
@@ -205,6 +206,8 @@ int renderer(const fs::path &root, std::vector<std::string> args, const std::str
 
 Report *current() { return active; }
 
+bool metrics_only() { return metrics; }
+
 void checkpoint(const std::string &path, Count checksum, bool saved) {
     if (!active) return;
     for (const auto &file : active->checkpoints)
@@ -227,6 +230,8 @@ int execute(int argc, char **argv, const std::function<int(int, char **)> &comma
         if (std::string_view(argv[i]) == "--journal-dir") {
             if (++i >= argc) throw std::invalid_argument("--journal-dir needs a directory");
             folder = fs::absolute(argv[i]);
+        } else if (std::string_view(argv[i]) == "--metrics-only") {
+            metrics = true;
         } else {
             words.push_back(argv[i]);
         }
@@ -240,6 +245,10 @@ int execute(int argc, char **argv, const std::function<int(int, char **)> &comma
         return renderer(folder, std::vector<std::string>(r.args.begin() + 1, r.args.end()), nullptr);
     if (std::find(r.args.begin(), r.args.end(), "--help") != r.args.end() || r.command == "--help" || r.command == "help")
         return command(n, words.data());
+    if (metrics) {
+        struct Reset { ~Reset() { metrics = false; } } reset;
+        return command(n, words.data());
+    }
     if (const char *archive = std::getenv("AXION_JOURNAL_ARCHIVE_KEY"); archive && *archive) r.archive = archive;
     for (int i = 2; i + 1 < n; ++i)
         if (std::string_view(words[i]) == "--load") r.source = words[i + 1];

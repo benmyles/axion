@@ -20,6 +20,7 @@ struct Report {
     void line(std::string entry);
 };
 Report *current();
+bool metrics_only();
 void checkpoint(const std::string &path, Count checksum, bool saved);
 int execute(int argc, char **argv, const std::function<int(int, char **)> &command);
 #endif

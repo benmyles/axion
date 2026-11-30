@@ -304,6 +304,8 @@ def refresh(root, history, codec, repair=False):
 
 def store(root, data, history, codec):
     b = brief(data)
+    if "receipt" in data:
+        b["receipt"] = data["receipt"]
     identifier = max((x["id"] for x in history), default=0) + 1
     rel = f"runs/{identifier:08d}-genesis"
     b.update(id=identifier, path=rel, date=data.get("recorded_at") or utc(), version=1)
@@ -347,6 +349,16 @@ def queued(root, own=None):
         processed = []
         published = []
         receipts = sorted(root.glob(".receipt-*"), key=lambda p: (p.stat().st_mtime_ns, p.name))
+        if receipts:
+            # Pre-v70 summaries stored the receipt only in the compressed evidence.
+            for entry in history:
+                if "receipt" not in entry:
+                    evidence = root / entry["path"] / "observations.json.gz"
+                    if evidence.is_file():
+                        with gzip.open(evidence, "rt") as file:
+                            entry["receipt"] = json.load(file).get("receipt")
+                        if entry["receipt"]:
+                            known.add(entry["receipt"])
         for path in receipts:
             raw = path.read_bytes()
             stat = path.stat()
