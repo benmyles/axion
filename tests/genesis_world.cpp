@@ -1,4 +1,4 @@
-#include "axion/genesis.hpp"
+#include "axion/genesis_view.hpp"
 #include "life_runtime.hpp"
 
 #include <algorithm>
@@ -443,6 +443,50 @@ void check(Session &s, u32 side, u32 tier, u32 seed, bool print_hashes) {
     check_source_masks(0u, 0u, 311u);
     check_source_masks(16u, 2u, 1067u);
     check_source_masks(16u, 2u, 1747u);
+
+    // Compare an odd-sized crop of the device viewport against host color math.
+    // Vary slopes across both periodic boundaries and use positive and negative sound samples.
+    Function render{};
+    s.bind(render, "genesis_render_ocean");
+    u32 viewport = 53u, noise = 123u;
+    std::vector<float> heights(n);
+    std::vector<u8> materials(n);
+    std::vector<u16> light(n);
+    std::vector<u32> water(n);
+    std::vector<u64> waves(n);
+    for (u32 i = 0; i < n; ++i) {
+        noise = noise * 1664525u + 1013904223u;
+        heights[i] = float(noise & 0xffffu) * (4.0f / 65536.0f);
+        materials[i] = u8(noise % 5u);
+        water[i] = 0x3000u + ((noise >> 12) & 0xfffu);
+        light[i] = u16(0x3000u + ((noise >> 16) & 0xfffu));
+        chem[i] = 0x3b20340039003800ull ^ (u64(noise & 0xfffu) << 32u);
+        waves[i] = 0xb6003b003500b9a0ull ^ (u64(noise & 1023u) << 48u);
+    }
+    auto upload = [&](auto *target, const auto &data) {
+        s.d.check(s.d.upload(DevicePtr(target), data.data(), data.size() * sizeof(*target)), "viewport fixture");
+    };
+    upload(w.terrain, heights); upload(w.material, materials); upload(w.wt, water);
+    upload(w.light, light); upload(w.chem, chem); upload(w.acoust, waves);
+    std::vector<u32> pixels(size_t(viewport) * viewport);
+    Temporary rendered(s.d, pixels.size() * sizeof(u32));
+    void *render_args[]{&w, &rendered.ptr, &viewport};
+    s.d.check(s.d.launch(render, (viewport + 31u) / 32u, (viewport + 7u) / 8u, 1, 32, 8, 1,
+                         0, nullptr, render_args, nullptr), "render fixture");
+    s.d.check(s.d.download(pixels.data(), rendered.ptr, pixels.size() * sizeof(u32)), "rendered pixels");
+    auto sample = [](u64 packed, u32 lane) {
+        u16 bits = u16(packed >> (16u * lane));
+        return float((bits & 0x8000u ? -1.0 : 1.0) * half_value(bits & 0x7fffu));
+    };
+    for (u32 py = 0; py < viewport; ++py) for (u32 px = 0; px < viewport; ++px) {
+        u32 x = px * side / viewport, y = py * side / viewport, i = y * side + x;
+        float dx = heights[y * side + (x + 1) % side] - heights[y * side + (x + side - 1) % side];
+        float dy = heights[((y + 1) % side) * side + x] - heights[((y + side - 1) % side) * side + x];
+        u32 expected = ocean_rgba({heights[i], dx, dy, sample(water[i], 0), materials[i], sample(light[i], 0),
+            sample(chem[i], 1), sample(chem[i], 2), sample(chem[i], 3), sample(waves[i], 0),
+            sample(waves[i], 1), sample(waves[i], 2), sample(waves[i], 3)});
+        require(pixels[py * viewport + px] == expected, "GPU viewport disagrees with host RGBA");
+    }
 
     std::cout << "OK GPU physics: " << count << " kernels, 0 local bytes, relative mineral drift "
               << (end - start) / start << ", relative water drift " << water_drift << '\n';

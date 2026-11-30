@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -45,24 +46,26 @@ char hex_tk(u32 v) {
     return H[v & 15u];
 }
 
-inline u16 host_f32_to_f16(float f) {
-    u32 x = 0u;
-    std::memcpy(&x, &f, 4);
-    u32 sign = (x >> 16) & 0x8000u;
-    i32 exp = i32((x >> 23) & 0xffu) - 127 + 15;
-    u32 mant = x & 0x7fffffu;
-    if (exp <= 0) {
-        if (exp < -10) return u16(sign);
-        mant |= 0x800000u;
-        u32 sh = u32(14 - exp);
-        u32 r = (mant >> sh) + ((mant >> (sh - 1u)) & 1u);
-        return u16(sign | r);
+// Match the GPU's cvt.rn.f16.f32 for host-uploaded stimuli.
+constexpr u16 host_f32_to_f16(float value) {
+    u32 bits = std::bit_cast<u32>(value);
+    u32 sign = (bits >> 16) & 0x8000u, magnitude = bits & 0x7fffffffu;
+    if (magnitude > 0x7f800000u) return 0x7fffu;
+    if (magnitude >= 0x477ff000u) return u16(sign | 0x7c00u); // >= 65520 rounds to infinity
+    if (magnitude < 0x33000000u) return u16(sign);
+    if (magnitude < 0x38800000u) {
+        u32 significand = 0x800000u | (magnitude & 0x7fffffu);
+        u32 shift = 126u - (magnitude >> 23);
+        u32 bias = (1u << (shift - 1u)) - 1u + ((significand >> shift) & 1u);
+        return u16(sign | ((significand + bias) >> shift));
     }
-    if (exp >= 31) return u16(sign | 0x7bffu);
-    u32 r = (mant + 0x00000fffu + ((mant >> 13) & 1u)) >> 13;
-    if (r == 0x400u) { r = 0u; ++exp; if (exp >= 31) return u16(sign | 0x7bffu); }
-    return u16(sign | (u32(exp) << 10) | r);
+    u32 biased = magnitude - 0x38000000u + 0xfffu + ((magnitude >> 13u) & 1u);
+    return u16(sign | (biased >> 13u));
 }
+static_assert(host_f32_to_f16(0x1p-25f) == 0 && host_f32_to_f16(-0x1p-25f) == 0x8000u);
+static_assert(host_f32_to_f16(0x1.8p-24f) == 2 && host_f32_to_f16(0x1.4p-23f) == 2);
+static_assert(host_f32_to_f16(65519.0f) == 0x7bffu && host_f32_to_f16(65520.0f) == 0x7c00u);
+static_assert(host_f32_to_f16(std::numeric_limits<float>::quiet_NaN()) == 0x7fffu);
 
 inline float host_f16_to_f32(u16 h) {
     u32 sign = (u32(h & 0x8000u)) << 16;
@@ -97,7 +100,7 @@ struct GenesisGpu {
     u32 max_layers;
     u32 max_syn_slabs;
 
-    Function fn_snapshot_stripes{}, fn_write_lane{}, fn_world_sources{}, fn_world_init{}, fn_world_step{}, fn_obj_step{}, fn_pop_init{}, fn_build_devlist{}, fn_dev_grow{}, fn_dev_wire{}, fn_dev_finish{}, fn_develop_trace{};
+    Function fn_snapshot_stripes{}, fn_render_ocean{}, fn_write_lane{}, fn_world_sources{}, fn_world_init{}, fn_world_step{}, fn_obj_step{}, fn_pop_init{}, fn_build_devlist{}, fn_dev_grow{}, fn_dev_wire{}, fn_dev_finish{}, fn_develop_trace{};
     Function fn_build_wl{}, fn_brain_step_warp{}, fn_brain_step_64{}, fn_brain_step_128{}, fn_brain_step{}, fn_contacts{}, fn_body_eco{}, fn_check_extinct{};
     Function fn_snn_bench_infer{}, fn_snn_bench_plastic{};
 
@@ -205,6 +208,7 @@ struct GenesisGpu {
           d_wire_list(s.d, size_t(max_layers) * sizeof(u32)),
           d_dev_meta(s.d, 8u * sizeof(u32)) {
         s.bind(fn_snapshot_stripes, "genesis_snapshot_stripes", Image::genesis);
+        s.bind(fn_render_ocean, "genesis_render_ocean", Image::genesis);
         s.bind(fn_world_sources, "genesis_world_sources", Image::genesis);
         s.bind(fn_write_lane, "genesis_write_lane", Image::genesis);
         s.bind(fn_world_init, "genesis_world_init", Image::genesis);
@@ -397,11 +401,12 @@ struct GenesisGpu {
     void upload_light_const(float val) {
         write_lane(DevicePtr(wb.light), 1u, 0u, nullptr, val);
     }
-    void download_light(std::vector<float> &dst) {
-        std::vector<u16> h(world_cells);
-        s.d.check(s.d.download(h.data(), DevicePtr(wb.light), size_t(world_cells) * sizeof(u16)), "dl lgt");
-        dst.resize(world_cells);
-        for (u32 i = 0; i < world_cells; ++i) dst[i] = host_f16_to_f32(h[i]);
+    void download_video_map(Temporary &device_map, std::vector<u32> &pixels) {
+        u32 side = GenesisVideoRecorder::MAP_PX;
+        void *args[]{&wb, &device_map.ptr, &side};
+        s.d.check(s.d.launch(fn_render_ocean, (side + 31u) / 32u, (side + 7u) / 8u, 1, 32, 8, 1,
+                             0, nullptr, args, nullptr), "render video map");
+        s.d.check(s.d.download(pixels.data(), device_map.ptr, pixels.size() * sizeof(u32)), "download video map");
     }
     void zero_acoust_all() {
         s.d.check(s.d.zero(DevicePtr(wb.acoust), 0, size_t(world_cells) * sizeof(u64)), "z ac");
@@ -1317,9 +1322,10 @@ int run_bench(Session &s, u32 pop_n, u32 substeps, u32 repeats, u32 world_size =
     constexpr u32 WBATCH = 64u;
     gpu.step_world(0u, 0u, 1u, 42u);
     std::vector<double> wtimes;
+    // One continuous ocean trajectory. Keep seasonal forcing and wildlife on the same clock.
     for (u32 r = 0; r < repeats; ++r) {
         s.d.check(s.d.record(a, nullptr), "rec wa");
-        for (u32 k = 0; k < WBATCH; ++k) gpu.step_world(k + 1u, 0u, 1u, 42u);
+        for (u32 k = 0; k < WBATCH; ++k) gpu.step_world(r * WBATCH + k + 1u, 0u, 1u, 42u);
         s.d.check(s.d.record(b, nullptr), "rec wb");
         s.d.check(s.d.wait(b), "wait wb");
         float ms = 0.0f;
@@ -1573,7 +1579,7 @@ AssayResult run_heldout_assay(Session &s, const std::vector<GenesisDNA> &seed_dn
 
 int run_evolve(Session &s, u32 pop_n, u32 max_layers, u32 ticks, u32 seed, u32 challenge_tier, bool controls,
                const std::string &load_path, const std::string &save_path,
-               const std::string &video_path = "", const std::string &video_title = "AXION GENESIS V70.3",
+               const std::string &video_path = "", const std::string &video_title = "AXION GENESIS V70.4",
                u32 world_size = WORLD_W, u32 max_syn_slabs = 0u, bool rescue = false, bool stop_on_extinction = false, bool material_budget = false) {
     std::vector<GenesisDNA> loaded_dnas;
     std::vector<CreatureState> ancestors;
@@ -1644,17 +1650,15 @@ int run_evolve(Session &s, u32 pop_n, u32 max_layers, u32 ticks, u32 seed, u32 c
         u32 log_every = std::max(1u, ticks / 20u);
         GenesisVideoRecorder vid;
         u32 vid_every = 0u;
-        std::vector<float> vf_ter, vf_wat, vf_cb, vf_cc, vf_cd, vf_lgt, vf_ap, vf_v0, vf_v1, vf_v2;
-        std::vector<u8> vu_mat;
+        std::optional<Temporary> video_map;
+        std::vector<u32> video_pixels;
         std::vector<WorldObject> v_objs;
         if (emit_visuals && !video_path.empty()) {
             u32 target_frames = std::clamp(ticks / 25u, 160u, 640u); // 10s..40s @ 16fps (strictly <= 60s!)
             vid_every = std::max(1u, ticks / target_frames);
             if (vid.open(video_path, video_title, ticks, pop_n)) {
-                vf_ter.resize(gpu.world_cells); vu_mat.resize(gpu.world_cells); vf_wat.resize(gpu.world_cells);
-                vf_cb.resize(gpu.world_cells); vf_cc.resize(gpu.world_cells); vf_cd.resize(gpu.world_cells);
-                vf_lgt.resize(gpu.world_cells); vf_ap.resize(gpu.world_cells);
-                vf_v0.resize(gpu.world_cells); vf_v1.resize(gpu.world_cells); vf_v2.resize(gpu.world_cells);
+                video_pixels.resize(size_t(GenesisVideoRecorder::MAP_PX) * GenesisVideoRecorder::MAP_PX);
+                video_map.emplace(s.d, video_pixels.size() * sizeof(u32));
                 v_objs.resize(gpu.max_objects);
             }
         }
@@ -1687,12 +1691,7 @@ int run_evolve(Session &s, u32 pop_n, u32 max_layers, u32 ticks, u32 seed, u32 c
                 auto ps = summarize_pop(out_dnas, out_crs, out_bps);
                 auto ctr = gpu.read_counters();
                 if (do_vid) {
-                    s.d.check(s.d.download(vf_ter.data(), DevicePtr(gpu.wb.terrain), gpu.world_cells * sizeof(float)), "vid ter");
-                    s.d.check(s.d.download(vu_mat.data(), DevicePtr(gpu.wb.material), gpu.world_cells), "vid mat");
-                    gpu.download_water(vf_wat);
-                    gpu.download_chem_bcd(vf_cb, vf_cc, &vf_cd);
-                    gpu.download_light(vf_lgt);
-                    gpu.download_acoust(vf_ap, vf_v0, vf_v1, vf_v2);
+                    gpu.download_video_map(*video_map, video_pixels);
                     s.d.check(s.d.download(v_objs.data(), DevicePtr(gpu.wb.objects), gpu.max_objects * sizeof(WorldObject)), "vid obj");
                     GenesisVideoRecorder::TelemetryPoint tp{};
                     tp.tick = t + 1u; tp.alive = ps.alive; tp.species = ps.species; tp.max_gen = ps.max_gen;
@@ -1701,10 +1700,8 @@ int run_evolve(Session &s, u32 pop_n, u32 max_layers, u32 ticks, u32 seed, u32 c
                     tp.vocal = ctr.total_vocal; tp.replies = ctr.total_vocal_replies; tp.mimics = ctr.total_vocal_mimics;
                     tp.shelters = ctr.total_shelter_nights; tp.tempered = ctr.total_tempered_tools;
                     tp.rewires = ctr.total_rewires; tp.edits = ctr.total_edits;
-                    vid.push_frame(t + 1u, gpu.world_w, gpu.world_h, vf_ter.data(), vu_mat.data(), vf_wat.data(),
-                                   vf_cb.data(), vf_cc.data(), vf_cd.data(), vf_lgt.data(),
-                                   vf_ap.data(), vf_v0.data(), vf_v1.data(), vf_v2.data(),
-                                   v_objs.data(), gpu.max_objects, out_crs.data(), out_bps.data(), pop_n, ps.best_idx, tp);
+                    vid.push_frame(t + 1u, gpu.world_w, video_pixels.data(), v_objs.data(), gpu.max_objects,
+                                   out_crs.data(), out_bps.data(), pop_n, ps.best_idx, tp);
                 }
                 if (do_log) {
                     std::cout << "genesis_tick=" << (t + 1u) << "  arm=" << arm_name
@@ -1771,7 +1768,7 @@ int run_evolve(Session &s, u32 pop_n, u32 max_layers, u32 ticks, u32 seed, u32 c
     double vocal_mi = compute_vocal_mi(sel_ctr);
     double mean_neural = sel_ps.mean_organs[TK_NEU_EXC] + sel_ps.mean_organs[TK_NEU_PV] +
                          sel_ps.mean_organs[TK_NEU_SST] + sel_ps.mean_organs[TK_NEU_MOD];
-    std::cout << "genesis_summary=complete  release=v70.3  device=\"" << s.name << "\"  world=" << world_size
+    std::cout << "genesis_summary=complete  release=v70.4  device=\"" << s.name << "\"  world=" << world_size
               << "  pop=" << pop_n << "  ticks=" << selected_ticks << "  requested_ticks=" << ticks
               << "  challenge=" << challenge_tier << "  wall_ms=" << std::fixed << std::setprecision(1) << sel_ms
               << "  ticks/s=" << std::setprecision(1) << ticks_s
@@ -5259,7 +5256,7 @@ int run_converse(Session &s, const std::string &load_path, const std::string &sc
 
 int command(int argc, char **argv) {
     if (argc < 3 || std::string_view(argv[2]) == "--help") {
-        std::cout << R"(Axion Genesis v70.3  |  Blackwell SM 12.0 Pure-Emergence Embodied Artificial Life
+        std::cout << R"(Axion Genesis v70.4  |  Blackwell SM 12.0 Pure-Emergence Embodied Artificial Life
 
   ./axion genesis bench    [--pop N] [--substeps S] [--repeats R] [--world 256|512|1024]
   ./axion genesis evolve   [--pop N] [--max-areas L] [--max-syn-slabs S] [--world 256|512|1024] [--ticks T] [--seed S] [--challenge 0|1|2] [--controls] [--rescue] [--stop-on-extinction] [--material-budget] [--load FILE] [--save FILE] [--video FILE] [--video-title TITLE]
@@ -5306,7 +5303,7 @@ objects on zero-spill 4 B/synapse Blackwell v4.u32 slabs) in a 256x256 / 512x512
     if (sub == "evolve") {
         u32 pop_n = 512, max_layers = 0, max_syn_slabs = 0, world_size = WORLD_W, ticks = 2000, seed = 42, challenge = 1;
         bool controls = false, rescue = false, stop_on_extinction = false, material_budget = false;
-        std::string load_path, save_path, video_path, video_title = "AXION GENESIS V70.3";
+        std::string load_path, save_path, video_path, video_title = "AXION GENESIS V70.4";
         for (int i = 3; i < argc; ++i) {
             std::string_view f = argv[i];
             if (f == "--controls") { controls = true; continue; }

@@ -198,54 +198,66 @@ AX_FN void world_sources(WorldBuffers wb, u32 tick, u32 shift_chem, u32 seed) {
 }
 
 // ---------------------------------------------------------------------------
-// Each warp reads an aligned row segment. Four edge strips complete the five-point stencil.
-// ---------------------------------------------------------------------------
+// Copy whole aligned row segments from global memory into the stencil tile.
+template<u32 Bytes>
+AX_FN void stage_ocean_chunk(void *tile, const void *field) {
+    u32 shared_address;
+    asm("{ .reg .u64 s; cvta.to.shared.u64 s, %1; cvt.u32.u64 %0, s; }" : "=r"(shared_address) : "l"(tile));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], %2;" ::
+                 "r"(shared_address), "l"(field), "n"(Bytes) : "memory");
+}
+
 AX_FN void world_step_tile(WorldBuffers wb, u32 tick) {
     u32 W = wb.w, H = wb.h, MX = wb.mask_x, MY = wb.mask_y, SY = wb.shift_y;
     u32 challenge_tier = wb.challenge_tier;
     i32 HW = i32(W >> 1), HH = i32(H >> 1);
-    u32 lx = tid_x();
-    u32 ly = tid_y();
-    u32 gx = (cta_x() * OCEAN_TILE_W + lx) & MX;
-    u32 gy = (cta_y() * OCEAN_TILE_H + ly) & MY;
+    u32 lx = tid_x(), ly = tid_y(), flat = ly * OCEAN_TILE_W + lx;
+    u32 x0 = cta_x() * OCEAN_TILE_W, y0 = cta_y() * OCEAN_TILE_H;
+    u32 gx = x0 + lx, gy = y0 + ly, idx = (gy << SY) | gx;
 
-    __attribute__((shared)) u32 s_wt[OCEAN_TILE_H + 2][OCEAN_TILE_W + 2];  // Packed 2x fp16 [water, temp]
-    __attribute__((shared)) u32 s_flow[OCEAN_TILE_H + 2][OCEAN_TILE_W + 2];
-    __attribute__((shared)) u64 s_ch[OCEAN_TILE_H + 2][OCEAN_TILE_W + 2];  // Packed 4x fp16 [chem_a, chem_b, chem_c, chem_d]
-    __attribute__((shared)) u64 s_ac[OCEAN_TILE_H + 2][OCEAN_TILE_W + 2];  // Packed 4x fp16 [p, v0, v1, v2]
-    __attribute__((shared)) float s_ter[OCEAN_TILE_H + 2][OCEAN_TILE_W + 2];
-    __attribute__((shared)) u8 s_mat[OCEAN_TILE_H + 2][OCEAN_TILE_W + 2];
-    u32 flat = ly * OCEAN_TILE_W + lx;
+    constexpr u32 pad = 4u, pitch = OCEAN_TILE_W + 2u * pad, rows = OCEAN_TILE_H + 2u;
+    alignas(16) __attribute__((shared)) u32 s_wt[rows][pitch], s_flow[rows][pitch];
+    alignas(16) __attribute__((shared)) u64 s_ch[rows][pitch], s_ac[rows][pitch];
+    alignas(16) __attribute__((shared)) float s_ter[rows][pitch];
+    alignas(16) __attribute__((shared)) u8 s_mat[rows][pitch];
+
+    // The first and last rows are the y halo. Pad the x halo to align each
+    // four-cell copy of a 32-bit field and each two-cell copy of a 64-bit field.
+    auto source = [&](u32 row, u32 col) { return (((y0 + row - 1u) & MY) << SY) | (x0 + col); };
+    for (u32 k = flat; k < rows * (OCEAN_TILE_W / 4u); k += OCEAN_TILE_W * OCEAN_TILE_H) {
+        u32 row = k / (OCEAN_TILE_W / 4u), col = (k % (OCEAN_TILE_W / 4u)) * 4u;
+        u32 i = source(row, col);
+        stage_ocean_chunk<16>(&s_ter[row][pad + col], wb.terrain + i);
+        stage_ocean_chunk<16>(&s_wt[row][pad + col], wb.wt + i);
+        stage_ocean_chunk<16>(&s_flow[row][pad + col], wb.flow + i);
+        stage_ocean_chunk<4>(&s_mat[row][pad + col], wb.material + i);
+    }
+    for (u32 k = flat; k < rows * (OCEAN_TILE_W / 2u); k += OCEAN_TILE_W * OCEAN_TILE_H) {
+        u32 row = k / (OCEAN_TILE_W / 2u), col = (k % (OCEAN_TILE_W / 2u)) * 2u;
+        u32 i = source(row, col);
+        stage_ocean_chunk<16>(&s_ch[row][pad + col], wb.chem + i);
+        stage_ocean_chunk<16>(&s_ac[row][pad + col], wb.acoust + i);
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    if (flat < 2u * OCEAN_TILE_H) {
+        bool right = flat >= OCEAN_TILE_H;
+        u32 row = flat % OCEAN_TILE_H, col = right ? pad + OCEAN_TILE_W : pad - 1u;
+        u32 x = right ? x0 + OCEAN_TILE_W : x0 - 1u;
+        u32 i = ((y0 + row) << SY) | (x & MX);
+        s_ter[row + 1u][col] = ld_nc_f32(wb.terrain + i);
+        s_wt[row + 1u][col] = ld_nc_u32(wb.wt + i);
+        s_flow[row + 1u][col] = ld_nc_u32(wb.flow + i);
+        s_mat[row + 1u][col] = ld_nc_u8(wb.material + i);
+        s_ch[row + 1u][col] = ld_nc_u64(wb.chem + i);
+        s_ac[row + 1u][col] = ld_nc_u64(wb.acoust + i);
+    }
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    sync_block();
+
+    u32 sx = lx + pad, sy = ly + 1u;
     u32 bloom_phase = bloom_phase_at(wb, gx, gy);
     u32 source_tile = (gy >> 4) * (W >> 4) + (gx >> 4);
     const u32 *source_mask = wb.source_masks + source_tile * 5u;
-    auto load_cell = [&](u32 sx, u32 sy, u32 wx, u32 wy) __attribute__((always_inline)) {
-        u32 widx = ((wy & MY) << SY) | (wx & MX);
-        s_ter[sy][sx] = ld_nc_f32(wb.terrain + widx);
-        s_wt[sy][sx] = ld_nc_u32(wb.wt + widx);
-        s_flow[sy][sx] = ld_nc_u32(wb.flow + widx);
-        s_ch[sy][sx] = ld_nc_u64(wb.chem + widx);
-        s_ac[sy][sx] = ld_nc_u64(wb.acoust + widx);
-        s_mat[sy][sx] = ld_nc_u8(wb.material + widx);
-    };
-    load_cell(lx + 1u, ly + 1u, gx, gy);
-    if (flat < 2u * OCEAN_TILE_W) {
-        bool bottom = flat >= OCEAN_TILE_W;
-        u32 col = flat % OCEAN_TILE_W;
-        load_cell(col + 1u, bottom ? OCEAN_TILE_H + 1u : 0u, cta_x() * OCEAN_TILE_W + col,
-                  bottom ? (cta_y() + 1u) * OCEAN_TILE_H : cta_y() * OCEAN_TILE_H - 1u);
-    }
-    if (flat < 2u * OCEAN_TILE_H) {
-        bool right = flat >= OCEAN_TILE_H;
-        u32 row = flat % OCEAN_TILE_H;
-        load_cell(right ? OCEAN_TILE_W + 1u : 0u, row + 1u,
-                  right ? (cta_x() + 1u) * OCEAN_TILE_W : cta_x() * OCEAN_TILE_W - 1u, cta_y() * OCEAN_TILE_H + row);
-    }
-    sync_block();
-
-    u32 sx = lx + 1u;
-    u32 sy = ly + 1u;
-    u32 idx = (gy << SY) | gx;
     u8 mat = s_mat[sy][sx];
     float ter = s_ter[sy][sx];
     float w = 0.0f, tc = 0.0f;
@@ -272,8 +284,10 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick) {
     float HD = s_ter[sy + 1u][sx] + wD_h;
     float dHdx = 0.5f * (HR - HL);
     float dHdy = 0.5f * (HD - HU);
-    float gx_rad = float(gx) * (6.2831853f / float(W));
-    float gy_rad = float(gy) * (6.2831853f / float(H));
+    // Supported oceans are square powers of two. Scaling the exponent gives exactly 2*pi/width.
+    float radians_per_tile = __builtin_bit_cast(float, __builtin_bit_cast(u32, 6.2831853f) - (SY << 23u));
+    float gx_rad = float(gx) * radians_per_tile;
+    float gy_rad = float(gy) * radians_per_tile;
     float gyre_x = (w > 0.55f && !is_wall) ? (fast_sin(gy_rad * 2.0f) * wb.sources->tidal_scale) : 0.0f;
     float gyre_y = (w > 0.55f && !is_wall) ? (fast_cos(gx_rad * 2.0f) * wb.sources->tidal_scale) : 0.0f;
     float vx_old = 0.0f, vy_old = 0.0f;
@@ -375,6 +389,11 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick) {
     // 256x256..1024x1024 Multi-Biome Archipelago Ecology (True Closed-Mass Mineral -> Nutrient Cycle!):
     float weathering = mat == MAT_ORE && ca < 1.35f ? 0.032f : (mat == MAT_VENT && ca < 1.10f ? 0.015f : 0.0f);
 
+    auto distance_squared = [&](u32 location) {
+        i32 dx = i32((gx - (location & 1023u) + u32(HW)) & MX) - HW;
+        i32 dy = i32((gy - ((location >> 10u) & 1023u) + u32(HH)) & MY) - HH;
+        return dx * dx + dy * dy;
+    };
     bool in_reef = false;
     bool in_decoy = false;
     bool in_warm_reef = false;
@@ -386,10 +405,7 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick) {
     for (u32 word = 0; word < 4u; ++word) {
         for (u32 mask = source_mask[word]; mask; mask &= mask - 1u) {
             u32 pk = wb.sources->reefs[word * 32u + u32(__builtin_ctz(mask))];
-            i32 dx = i32(gx) - i32(pk & 1023u); if (dx > HW) dx -= i32(W); if (dx < -HW) dx += i32(W);
-            i32 dy = i32(gy) - i32((pk >> 10) & 1023u); if (dy > HH) dy -= i32(H); if (dy < -HH) dy += i32(H);
-            i32 d2 = dx * dx + dy * dy;
-            if (d2 <= reef_d2) {
+            if (distance_squared(pk) <= reef_d2) {
                 u32 fl = pk >> 20;
                 if (fl & 1u) reef_beacon = true;
                 if (fl & 2u) reef_ripe = true;
@@ -458,9 +474,7 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick) {
         u32 spk = wb.sources->storms[u32(__builtin_ctz(mask))];
         if (spk == 0u) continue;
         u32 smode = spk >> 20;
-        i32 dx = i32(gx) - i32(spk & 1023u); if (dx > HW) dx -= i32(W); if (dx < -HW) dx += i32(W);
-        i32 dy = i32(gy) - i32((spk >> 10) & 1023u); if (dy > HH) dy -= i32(H); if (dy < -HH) dy += i32(H);
-        i32 d2 = dx * dx + dy * dy;
+        i32 d2 = distance_squared(spk);
         if (smode == 1u && d2 <= 180) {
             storm_acoust = 3.80f;
         } else if (smode == 2u && d2 <= 1220 && !is_wall) {
@@ -504,42 +518,48 @@ AX_FN void world_step_tile(WorldBuffers wb, u32 tick) {
     wb.sediment[idx] = bed > 0.0f ? bed : 0.0f;
 
     // 6. Pure Physical 2D Damped Acoustic Wave Equations (4 Packed fp16 Wavefields: p, v0, v1, v2 — ZERO Semantic Scripts!)
-    u64 ac_next = 0ull;
-    if (!is_wall) {
-        bool wL = (s_ter[sy][sx - 1u] > 3.6f || s_mat[sy][sx - 1u] == MAT_POLYMER);
-        bool wR = (s_ter[sy][sx + 1u] > 3.6f || s_mat[sy][sx + 1u] == MAT_POLYMER);
-        bool wU = (s_ter[sy - 1u][sx] > 3.6f || s_mat[sy - 1u][sx] == MAT_POLYMER);
-        bool wD = (s_ter[sy + 1u][sx] > 3.6f || s_mat[sy + 1u][sx] == MAT_POLYMER);
-        u64 ac_c = s_ac[sy][sx];
-        u64 ac_p = ld_nc_u64(wb.acoust_prev + idx);
-        auto step_band = [&](u32 lane, float c1, float c2, float cl, float src_add, float &c0_out) __attribute__((always_inline)) -> float {
-            float c0 = h4_lane(ac_c, lane);
-            c0_out = c0;
-            float cp = h4_lane(ac_p, lane);
-            float lap = (wL ? c0 : h4_lane(s_ac[sy][sx - 1u], lane)) +
-                        (wR ? c0 : h4_lane(s_ac[sy][sx + 1u], lane)) +
-                        (wU ? c0 : h4_lane(s_ac[sy - 1u][sx], lane)) +
-                        (wD ? c0 : h4_lane(s_ac[sy + 1u][sx], lane)) - 4.0f * c0;
-            return clampf((c1 * c0 - c2 * cp) + cl * lap + src_add, -2.5f, 2.5f);
-        };
-        // Thorp/Stokes frequency-dependent SOFAR ocean wave propagation (alpha ~ f^2) + shallow-water benthic friction!
-        // Deep water (w>=0.85) preserves long-range SOFAR acoustics (~35-45t); shallow sunlit shoals (w<0.85) damp
-        // acoustic waves via bottom friction so vision (sunlit shoals) & acoustics (deep/dark) fill distinct niches!
-        float sd = (w < 0.85f) ? clampf((0.85f - w) * 0.22f, 0.0f, 0.14f) : 0.0f;
-        float ap0, av00, av10, av20;
-        float ap_next  = step_band(0u, 1.930f - sd, 0.942f - sd, 0.38f, storm_acoust + tri_precursor_p, ap0);
-        float av0_next = step_band(1u, 1.976f - sd, 0.980f - sd, 0.44f, 0.0f, av00);
-        float av1_next = step_band(2u, 1.922f - sd, 0.934f - sd, 0.36f, 0.0f, av10);
-        float av2_next = step_band(3u, 1.958f - sd, 0.964f - sd, 0.40f, 0.0f, av20);
-        if (wL || wR || wU || wD) {
-            // Pure wavelength-dependent wall scattering: short-wave v1 & mid-wave v2 reflect off cliffs/walls into pressure p!
-            if (fabsf_dev(av10) > 0.06f) ap_next = clampf(ap_next + av10 * 0.48f, -2.5f, 2.5f);
-            if (fabsf_dev(av20) > 0.08f) ap_next = clampf(ap_next + av20 * 0.30f, -2.5f, 2.5f);
-        }
-        ac_next = pack_h4(ap_next, av0_next, av1_next, av2_next);
-    }
-    wb.acoust_prev[idx] = ac_next;
     wb.tile_obj_id_next[idx] = 0u;
+    if (is_wall) {
+        wb.acoust_prev[idx] = 0ull;
+        return;
+    }
+    bool wL = (s_ter[sy][sx - 1u] > 3.6f || s_mat[sy][sx - 1u] == MAT_POLYMER);
+    bool wR = (s_ter[sy][sx + 1u] > 3.6f || s_mat[sy][sx + 1u] == MAT_POLYMER);
+    bool wU = (s_ter[sy - 1u][sx] > 3.6f || s_mat[sy - 1u][sx] == MAT_POLYMER);
+    bool wD = (s_ter[sy + 1u][sx] > 3.6f || s_mat[sy + 1u][sx] == MAT_POLYMER);
+    u64 ac_c = s_ac[sy][sx];
+    u64 ac_p = ld_nc_u64(wb.acoust_prev + idx);
+    u64 ac_L = wL ? ac_c : s_ac[sy][sx - 1u];
+    u64 ac_R = wR ? ac_c : s_ac[sy][sx + 1u];
+    u64 ac_U = wU ? ac_c : s_ac[sy - 1u][sx];
+    u64 ac_D = wD ? ac_c : s_ac[sy + 1u][sx];
+    // A silent neighborhood with a zero previous sample stays silent, including after a buffer swap.
+    if (!(ac_c | ac_p | ac_L | ac_R | ac_U | ac_D) && storm_acoust == 0.0f && tri_precursor_p == 0.0f) return;
+    auto step_band = [&](u32 lane, float c1, float c2, float cl, float src_add, float &c0_out) __attribute__((always_inline)) -> float {
+        float c0 = h4_lane(ac_c, lane);
+        c0_out = c0;
+        float cp = h4_lane(ac_p, lane);
+        float lap = h4_lane(ac_L, lane) +
+                    h4_lane(ac_R, lane) +
+                    h4_lane(ac_U, lane) +
+                    h4_lane(ac_D, lane) - 4.0f * c0;
+        return clampf((c1 * c0 - c2 * cp) + cl * lap + src_add, -2.5f, 2.5f);
+    };
+    // Thorp/Stokes frequency-dependent SOFAR ocean wave propagation (alpha ~ f^2) + shallow-water benthic friction!
+    // Deep water (w>=0.85) preserves long-range SOFAR acoustics (~35-45t); shallow sunlit shoals (w<0.85) damp
+    // acoustic waves via bottom friction so vision (sunlit shoals) & acoustics (deep/dark) fill distinct niches!
+    float sd = (w < 0.85f) ? clampf((0.85f - w) * 0.22f, 0.0f, 0.14f) : 0.0f;
+    float ap0, av00, av10, av20;
+    float ap_next  = step_band(0u, 1.930f - sd, 0.942f - sd, 0.38f, storm_acoust + tri_precursor_p, ap0);
+    float av0_next = step_band(1u, 1.976f - sd, 0.980f - sd, 0.44f, 0.0f, av00);
+    float av1_next = step_band(2u, 1.922f - sd, 0.934f - sd, 0.36f, 0.0f, av10);
+    float av2_next = step_band(3u, 1.958f - sd, 0.964f - sd, 0.40f, 0.0f, av20);
+    if (wL || wR || wU || wD) {
+        // Pure wavelength-dependent wall scattering: short-wave v1 & mid-wave v2 reflect off cliffs/walls into pressure p!
+        if (fabsf_dev(av10) > 0.06f) ap_next = clampf(ap_next + av10 * 0.48f, -2.5f, 2.5f);
+        if (fabsf_dev(av20) > 0.08f) ap_next = clampf(ap_next + av20 * 0.30f, -2.5f, 2.5f);
+    }
+    wb.acoust_prev[idx] = pack_h4(ap_next, av0_next, av1_next, av2_next);
 }
 
 // ---------------------------------------------------------------------------

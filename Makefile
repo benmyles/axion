@@ -32,7 +32,7 @@ $(BUILD)/%.o: src/%.cpp Makefile
 	@mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(HOSTFLAGS) -MMD -MP -MF $(@:.o=.d) -MQ $@ -c $< -o $@
 
-$(BUILD)/$(CUDA_ARCH)/genesis.ptx: src/genesis.cu src/genesis_dna.cuh src/genesis_world.cuh src/genesis_brain.cuh include/axion/genesis.hpp include/axion/model.hpp
+$(BUILD)/$(CUDA_ARCH)/genesis.ptx: src/genesis.cu src/genesis_dna.cuh src/genesis_world.cuh src/genesis_brain.cuh include/axion/genesis.hpp include/axion/genesis_view.hpp include/axion/model.hpp
 	@mkdir -p $(@D)
 	$(CUDA_CLANG) -std=c++20 -O3 -fno-verbose-asm $(CPPFLAGS) --cuda-device-only --cuda-gpu-arch=$(CUDA_ARCH) -nocudainc -nocudalib -S $< -o $@
 
@@ -51,7 +51,7 @@ $(BUILD)/$(CUDA_ARCH)/module-$(NATIVE).o: src/module.S $(IMAGES)
 	$(CXX) -DAX_NATIVE=$(NATIVE) -Wa,-I,$(@D) -c $< -o $@
 
 test: test-genesis
-$(BUILD)/genesis-world-test: tests/genesis_world.cpp src/life_runtime.hpp src/cuda_driver.hpp include/axion/genesis.hpp include/axion/model.hpp $(BUILD)/$(CUDA_ARCH)/module-$(NATIVE).o
+$(BUILD)/genesis-world-test: tests/genesis_world.cpp src/life_runtime.hpp src/cuda_driver.hpp include/axion/genesis.hpp include/axion/genesis_view.hpp include/axion/model.hpp $(BUILD)/$(CUDA_ARCH)/module-$(NATIVE).o
 	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(HOSTFLAGS) $< $(BUILD)/$(CUDA_ARCH)/module-$(NATIVE).o $(LDFLAGS) $(LDLIBS) -o $@
 
 test-genesis: axion $(BUILD)/genesis-world-test

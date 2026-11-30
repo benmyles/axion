@@ -114,7 +114,9 @@ AX_FN float f16_to_f32(u16 h) {
     return x;
 }
 AX_FN u32 pack_h2(float a, float b) {
-    return u32(f32_to_f16(a)) | (u32(f32_to_f16(b)) << 16);
+    u32 packed;
+    asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(packed) : "f"(a), "f"(b));
+    return packed;
 }
 AX_FN void unpack_h2(u32 v, float &a, float &b) {
     a = f16_to_f32(u16(v & 0xffffu));

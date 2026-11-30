@@ -1,5 +1,5 @@
 #pragma once
-#include "axion/genesis.hpp"
+#include "axion/genesis_view.hpp"
 #include "axion/pending_output.hpp"
 #include <cerrno>
 #include <optional>
@@ -19,15 +19,13 @@ namespace axion::genesis {
 
 // ---------------------------------------------------------------------------
 // Zero-Dependency Dark-Observatory 1280x768 C++ MP4 Evolution Animator
-// Pipes native 256x256 GPU world + acoustic ripples + objects + creatures +
-// live champion body/cortex + animated telemetry curves directly into
-// hardware AV1 NVENC, at most 60 seconds.
+// Draws the ocean map, physical objects, organisms and telemetry for the AV1 encoder.
 // ---------------------------------------------------------------------------
 class GenesisVideoRecorder {
   public:
     static constexpr u32 VID_W = 1280u;
     static constexpr u32 VID_H = 768u;
-    static constexpr u32 MAP_PX = 768u; // 256x256 world @ 3x3 px/tile!
+    static constexpr u32 MAP_PX = 768u;
     static constexpr u32 HUD_X = 768u;
     static constexpr u32 HUD_W = VID_W - HUD_X; // 512px Observatory HUD
     static constexpr u32 FPS = 16u;
@@ -114,14 +112,8 @@ class GenesisVideoRecorder {
                     const CreatureState *crs, const BodyPhenotype *bps, u32 pop_n,
                     u32 best_idx, const TelemetryPoint &tp) {
         if (!is_open() || frames_written_ >= MAX_FRAMES) return;
-        hist_.push_back(tp);
-
-        // 1. Fill Observatory Dark Background (#081013)
-        fill_rect(0, 0, VID_W, VID_H, 8, 16, 19);
-
-        // 2. Render Runtime-Scalable (256x256 / 512x512 / 1024x1024) GPU World into 768x768 Viewport!
+        // Host-field entry point for callers that already hold unpacked samples.
         u32 wm = world_w - 1u, hm = world_h - 1u;
-        float map_scale = float(MAP_PX) / float(world_w);
         for (u32 py = 0; py < MAP_PX; ++py) {
             u32 y = (py * world_h) / MAP_PX;
             u32 ym = (y + world_h - 1u) & hm;
@@ -135,71 +127,31 @@ class GenesisVideoRecorder {
                 float h = terrain[idx];
                 float dx = terrain[y * world_w + xp] - terrain[y * world_w + xm];
                 float dy = terrain[yp * world_w + x] - terrain[ym * world_w + x];
-                float shade = std::clamp(0.86f - 0.30f * dx - 0.30f * dy, 0.45f, 1.32f);
-
-                float w = water[idx];
-                u8 mat = material[idx];
-                float r = 0.0f, g = 0.0f, b = 0.0f;
-                if (w > 0.25f) {
-                    float d = std::clamp(w * 0.65f, 0.0f, 1.0f);
-                    r = 12.0f + (1.0f - d) * 14.0f;
-                    g = 34.0f + (1.0f - d) * 26.0f;
-                    b = 48.0f + (1.0f - d) * 30.0f;
-                } else {
-                    float elev = std::clamp(h * 0.28f, 0.0f, 1.0f);
-                    r = 26.0f + elev * 52.0f;
-                    g = 34.0f + elev * 48.0f;
-                    b = 34.0f + elev * 42.0f;
-                }
-                if (mat == MAT_ORE) { r = 68.0f; g = 74.0f; b = 88.0f; }
-                else if (mat == MAT_VENT) { r = 235.0f; g = 102.0f; b = 38.0f; }
-                else if (mat == MAT_POLYMER) { r = 162.0f; g = 96.0f; b = 228.0f; }
-                else if (mat == MAT_CATALYST) { r = 46.0f; g = 148.0f; b = 146.0f; }
-
-                // Circadian & polar night lighting modulation (keeps dark ocean legible while clearly showing night!)
-                float l = std::clamp(light[idx], 0.05f, 2.0f);
-                float lum = 0.42f + 0.58f * std::clamp(l, 0.0f, 1.35f);
-                r *= shade * lum;
-                g *= shade * lum;
-                b *= shade * lum;
-
-                // Reef bloom (chem_b + chem_c) & toxic storm clouds (chem_d)
-                float cb = std::clamp(chem_b[idx], 0.0f, 1.5f);
-                float cc = std::clamp(chem_c[idx], 0.0f, 1.5f);
-                float cd = std::clamp(chem_d[idx], 0.0f, 1.5f);
-                if (cb > 0.08f || cc > 0.05f) {
-                    float nf = std::clamp(cb * 0.42f + cc * 0.95f, 0.0f, 1.0f);
-                    r += nf * 42.0f;
-                    g += nf * 145.0f;
-                    b += nf * 92.0f;
-                }
-                if (cd > 0.06f) {
-                    float tf = std::clamp(cd * 0.85f, 0.0f, 1.0f);
-                    r += tf * 140.0f;
-                    g -= tf * 18.0f;
-                    b += tf * 48.0f;
-                }
-                if (l > 1.10f) {
-                    float glow = std::clamp((l - 1.10f) * 0.8f, 0.0f, 0.7f);
-                    r += glow * 95.0f; g += glow * 85.0f; b += glow * 35.0f;
-                }
-
-                // Live 4-Band Propagating Acoustic Wavefield Ripples!
-                float ap = std::fabs(ac_p[idx]);
-                float v0 = std::fabs(ac_v0[idx]);
-                float v1 = std::fabs(ac_v1[idx]);
-                float v2 = std::fabs(ac_v2[idx]);
-                if (ap > 0.06f) { float k = std::min(1.0f, ap * 0.75f); r += k * 75.0f; g += k * 105.0f; b += k * 140.0f; }
-                if (v0 > 0.05f) { float k = std::min(1.0f, v0 * 1.10f); g += k * 125.0f; b += k * 85.0f; }
-                if (v1 > 0.05f) { float k = std::min(1.0f, v1 * 1.15f); r += k * 140.0f; g += k * 110.0f; b += k * 25.0f; }
-                if (v2 > 0.05f) { float k = std::min(1.0f, v2 * 1.15f); r += k * 115.0f; g += k * 55.0f; b += k * 155.0f; }
-
-                row[px * 4u + 0u] = u8(std::clamp(int(r), 0, 255));
-                row[px * 4u + 1u] = u8(std::clamp(int(g), 0, 255));
-                row[px * 4u + 2u] = u8(std::clamp(int(b), 0, 255));
-                row[px * 4u + 3u] = 255;
+                u32 rgba = ocean_rgba({h, dx, dy, water[idx], material[idx], light[idx], chem_b[idx], chem_c[idx],
+                                       chem_d[idx], ac_p[idx], ac_v0[idx], ac_v1[idx], ac_v2[idx]});
+                std::memcpy(row + px * 4u, &rgba, sizeof(rgba));
             }
         }
+
+        finish_frame(tick, world_w, objects, max_objects, crs, bps, pop_n, best_idx, tp);
+    }
+
+    void push_frame(u32 tick, u32 world_w, const u32 *map, const WorldObject *objects, u32 max_objects,
+                    const CreatureState *crs, const BodyPhenotype *bps, u32 pop_n,
+                    u32 best_idx, const TelemetryPoint &tp) {
+        if (!is_open() || frames_written_ >= MAX_FRAMES) return;
+        for (u32 y = 0; y < MAP_PX; ++y)
+            std::memcpy(frame_.data() + size_t(y) * VID_W * 4u, map + size_t(y) * MAP_PX, MAP_PX * 4u);
+        finish_frame(tick, world_w, objects, max_objects, crs, bps, pop_n, best_idx, tp);
+    }
+
+  private:
+    void finish_frame(u32 tick, u32 world_w, const WorldObject *objects, u32 max_objects,
+                      const CreatureState *crs, const BodyPhenotype *bps, u32 pop_n,
+                      u32 best_idx, const TelemetryPoint &tp) {
+        hist_.push_back(tp);
+        fill_rect(HUD_X, 0, VID_W - HUD_X, VID_H, 8, 16, 19);
+        float map_scale = float(MAP_PX) / float(world_w);
 
         // 3. Draw Persistent Physical Objects on Planet (Prey, Pods, Mega-Pods, Stones, Apex)
         if (objects) {
@@ -280,7 +232,6 @@ class GenesisVideoRecorder {
         ++frames_written_;
     }
 
-  private:
     bool finish_encoder() noexcept {
         if (input_ >= 0) ::close(input_);
         input_ = -1;

@@ -1,3 +1,4 @@
+#include "axion/genesis_view.hpp"
 #include "genesis_brain.cuh"
 
 using axion::mix;
@@ -22,6 +23,21 @@ KERNEL void genesis_snapshot_stripes(TissuePool pool, u32 slab, u32 count, SynQu
 KERNEL void genesis_write_lane(u16 *dst, u32 stride, u32 count, const float *src, float value) {
     u32 i = cta_x() * ntid_x() + tid_x();
     if (i < count) dst[i * stride] = f32_to_f16(src ? src[i] : value);
+}
+
+// Sample the packed simulation fields at the recorder's output resolution.
+KERNEL void genesis_render_ocean(WorldBuffers wb, u32 *pixels, u32 side) {
+    u32 px = cta_x() * ntid_x() + tid_x(), py = cta_y() * ntid_y() + tid_y();
+    if (px >= side || py >= side) return;
+    u32 x = (px * wb.w) / side, y = (py * wb.h) / side;
+    u32 row = y << wb.shift_y, idx = row | x;
+    float dx = wb.terrain[row | ((x + 1u) & wb.mask_x)] - wb.terrain[row | ((x - 1u) & wb.mask_x)];
+    float dy = wb.terrain[(((y + 1u) & wb.mask_y) << wb.shift_y) | x] -
+               wb.terrain[(((y - 1u) & wb.mask_y) << wb.shift_y) | x];
+    u64 chemical = wb.chem[idx], acoustic = wb.acoust[idx];
+    pixels[py * side + px] = ocean_rgba({wb.terrain[idx], dx, dy, ld_water(wb.wt, idx), wb.material[idx],
+        ld_nc_f16(wb.light + idx), h4_lane(chemical, 1), h4_lane(chemical, 2), h4_lane(chemical, 3),
+        h4_lane(acoustic, 0), h4_lane(acoustic, 1), h4_lane(acoustic, 2), h4_lane(acoustic, 3)});
 }
 
 // 1. Initialize Runtime-Scalable (256x256 / 512x512 / 1024x1024) Continental Geophysical-Chemical-Acoustic World
