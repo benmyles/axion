@@ -74,9 +74,15 @@ class GenesisVideoRecorder {
                 std::vector<std::string> args = {
                     "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
                     "-f", "rawvideo", "-pix_fmt", "rgba", "-s", std::to_string(VID_W) + "x" + std::to_string(VID_H),
-                    "-r", std::to_string(FPS), "-i", "-", "-c:v", "av1_nvenc", "-preset", "p4", "-cq", "30",
-                    "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-f", "mp4", output_->path()
+                    "-r", std::to_string(FPS), "-i", "-"
                 };
+                if (has_cuda_upload_filter()) {
+                    args.insert(args.end(), {"-vf", "format=nv12,hwupload_cuda"});
+                } else {
+                    args.insert(args.end(), {"-pix_fmt", "yuv420p"});
+                }
+                args.insert(args.end(), {"-c:v", "av1_nvenc", "-preset", "p4", "-cq", "30",
+                                         "-movflags", "+faststart", "-f", "mp4", output_->path()});
                 std::vector<char *> argv;
                 for (auto &arg : args) argv.push_back(arg.data());
                 argv.push_back(nullptr);
@@ -230,6 +236,18 @@ class GenesisVideoRecorder {
             offset += size_t(n);
         }
         ++frames_written_;
+    }
+
+    // Ask the executable on PATH. FFmpeg builds can enable NVENC independently of its CUDA upload filter.
+    static bool has_cuda_upload_filter() {
+        FILE *help = ::popen("ffmpeg -hide_banner -h filter=hwupload_cuda 2>/dev/null", "r");
+        if (!help) return false;
+        char line[256];
+        bool found = false;
+        while (std::fgets(line, sizeof(line), help)) {
+            if (std::strncmp(line, "Filter hwupload_cuda", 20) == 0) found = true;
+        }
+        return ::pclose(help) == 0 && found;
     }
 
     bool finish_encoder() noexcept {
