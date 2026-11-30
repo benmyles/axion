@@ -44,7 +44,7 @@ def fmt_ms(vals: list[float], suffix: str = "", prec: int = 1) -> str:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Fast 512x512 multi-seed A/B harness for Axion Genesis")
-    ap.add_argument("--load", type=str, default="examples/genesis-v70.3.gen", help="Base checkpoint to load (or 'fresh')")
+    ap.add_argument("--load", type=str, default="examples/genesis-v70.4.gen", help="Base checkpoint to load (or 'fresh')")
     ap.add_argument("--seeds", type=str, default="601,602", help="Comma-separated seeds")
     ap.add_argument("--world", type=int, default=512, help="World dimension (256|512|1024)")
     ap.add_argument("--pop", type=int, default=512, help="Population slots")

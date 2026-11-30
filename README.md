@@ -7,7 +7,7 @@
 
 Every organism begins as ONE undifferentiated stem cell carrying a compact, expandable cellular-automata genome (`GenesisDNA`). Through uniform local morphogen diffusion, asymmetric mitosis, cell differentiation, and 3D crawling axon growth cones, each embryo grows its own body, sensory organs (`EYE`, `EAR`, `CHEM`), effectors (`MUSCLE`, `GRASP`, `GLAND`), and 1–64 layered spiking neural tissue — then lives, hunts, avoids predators, builds polymer shelters, crafts tools, learns online through evolvable local synaptic plasticity LUTs, emits physical acoustic waves, and reproduces under open-ended natural selection.
 
-![Genesis v70.3 ocean, tissue development, material drift and held-out assays](journal/runs/00000016-genesis/infographic.webp)
+![Genesis v70.4 ocean, tissue development and held-out assays](journal/runs/00000017-genesis/infographic.webp)
 
 ---
 
@@ -25,7 +25,15 @@ Every organism begins as ONE undifferentiated stem cell carrying a compact, expa
 
 ---
 
-## Current release, v70.3
+## Current release, v70.4
+
+The live 1024×1024 benchmark runs **5.0–6.5% faster** than v70.3 across three archived populations. The GPU also draws the video map from packed ocean fields. The old and new renderers agreed on 5.31 million tested pixels. A matched 2,048-tick run recording 172 AV1 frames fell from **6.20 to 2.75 seconds**.
+
+A recorded 100,000-tick run from the archived founders finished with 1,021 survivors, 315,748 births and zero rescues. It reached generation 307 with +0.083 ppm dry-material drift. Freezing weights reduced held-out harvested ATP by 8.4%. None of the 1,021 screened hatchlings had both hearing and vocal tissue. Two of three separate populations established from fresh founders survived 8,000 ticks.
+
+[Performance and scientific audit](docs/genesis-audit.md) · [Measurements](journal/runs/00000017-genesis/measurements.json) · [Checkpoint](examples/genesis-v70.4.gen) · [Observations](journal/runs/00000017-genesis/observations.json.gz) · [AV1 video](journal/genesis-v70.4.mp4)
+
+## v70.3 run
 
 Every new cell draws mineral and ATP, including the first seed cell. Death returns its dry material to the ocean. Objects retain edible remnants and binding material until another organism consumes them or they decay. Use `./axion genesis evolve --material-budget` to measure the terrain, sediment, dissolved chemicals, living tissue, carried stocks and objects before hatching, after hatching and at the endpoint.
 
@@ -92,9 +100,9 @@ python3 tools/genesis_ab.py --load fresh --seeds 901,902 --ticks 8000 --challeng
 # Run Blackwell SM 12.0 hardware roofline benchmark (verified 0 B spill)
 ./axion genesis bench --pop 1024 --substeps 256 --repeats 7
 
-# Inspect the v70.3 endpoint and run its held-out probes
-./axion genesis probe --load examples/genesis-v70.3.gen
-./axion genesis inspect --load examples/genesis-v70.3.gen
+# Inspect the v70.4 endpoint and run its held-out probes
+./axion genesis probe --load examples/genesis-v70.4.gen
+./axion genesis inspect --load examples/genesis-v70.4.gen
 
 # Repeat the second era from the archived v70 founders
 ./axion genesis evolve --pop 1024 --world 1024 --max-areas 32768 --max-syn-slabs 262144 --ticks 100000 --seed 704 --challenge 1 --load examples/genesis-v70-founder.gen --controls --save evolved.gen
@@ -109,5 +117,5 @@ python3 tools/genesis_ab.py --load fresh --seeds 901,902 --ticks 8000 --challeng
 - `src/main.cpp`, `src/journal.cpp`, `src/cuda_driver.hpp`, `src/life_runtime.hpp`, `tools/assemble.cpp` — Minimal CLI, zero-dependency CUDA driver loader, native cubin assembler, and embedded journal launcher.
 - `tools/genesis_journal.py`, `tools/journal.py`, `tools/genesis_ab.py` — Unified `2400×1480` plain-English visual infographic renderer (`runs/<run>/infographic.webp`), `JOURNAL.md` publisher, and fast `512×512` multi-seed A/B harness.
 - `tests/genesis.py` — Automated GPU verification, `0 B` spill checks, single-infographic assertions, and regression tests.
-- `examples/genesis-v70.3.gen` (plus the archived founders and v58–v70.2 checkpoints) — Official pure-emergence checkpoints (`AXGEN016`, tracked via Git LFS).
+- `examples/genesis-v70.4.gen` (plus the archived founders and v58–v70.3 checkpoints) — Official pure-emergence checkpoints (`AXGEN016`, tracked via Git LFS).
 - `docs/genesis.md` — Detailed technical architecture, biophysics, world laws, and future environmental research roadmap.

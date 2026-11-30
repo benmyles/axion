@@ -1,5 +1,42 @@
 # Genesis correctness and performance audit
 
+## v70.4 live throughput and recording
+
+On the RTX PRO 2000 Blackwell Laptop GPU, a complete 1024×1024 tick with 512 live founders ran **5.0–6.5% faster** than v70.3. The profiled ocean stage fell from 252–255 µs to 229–232 µs. The 512×512 workloads gained 3.1–4.1%, and the 256×256 workloads gained 0.4–2.0%. Each entry is the median of five interleaved processes per build. Each process timed seven 32-tick samples, starting each sample from the same archived genomes in a fresh ocean. The separate ocean-only benchmark now advances its weather clock continuously across timing batches. Both comparison builds used that timing correction. [All 90 process measurements and live layer counts](../journal/runs/00000017-genesis/measurements.json)
+
+| 1024×1024 cohort | v70.3 ticks/s | v70.4 ticks/s | Gain |
+| --- | ---: | ---: | ---: |
+| v68 founders | 2,416.0 | 2,535.9 | 5.0% |
+| v70.3 endpoint | 2,263.1 | 2,386.4 | 5.4% |
+| v65 endpoint | 2,391.1 | 2,546.7 | 6.5% |
+
+The 64×4 ocean tile stages aligned strips into shared memory with asynchronous copies. Paired half-precision packing, power-of-two wrapping and an exact test for silent wave neighborhoods reduce work inside the tile. The silence test includes the preceding sample, all four reflecting neighbors and the external sources. Tests compared ten fields with the v70.3 binary at four times, three ocean sizes, three challenge tiers and two seeds. All 720 field hashes matched. Trials with a separate acoustic kernel, cached per-cell source coverage, packed single-precision arithmetic, higher occupancy targets and larger tiles are archived with their timings and local-memory use. The v68-founder ocean still takes 232.3 µs by itself. A 100× improvement over its v70.3 end-to-end result would allow 4.14 µs for the entire tick. [Experiments](../journal/runs/00000017-genesis/measurements.json) · [NVIDIA PTX asynchronous copy instructions](https://docs.nvidia.com/cuda/parallel-thread-execution/#data-movement-and-conversion-instructions-cp-async)
+
+The video path now samples the packed ocean fields directly into the 768×768 RGBA viewport. At 1024×1024 the map download fell from 27 MiB of fields per frame to 2.25 MiB of pixels. The original CPU renderer and the GPU renderer agreed on all 5,308,416 pixels across nine frozen scenes covering all three sizes, underwater lighting, five materials, chemistry and signed acoustic waves. In the three 1024×1024 scenes, map preparation and download fell from 12.18–18.25 ms to 0.319–0.337 ms per frame. These are medians of 21 paired measurements per scene. The public `genesis bench` command reports the current renderer and host readback as `genesis_bench=video_map`, after its coupled timing samples.
+
+A complete 2,048-tick, 1024×1024 run recording 172 real AV1 frames took **6.20 seconds with the old recording path and 2.75 seconds with the released path** (2.26×). Both paths used the v70.4 simulation, 256 slots, archived founders and ocean seed 704. Each result is the median of three interleaved processes. The short test records a frame roughly every 12 ticks. The 100,000-tick experiment records one roughly every 156 ticks, so the short-run recording gain cannot be applied directly to the long-run rate. [Timing inputs, frame counts and individual samples](../journal/runs/00000017-genesis/measurements.json)
+
+NVIDIA Compute Sanitizer’s initialization check found an uninitialized driver copy on the previous software-frame input path. Standalone FFmpeg reproduced the same report when encoding a black frame. Where available, the recorder now uploads NV12 to a CUDA surface before handing it to NVENC. The complete Axion and FFmpeg process tree passed the initialization check with this path. An FFmpeg build advertising no CUDA upload filter also encoded a playable yuv420p video through the compatibility path. An encoder failure preserved the previously published file.
+
+Native and driver-compiled PTX each reported zero local bytes for all **23 kernels**. The simulation retains 4-byte synapses and 8-byte neurons. The native GPU and CLI suites, host address and undefined-behavior sanitizers, and targeted CUDA checks passed. A host stimulus conversion also rounded subnormal ties incorrectly and saturated overflow. Its corrected output agreed with the device on **253,953 inputs**, including positive and negative half-precision midpoints, the adjacent floats, infinities and NaNs. [Validation results](../journal/runs/00000017-genesis/measurements.json)
+
+### 100,000-tick replication and fresh scouts
+
+The recorded Challenge 1 replication used the same 512 archived founders and ocean seed 704 as v70.3. It reached 100,000 ticks at 855.6 ticks/s with recording, with 1,021 survivors, 315,748 births, 315,239 deaths and zero rescues. The maximum generation reached 307. The final dry-material census differed from its starting value by +0.355 units out of 4.284 million (+0.083 ppm). Mean brain size fell from 83.4 neurons at tick 1 to 26.5. Screening all 1,021 surviving genomes found 518 hatchlings with ears and zero with vocal glands. The drift arm reached confirmed extinction at tick 4,608. [Infographic](../journal/runs/00000017-genesis/infographic.webp) · [Checkpoint](../examples/genesis-v70.4.gen) · [AV1 video](../journal/genesis-v70.4.mp4)
+
+| Held-out condition | Harvested ATP in two 600-tick worlds | Change from intact |
+| --- | ---: | ---: |
+| Intact | 299,598.7 | reference |
+| Frozen weights | 274,563.0 | −8.4% |
+| Apical input silenced | 254,469.2 | −15.1% |
+| Uniform axon delays | 284,155.7 | −5.2% |
+| Internal signals silenced | 291,159.2 | −2.8% |
+| Blind | 289,838.2 | −3.3% |
+| Deaf | 286,549.9 | −4.4% |
+| Random reproduction | no living subjects | — |
+
+Three fresh 512×512 scouts started with 256 primitive founders each, on Challenge 1 without rescue. Seed 701 reached confirmed extinction at tick 2,048. Seeds 702 and 703 reached tick 8,000 with 299 and 510 survivors and mean brain sizes of 140.8 and 125.5 neurons. Neither endpoint produced a hatchling with both hearing and vocal tissue in the screen. All populations, ablations and eligible probe counts are recorded, including the failed establishment. [Scout results and all 22 probes on each surviving cohort](../journal/runs/00000017-genesis/measurements.json)
+
 ## v70.3 material conservation
 
 The whole-ecosystem census includes terrain, sediment, all four dissolved chemicals, carried soil and chemicals, living tissue, edible objects and bound mineral. It sums the stocks in double precision before hatching, after hatching and at the end of each evolution arm. The simulation stores dissolved concentrations in half precision and sediment in single precision. Sunlight, geothermal forcing and founders’ initial ATP remain external energy inputs. The census measures dry material.
@@ -182,7 +219,7 @@ make test
 ./build/genesis-world-test --fingerprint 1024 2 77
 ./axion genesis bench --metrics-only --world 1024 --pop 512 --repeats 7 --load examples/genesis-v68-founder.gen
 python3 tools/genesis_ab.py --load fresh --seeds 701,702,703 --ticks 8000 --challenge 1
-./axion genesis probe --metrics-only --load examples/genesis-v70.3.gen
+./axion genesis probe --metrics-only --load examples/genesis-v70.4.gen
 ./axion genesis evolve --metrics-only --material-budget --world 256 --pop 256 --ticks 4096 --seed 701 --challenge 1 --load examples/genesis-v70-founder.gen
 ```
 
