@@ -37,6 +37,25 @@ The recorded Challenge 1 replication used the same 512 archived founders and oce
 
 Three fresh 512×512 scouts started with 256 primitive founders each, on Challenge 1 without rescue. Seed 701 reached confirmed extinction at tick 2,048. Seeds 702 and 703 reached tick 8,000 with 299 and 510 survivors and mean brain sizes of 140.8 and 125.5 neurons. Neither endpoint produced a hatchling with both hearing and vocal tissue in the screen. All populations, ablations and eligible probe counts are recorded, including the failed establishment. [Scout results and all 22 probes on each surviving cohort](../journal/runs/00000017-genesis/measurements.json)
 
+### Million-tick population
+
+The first surviving fresh scout in seed order, 702, supplied all 299 of its living genomes to a new 1024×1024 ocean, seed 705. The run allowed 1,024 organisms, used Challenge 1, disabled rescue and checked for extinction every 256 ticks. It completed **1,000,000 actual ticks** in 732.81 seconds with hardware recording, averaging 1,364.6 ticks/s. The population had 911 survivors, 3,101,700 natural births and 3,101,088 deaths. The maximum generation rose from 36 to 3,503. [Founding checkpoint](../examples/genesis-v70.4-million-founder.gen) · [Endpoint checkpoint](../examples/genesis-v70.4-million.gen) · [Measured history](../journal/runs/00000018-genesis/measurements.json)
+
+Mean neural count fell from 109.3 at tick 1 to 19.5 at the endpoint, while mean rulebook length reached 95.0 of the 96 available entries. The endpoint represented 62 body morphologies. Re-hatching all 911 genomes yielded 886 auditory subjects and zero vocal subjects. Hearing loss reduced held-out ATP by 14.3%. Freezing weights increased it by 0.7%. These observations establish neither language nor a consistent benefit from within-lifetime plasticity. [Run infographic](../journal/runs/00000018-genesis/infographic.webp) · [Verified AV1 video](../journal/genesis-v70.4-million.mp4)
+
+| Held-out condition | Harvested ATP | Change from intact |
+| --- | ---: | ---: |
+| Intact | 425,460.9 | reference |
+| Frozen weights | 428,510.9 | +0.7% |
+| Apical input silenced | 432,441.9 | +1.6% |
+| Uniform axon delays | 391,325.7 | −8.0% |
+| Internal signals silenced | 418,803.8 | −1.6% |
+| Blind | 424,827.1 | −0.1% |
+| Deaf | 364,518.2 | −14.3% |
+| Random reproduction | extinct by tick 5,888 | no held-out subjects |
+
+The dry-material inventory changed by **−222.007 units out of 4,274,285.755 (−51.940 ppm)**. The short validation worlds understated the drift over this longer horizon. The observation, the complete controls and the consumed tick count are preserved in the run data. [Compartment census](../journal/runs/00000018-genesis/measurements.json)
+
 ## v70.3 material conservation
 
 The whole-ecosystem census includes terrain, sediment, all four dissolved chemicals, carried soil and chemicals, living tissue, edible objects and bound mineral. It sums the stocks in double precision before hatching, after hatching and at the end of each evolution arm. The simulation stores dissolved concentrations in half precision and sediment in single precision. Sunlight, geothermal forcing and founders’ initial ATP remain external energy inputs. The census measures dry material.

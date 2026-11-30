@@ -33,6 +33,8 @@ A recorded 100,000-tick run from the archived founders finished with 1,021 survi
 
 [Performance and scientific audit](docs/genesis-audit.md) · [Measurements](journal/runs/00000017-genesis/measurements.json) · [Checkpoint](examples/genesis-v70.4.gen) · [Observations](journal/runs/00000017-genesis/observations.json.gz) · [AV1 video](journal/genesis-v70.4.mp4)
 
+A second 1024×1024 run continued the first surviving fresh scout into a new ocean. It completed **1,000,000 ticks in 12 minutes 13 seconds** with 911 survivors, 3,101,700 natural births, a maximum generation of 3,503 and zero rescues. Mean brain size fell from 109.3 to 19.5 neurons. Dry material drifted −51.940 ppm. The endpoint produced 886 auditory hatchlings and zero vocal hatchlings. [Million-tick infographic](journal/runs/00000018-genesis/infographic.webp) · [Measurements](journal/runs/00000018-genesis/measurements.json) · [Checkpoint](examples/genesis-v70.4-million.gen) · [AV1 video](journal/genesis-v70.4-million.mp4)
+
 ## v70.3 run
 
 Every new cell draws mineral and ATP, including the first seed cell. Death returns its dry material to the ocean. Objects retain edible remnants and binding material until another organism consumes them or they decay. Use `./axion genesis evolve --material-budget` to measure the terrain, sediment, dissolved chemicals, living tissue, carried stocks and objects before hatching, after hatching and at the endpoint.

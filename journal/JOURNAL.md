@@ -1,6 +1,14 @@
 # Axion Genesis Evolution Journal
 
-17 recorded Genesis runs. Each run produces one consolidated visual infographic at `runs/<run>/infographic.webp`.
+18 recorded Genesis runs. Each run produces one consolidated visual infographic at `runs/<run>/infographic.webp`.
+
+## 00018 · Evolved Artificial Life — World, Growth & 3D Spiking Brain
+
+Completed 2026-11-30T03:19:24Z · [Infographic](runs/00000018-genesis/infographic.webp) · [Summary](runs/00000018-genesis/summary.json) · [Observations](runs/00000018-genesis/observations.json.gz)
+
+- Total spikes: 32,424,139,426 · Live weight updates: 14,440,247,151.
+
+The selected population finished at 911 of 1,024 slots after 3,101,700 natural births and 0 rescue additions. Dry material started at 4,274,285.755 units and changed by -222.007 units (-51.940 ppm). At tick 1,000,000, survivors averaged 19.5 neurons and 3.1 tissue layers. The deepest surviving organism had 6 layers.
 
 ## 00017 · Evolved Artificial Life — World, Growth & 3D Spiking Brain
 
